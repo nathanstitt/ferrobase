@@ -529,9 +529,18 @@ pub fn install(db: &Database) -> AuthResult<()> {
             tx.execute_batch(text)?;
         }
         // A row that a migration wrote before this start made the trigger, or while a rebuild of `users` had dropped it.
+        // At a start-time change of the package set, `users` can be older than its column `deleted` (the core migrations
+        // run after `install`): then no user is deleted.
+        let marks_deleted: bool =
+            tx.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('users') WHERE name = 'deleted')", [], |r| r.get(0))?;
         tx.execute(
-            "INSERT INTO _user_tags (user, tag) SELECT id, ferrobase_user_tag() FROM users \
-             WHERE deleted = 0 AND id NOT IN (SELECT user FROM _user_tags)",
+            if marks_deleted {
+                "INSERT INTO _user_tags (user, tag) SELECT id, ferrobase_user_tag() FROM users \
+                 WHERE deleted = 0 AND id NOT IN (SELECT user FROM _user_tags)"
+            } else {
+                "INSERT INTO _user_tags (user, tag) SELECT id, ferrobase_user_tag() FROM users \
+                 WHERE id NOT IN (SELECT user FROM _user_tags)"
+            },
             [],
         )?;
         Ok::<(), WriteError>(())

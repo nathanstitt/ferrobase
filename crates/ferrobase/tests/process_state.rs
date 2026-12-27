@@ -167,6 +167,12 @@ const ALLOWED: &[Allowed] = &[
         reason: "A thread local list of leaked test objects: only a test build has it.",
     },
     Allowed {
+        path: "crates/ferrobase-js/src/shared.rs",
+        item: "HOLDER",
+        class: Class::Nature,
+        reason: "A tokio task local: each task has its own value, set only while `Place::run` polls, so no task and no org reads that of another.",
+    },
+    Allowed {
         path: "crates/ferrobase-log/src/layer.rs",
         item: "IN_SENTRY",
         class: Class::Nature,
