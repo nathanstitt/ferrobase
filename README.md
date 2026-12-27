@@ -5644,6 +5644,8 @@ export async function toPdf(docx: Uint8Array): Promise<Uint8Array> {
 - A format name is 1 to 16 lower-case letters, such as `docx`, `xlsx`, `xls`, `pptx`, `pdf`, `rtf`, `html`, `md`, `csv`, `tsv`, `epub`, `png` or `jpeg`. The pairs are the pairs of omnidoc.
 - `read` and `write` support `docx` and `xlsx` only. Another format is `unsupported_format`.
 - The model of a docx keeps the XML that omnidoc does not read, so that `write` into the source gives it back. A caller can so put any XML into its own output file.
+- **`html` to `pdf`** is a print layout on pages, with `@media print`. It obeys `@page` sizes, `@page` margin boxes and page breaks. The header row of a table (`thead`) is on each page of the table. With no `@page` size, a page is US Letter.
+- **Known gap** ([omnidoc issue 218](https://github.com/nathanstitt/omnidoc/issues/218)). omnidoc writes CSS pixels as PDF points, so each page is 4/3 too large: an A5 page is 559.37 x 793.70 pt. The default `@page` margin is 0. Thus a margin box needs an `@page` margin.
 
 ### Store the output of a conversion
 
