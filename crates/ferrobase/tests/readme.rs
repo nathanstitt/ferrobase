@@ -580,9 +580,9 @@ fn server_code_part() -> String {
 
 /// The 31 flags of the server code settings (spec section 13, task 6, the data step of a migration, the wall limit for
 /// hooks, the hold of a read as a user, the largest memory of a call, the most loaded size, and the wall backstop of the
-/// call limit of plan g88), the 8 flags of routes and of `fetch` (ruling 33 of plan 3b), the flag of the log, and the
-/// flag of the WAL.
-const SERVER_CODE_FLAGS: [&str; 42] = [
+/// call limit of plan g88), the 11 flags of routes and of `fetch` (ruling 33 of plan 3b, Task 11 of small-fixes-8), the
+/// flag of the log, and the flag of the WAL.
+const SERVER_CODE_FLAGS: [&str; 45] = [
     "--write-runtimes",
     "--shared-threads",
     "--runtime-memory-mb",
@@ -620,6 +620,9 @@ const SERVER_CODE_FLAGS: [&str; 42] = [
     "--route-body-limit-mb",
     "--route-stream-limit-mb",
     "--route-stream-limit-ms",
+    "--route-stream-calls",
+    "--route-stream-grace-ms",
+    "--route-stream-min-bytes-per-second",
     "--fetch-allow-cidr",
     "--fetch-calls",
     "--fetch-connections",

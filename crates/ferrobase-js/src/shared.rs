@@ -32,8 +32,9 @@ pub enum Class {
     Job,
     /// A route call: at most `PoolSettings::route_calls` at one time.
     Route,
-    /// A call of a route with `stream`: a route call that also counts against `PoolSettings::stream_route_calls` (a
-    /// quarter of the route calls, at least 1), so that streams cannot take the places of the normal routes.
+    /// A call of a route with `stream`: a route call that also counts against `PoolSettings::stream_route_calls`
+    /// (`routes.streamCalls`, at most the route cap), so that streams that hold their places while their bodies arrive
+    /// cannot take all places of the routes.
     StreamRoute,
     /// A function entry of a registry (part 3c-1): at most `PoolSettings::registry_calls` at one time, and with route
     /// calls at most `route_calls`.
@@ -822,6 +823,19 @@ impl Threads {
         (self.thread_memory / crate::pool::place_bytes(loaded, self.call_memory).max(1)).clamp(1, self.places.max(1))
     }
 
+    /// The places that route calls, registry calls and listener calls take at most now: `route_calls`, and at most half of
+    /// the places that the threads of the current generation give at the loaded size of their runtimes (at least 1).
+    fn route_cap(&self, state: &State) -> usize {
+        let places: usize = state
+            .slots
+            .iter()
+            .filter(|(_, slot)| !slot.old)
+            .filter_map(|(_, slot)| slot.thread.as_ref())
+            .map(|thread| thread.runtime().as_ref().map_or(0, |runtime| self.capacity(runtime.loaded_bytes())))
+            .sum();
+        self.route_calls.min(places / 2).max(1)
+    }
+
     /// The slot with `weight` free places and the fewest places taken, when the class is under its cap: a slot of the
     /// generation `only` (old or not), or with `None` a slot of the current generation. Each cap counts places.
     fn choose(&self, state: &State, class: Class, only: Option<u64>, weight: usize) -> Option<usize> {
@@ -837,12 +851,13 @@ impl Threads {
             return None;
         }
         // Route calls, registry calls and listener calls share one half of the places, so `after` runs keep the other
-        // (ruling 5 of 3c-1, ruling 11 of 3c-2).
-        let half_free = fits(state.route + state.registry + state.listener, self.route_calls);
+        // (ruling 5 of 3c-1, ruling 11 of 3c-2), also when the loaded size leaves fewer places than `route_calls` counts.
+        let route_cap = self.route_cap(state);
+        let half_free = fits(state.route + state.registry + state.listener, route_cap);
         if class.is_route() && !half_free {
             return None;
         }
-        if class == Class::StreamRoute && !fits(state.route_stream, self.stream_calls) {
+        if class == Class::StreamRoute && !fits(state.route_stream, self.stream_calls.min(route_cap)) {
             return None;
         }
         if class == Class::Registry && (!half_free || !fits(state.registry, self.registry_calls)) {

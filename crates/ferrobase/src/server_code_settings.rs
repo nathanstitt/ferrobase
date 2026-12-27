@@ -48,6 +48,10 @@ pub const MAX_ROUTE_BODY_LIMIT_MB: usize = 256;
 pub const MAX_ROUTE_STREAM_LIMIT_MB: usize = 1_048_576;
 /// The largest `--route-stream-limit-ms`: 1 day.
 pub const MAX_ROUTE_STREAM_LIMIT_MS: u64 = 86_400_000;
+/// The largest `--route-stream-grace-ms`: 10 min, the default call limit of a `stream` route.
+pub const MAX_ROUTE_STREAM_GRACE_MS: u64 = 600_000;
+/// The largest `--route-stream-min-bytes-per-second`: 1 GiB.
+pub const MAX_ROUTE_STREAM_MIN_RATE: u64 = 1 << 30;
 /// The default of `serverCode.sharedIdleRuntimes`: the constant of the pool, so that the library and the binary have one
 /// default. The default of `serverCode.afterHookConcurrency` is `ferrobase_js::default_after_calls` (2 runs for each
 /// shared thread, `ferrobase_js::AFTER_RUNS_PER_THREAD`).
@@ -146,6 +150,13 @@ pub struct ServerCodeSettings {
     pub route_stream_limit_mb: usize,
     /// `--route-stream-limit-ms`: the call limit of a `stream` route, 10 min.
     pub route_stream_limit: Duration,
+    /// `--route-stream-calls`: the calls of `stream` routes at one time, 16, at most `route_calls`; at run time at most the
+    /// route cap.
+    pub route_stream_calls: usize,
+    /// `--route-stream-grace-ms`: the time of the body of a `stream` route before its rate counts, 30 s.
+    pub route_stream_grace: Duration,
+    /// `--route-stream-min-bytes-per-second`: the lowest mean rate of the body of a `stream` route after the grace, 16 KiB.
+    pub route_stream_min_rate: u64,
     /// `--fetch-allow-cidr`: the ranges that `fetch` may reach though they are not public, none.
     pub fetch_allow_cidr: Vec<IpNet>,
     /// `--fetch-calls`: the fetches in flight for one call, 8.
@@ -172,12 +183,15 @@ impl Default for ServerCodeSettings {
 }
 
 /// The flag of each key of routes and of `fetch` (`RouteFlags`).
-const ROUTE_FLAGS: [(&str, &str); 8] = [
+const ROUTE_FLAGS: [(&str, &str); 11] = [
     ("routes.calls", "--route-calls"),
     ("routes.waitMs", "--route-wait-ms"),
     ("routes.bodyLimitMb", "--route-body-limit-mb"),
     ("routes.streamLimitMb", "--route-stream-limit-mb"),
     ("routes.streamLimitMs", "--route-stream-limit-ms"),
+    ("routes.streamCalls", "--route-stream-calls"),
+    ("routes.streamGraceMs", "--route-stream-grace-ms"),
+    ("routes.streamMinBytesPerSecond", "--route-stream-min-bytes-per-second"),
     ("fetch.allowCidr", "--fetch-allow-cidr"),
     ("fetch.calls", "--fetch-calls"),
     ("fetch.connections", "--fetch-connections"),
@@ -217,7 +231,7 @@ fn whole_places(thread: usize, call: usize) -> usize {
 }
 
 impl ServerCodeSettings {
-    /// The 32 keys `serverCode.<camelCase of the field of ServerCodeFlags>`, then the 8 keys of routes and of `fetch`
+    /// The 32 keys `serverCode.<camelCase of the field of ServerCodeFlags>`, then the 11 keys of routes and of `fetch`
     /// (`routes.*`, `fetch.*`, named in `ROUTE_FLAGS`) and `writes.maxChangeBytes`, each a deployment value. The five
     /// sizes of the pool, the largest memory of a call and the most loaded size are keys of the shard.
     pub const KEYS: &'static [KeySpec] = &[
@@ -260,6 +274,9 @@ impl ServerCodeSettings {
         code_key("routes.bodyLimitMb"),
         code_key("routes.streamLimitMb"),
         code_key("routes.streamLimitMs"),
+        code_key("routes.streamCalls"),
+        code_key("routes.streamGraceMs"),
+        code_key("routes.streamMinBytesPerSecond"),
         // A key of the shard: the ranges open hosts of the shard to the server code of an org. An org may only narrow
         // them (`shard_settings::org_start`).
         KeySpec { key: "fetch.allowCidr", place: Place::Deployment, repeat: true, level: Level::Shard },
@@ -344,6 +361,7 @@ impl ServerCodeSettings {
             after_backlog: self.after_hook_backlog,
             after_calls: self.after_hook_concurrency,
             route_calls: self.route_calls,
+            stream_calls: self.route_stream_calls,
             // Set below from the places of the threads (ruling 6).
             registry_calls: 1,
             registry_wait: Duration::from_secs(5),
@@ -390,6 +408,8 @@ impl ServerCodeSettings {
         routes.stream_limit = bytes(self.route_stream_limit_mb);
         routes.limits.stream_call = self.route_stream_limit;
         routes.limits.wait = self.route_wait;
+        routes.stream_grace = self.route_stream_grace;
+        routes.stream_min_rate = self.route_stream_min_rate;
         routes
     }
 
@@ -597,6 +617,17 @@ pub struct RouteFlags {
     /// The call limit of a `stream` route, in ms (default 600000; at most 86400000).
     #[arg(long, value_name = "MS", value_parser = millis())]
     pub route_stream_limit_ms: Option<u64>,
+    /// The calls of `stream` routes at one time (default 16; at most 1000000). A `stream` call holds its place while its
+    /// body arrives; the cap at run time is at most the route cap.
+    #[arg(long, value_name = "N", value_parser = count())]
+    pub route_stream_calls: Option<usize>,
+    /// The time of the body of a `stream` route before its rate counts, in ms (default 30000; at most 600000).
+    #[arg(long, value_name = "MS", value_parser = millis())]
+    pub route_stream_grace_ms: Option<u64>,
+    /// The lowest mean rate of the body of a `stream` route after the grace, in bytes per second (default 16384; at most
+    /// 1073741824). A slower body ends with 408 and frees the place of its call.
+    #[arg(long, value_name = "BYTES", value_parser = millis())]
+    pub route_stream_min_bytes_per_second: Option<u64>,
     /// A range of addresses (CIDR, for example 10.0.0.0/8) that `fetch` may reach though it is not public. Give the
     /// flag again for each range (default: none).
     #[arg(long, value_name = "CIDR", value_parser = cidr())]
@@ -623,13 +654,16 @@ macro_rules! fill {
 
 impl RouteFlags {
     /// Whether a flag gave the value of each key of routes and of `fetch`.
-    fn given_keys(&self) -> [(bool, &'static str); 8] {
+    fn given_keys(&self) -> [(bool, &'static str); 11] {
         [
             (self.route_calls.is_some(), "routes.calls"),
             (self.route_wait_ms.is_some(), "routes.waitMs"),
             (self.route_body_limit_mb.is_some(), "routes.bodyLimitMb"),
             (self.route_stream_limit_mb.is_some(), "routes.streamLimitMb"),
             (self.route_stream_limit_ms.is_some(), "routes.streamLimitMs"),
+            (self.route_stream_calls.is_some(), "routes.streamCalls"),
+            (self.route_stream_grace_ms.is_some(), "routes.streamGraceMs"),
+            (self.route_stream_min_bytes_per_second.is_some(), "routes.streamMinBytesPerSecond"),
             (!self.fetch_allow_cidr.is_empty(), "fetch.allowCidr"),
             (self.fetch_calls.is_some(), "fetch.calls"),
             (self.fetch_connections.is_some(), "fetch.connections"),
@@ -646,6 +680,19 @@ impl RouteFlags {
         fill!(this, layers, registry, filled, route_body_limit_mb, "routes.bodyLimitMb", "--route-body-limit-mb", 1, size);
         fill!(this, layers, registry, filled, route_stream_limit_mb, "routes.streamLimitMb", "--route-stream-limit-mb", 1, size);
         fill!(this, layers, registry, filled, route_stream_limit_ms, "routes.streamLimitMs", "--route-stream-limit-ms", 1, size);
+        fill!(this, layers, registry, filled, route_stream_calls, "routes.streamCalls", "--route-stream-calls", 1, size);
+        fill!(this, layers, registry, filled, route_stream_grace_ms, "routes.streamGraceMs", "--route-stream-grace-ms", 1, size);
+        fill!(
+            this,
+            layers,
+            registry,
+            filled,
+            route_stream_min_bytes_per_second,
+            "routes.streamMinBytesPerSecond",
+            "--route-stream-min-bytes-per-second",
+            1,
+            size
+        );
         fill!(this, layers, registry, filled, fetch_calls, "fetch.calls", "--fetch-calls", 1, size);
         fill!(this, layers, registry, filled, fetch_connections, "fetch.connections", "--fetch-connections", 1, size);
         if this.fetch_allow_cidr.is_empty()
@@ -978,6 +1025,7 @@ impl ServerCodeFlags {
             ("--route-calls", self.routes.route_calls, MAX_ROUTE_CALLS),
             ("--route-body-limit-mb", self.routes.route_body_limit_mb, MAX_ROUTE_BODY_LIMIT_MB),
             ("--route-stream-limit-mb", self.routes.route_stream_limit_mb, MAX_ROUTE_STREAM_LIMIT_MB),
+            ("--route-stream-calls", self.routes.route_stream_calls, MAX_ROUTE_CALLS),
             ("--fetch-calls", self.routes.fetch_calls, MAX_FETCH_CALLS),
             ("--fetch-connections", self.routes.fetch_connections, MAX_FETCH_CONNECTIONS),
         ];
@@ -991,6 +1039,8 @@ impl ServerCodeFlags {
         let times = [
             ("--route-wait-ms", self.routes.route_wait_ms, MAX_ROUTE_WAIT_MS),
             ("--route-stream-limit-ms", self.routes.route_stream_limit_ms, MAX_ROUTE_STREAM_LIMIT_MS),
+            ("--route-stream-grace-ms", self.routes.route_stream_grace_ms, MAX_ROUTE_STREAM_GRACE_MS),
+            ("--route-stream-min-bytes-per-second", self.routes.route_stream_min_bytes_per_second, MAX_ROUTE_STREAM_MIN_RATE),
         ];
         for (flag, value, largest) in times {
             if let Some(value) = value
@@ -1063,6 +1113,7 @@ impl ServerCodeFlags {
         let places = places_of_thread(shared_thread_memory_mb, shared_call_memory_mb);
         let ms = |given: Option<u64>, default: u64| Duration::from_millis(given.unwrap_or(default));
         let routes = &self.routes;
+        let route_calls = routes.route_calls.unwrap_or_else(|| (shared_threads.saturating_mul(places) / 2).clamp(1, MAX_ROUTE_CALLS));
         ServerCodeSettings {
             write_runtimes,
             shared_threads,
@@ -1113,11 +1164,16 @@ impl ServerCodeFlags {
             job_retry_base: ms(self.job_retry_base_ms, 10_000),
             job_retry_max: ms(self.job_retry_max_ms, 3_600_000),
             failed_job_retention: Duration::from_secs(u64::from(self.failed_job_retention_days.unwrap_or(7)) * 24 * 3600),
-            route_calls: routes.route_calls.unwrap_or_else(|| (shared_threads.saturating_mul(places) / 2).clamp(1, MAX_ROUTE_CALLS)),
+            route_calls,
             route_wait: ms(routes.route_wait_ms, 5000),
             route_body_limit_mb: routes.route_body_limit_mb.unwrap_or(1),
             route_stream_limit_mb: routes.route_stream_limit_mb.unwrap_or(1024),
             route_stream_limit: ms(routes.route_stream_limit_ms, 600_000),
+            // Never more than the route calls: the value in use, which `config show` and the start name. The threads clamp
+            // it again to the route cap of the loaded size.
+            route_stream_calls: routes.route_stream_calls.unwrap_or(ferrobase_js::DEFAULT_STREAM_CALLS).min(route_calls),
+            route_stream_grace: routes.route_stream_grace_ms.map_or(crate::routes_http::DEFAULT_STREAM_GRACE, Duration::from_millis),
+            route_stream_min_rate: routes.route_stream_min_bytes_per_second.unwrap_or(crate::routes_http::DEFAULT_STREAM_MIN_RATE),
             fetch_allow_cidr: routes.fetch_allow_cidr.clone(),
             fetch_calls: routes.fetch_calls.unwrap_or(8),
             fetch_connections: routes.fetch_connections.unwrap_or(256),

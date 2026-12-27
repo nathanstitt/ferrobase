@@ -138,8 +138,11 @@ retention.tombstoneDays Deployment Org false --tombstone-retention-days ignored
 retention.writeKeyDays Deployment Org false --write-key-retention-days ignored
 routes.bodyLimitMb Deployment Org false --route-body-limit-mb ignored
 routes.calls Deployment Org false --route-calls ignored
+routes.streamCalls Deployment Org false --route-stream-calls ignored
+routes.streamGraceMs Deployment Org false --route-stream-grace-ms ignored
 routes.streamLimitMb Deployment Org false --route-stream-limit-mb ignored
 routes.streamLimitMs Deployment Org false --route-stream-limit-ms ignored
+routes.streamMinBytesPerSecond Deployment Org false --route-stream-min-bytes-per-second ignored
 routes.waitMs Deployment Org false --route-wait-ms ignored
 rpc.maxInFlight Deployment Org false --rpc-max-in-flight ignored
 seed.clock Start Org false - dev

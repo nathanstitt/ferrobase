@@ -654,6 +654,10 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "writes.maxChangeBytes" => plain(json!(code.max_change_bytes)),
         "routes.streamLimitMb" => plain(json!(code.route_stream_limit_mb)),
         "routes.streamLimitMs" => plain(millis(code.route_stream_limit)),
+        // At most `routes.calls`.
+        "routes.streamCalls" => derived(json!(code.route_stream_calls)),
+        "routes.streamGraceMs" => plain(millis(code.route_stream_grace)),
+        "routes.streamMinBytesPerSecond" => plain(json!(code.route_stream_min_rate)),
         "fetch.allowCidr" => plain(json!(code.fetch_allow_cidr.iter().map(ToString::to_string).collect::<Vec<_>>())),
         "fetch.calls" => plain(json!(code.fetch_calls)),
         "fetch.connections" => plain(json!(code.fetch_connections)),

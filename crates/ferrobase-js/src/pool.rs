@@ -59,6 +59,11 @@ pub fn default_server_sessions(write_runtimes: usize) -> usize {
 /// 582 KB with zod on brokkr), a call with one does not (about 1 ms).
 pub const DEFAULT_IDLE_RUNTIMES: usize = 2;
 
+/// The calls of `stream` routes at one time by default (`routes.streamCalls`): 16, the quarter of the route calls of one
+/// default thread before G125. A call of a `stream` route holds its place while its body arrives, so an app's own cap
+/// of held uploads must stay below it.
+pub const DEFAULT_STREAM_CALLS: usize = 16;
+
 /// The `after` runs at one time for each shared thread by default (controller ruling 1 of g105), for the library and
 /// for the binary (`serverCode.afterHookConcurrency`). Each run that starts loads a runtime when no idle one is there,
 /// and a load holds its thread, so few runs at one time leave the thread to routes.
@@ -127,8 +132,13 @@ pub struct PoolSettings {
     /// The `after` runs at one time: 2 for each shared thread ([`AFTER_RUNS_PER_THREAD`]), at most half of the places of
     /// the shared threads, at least 1 ([`default_after_calls`]).
     pub after_calls: usize,
-    /// The route calls at one time: half of the places of the shared threads, at least 1.
+    /// The route calls at one time: half of the places of the shared threads, at least 1. A thread whose runtimes have a
+    /// large loaded size gives fewer places, so the cap at run time is also at most half of the places that the threads
+    /// give then: `after` runs and jobs keep the other half.
     pub route_calls: usize,
+    /// The calls of `stream` routes at one time ([`DEFAULT_STREAM_CALLS`]); at run time at most the route cap. A call of
+    /// a `stream` route holds its place while its body arrives.
+    pub stream_calls: usize,
     /// The registry calls at one time: a quarter of the places of the shared threads, at least 1. Route calls and registry
     /// calls together hold at most `route_calls`, so the other half of the places stays free for `after` runs and jobs,
     /// each up to its own limit.
@@ -207,6 +217,7 @@ impl Default for PoolSettings {
             after_backlog: 10_000,
             after_calls: 1,
             route_calls: 1,
+            stream_calls: DEFAULT_STREAM_CALLS,
             registry_calls: 1,
             registry_wait: Duration::from_secs(5),
             listener_calls: 1,
@@ -232,10 +243,11 @@ impl Default for PoolSettings {
 }
 
 impl PoolSettings {
-    /// The calls of `stream` routes at one time: a quarter of `route_calls`, at least 1.
+    /// The calls of `stream` routes at one time: `stream_calls`, at most `route_calls`, at least 1. The threads also clamp
+    /// it to the route cap at run time.
     #[must_use]
     pub fn stream_route_calls(&self) -> usize {
-        (self.route_calls / 4).max(1)
+        self.stream_calls.min(self.route_calls).max(1)
     }
 
     /// The registry calls at one time by default: a quarter of the places of the shared threads, at least 1.

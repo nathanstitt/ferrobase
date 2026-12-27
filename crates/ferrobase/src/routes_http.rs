@@ -44,7 +44,7 @@ use http_body_util::{BodyStream, StreamBody};
 use hyper::body::Frame;
 use ipnet::IpNet;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
 use crate::rust_runtime::{RoutesSource, RustRoutes, normalize_dot_segments, with_path};
@@ -341,6 +341,12 @@ fn gone_of(refusal: AuthRefusal) -> CallerGone {
     }
 }
 
+/// The default of `routes.streamGraceMs`: 30 s.
+pub const DEFAULT_STREAM_GRACE: Duration = Duration::from_secs(30);
+
+/// The default of `routes.streamMinBytesPerSecond`: 16 KiB each second (a slow phone on a poor network sends 30 to 50 KB).
+pub const DEFAULT_STREAM_MIN_RATE: u64 = 16 * 1024;
+
 /// The limits of the HTTP side of routes.
 #[derive(Debug, Clone)]
 pub struct RouteSettings {
@@ -355,6 +361,13 @@ pub struct RouteSettings {
     pub body_wait: Duration,
     /// The longest time between two frames of the body of a `stream` route (30 s): then the body is cut.
     pub stream_idle: Duration,
+    /// The time that the body of a `stream` route has before its rate counts (30 s, `--route-stream-grace-ms`).
+    pub stream_grace: Duration,
+    /// The lowest mean rate of the body of a `stream` route after the grace, in bytes per second (16 KiB,
+    /// `--route-stream-min-bytes-per-second`). A call of a `stream` route holds its place while its body arrives, so a
+    /// slower body ends with `408 request_timeout` and its call ends. The time in which the route reads no chunk does not
+    /// count: only the time in which the server waits for the client.
+    pub stream_min_rate: u64,
     /// The most bytes that the layer reads and drops after it refused a request with a body (1 MiB), so that the client
     /// reads the answer and not a reset.
     pub drain_bytes: u64,
@@ -379,6 +392,8 @@ impl RouteSettings {
             },
             body_wait: Duration::from_secs(60),
             stream_idle: Duration::from_secs(30),
+            stream_grace: DEFAULT_STREAM_GRACE,
+            stream_min_rate: DEFAULT_STREAM_MIN_RATE,
             drain_bytes: 2 * 1024 * 1024,
             drain_wait: Duration::from_secs(5),
         }
@@ -752,6 +767,8 @@ impl Drop for Reservation<'_> {
 struct Taken<'a> {
     body: Option<RouteBody>,
     bytes: Option<Reservation<'a>>,
+    /// For a `stream` body: resolves when the body came too slowly ([`pump`]), and the call must end with 408.
+    slow: Option<oneshot::Receiver<()>>,
 }
 
 /// How the whole body of a route that is not a `stream` route ended.
@@ -802,7 +819,7 @@ async fn request_body<'a>(
     body: &mut Option<Body>,
     (stream, cap): (bool, u64),
 ) -> Result<Taken<'a>, Box<Response>> {
-    let none = Taken { body: None, bytes: None };
+    let none = Taken { body: None, bytes: None, slow: None };
     if reads(method) || body.as_ref().is_none_or(axum::body::HttpBody::is_end_stream) {
         return Ok(none);
     }
@@ -816,8 +833,9 @@ async fn request_body<'a>(
     }
     if stream {
         let (sender, chunks) = mpsc::channel(BODY_CHUNKS);
-        ferrobase_log::spawn(pump(frames, sender, limit, service.clone()));
-        return Ok(Taken { body: Some(RouteBody { chunks, limit }), bytes: None });
+        let (too_slow, slow) = oneshot::channel();
+        ferrobase_log::spawn(pump(frames, (sender, too_slow), limit, service.clone()));
+        return Ok(Taken { body: Some(RouteBody { chunks, limit }), bytes: None, slow: Some(slow) });
     }
     let mut bytes = Reservation { service, bytes: 0 };
     let gathered = before(service.clock.as_ref(), service.settings.body_wait, gather(&mut frames, limit, cap, &mut bytes)).await;
@@ -829,7 +847,7 @@ async fn request_body<'a>(
                 // The channel has room for each chunk.
                 let _ = sender.try_send(Ok(chunk));
             }
-            Ok(Taken { body: Some(RouteBody { chunks: receiver, limit }), bytes: Some(bytes) })
+            Ok(Taken { body: Some(RouteBody { chunks: receiver, limit }), bytes: Some(bytes), slow: None })
         }
         Some(Gathered::TooLarge) => {
             drain_later(service, frames);
@@ -843,18 +861,48 @@ async fn request_body<'a>(
     }
 }
 
+/// The time of waiting for the client after which a body of `read` bytes is below `min_rate` bytes per second: never
+/// before `grace`. `None` with no rate (a rate of 0, which no setting gives).
+fn rate_end(read: u64, grace: Duration, min_rate: u64) -> Option<Duration> {
+    let earned = read.saturating_mul(1000).checked_div(min_rate)?;
+    Some(grace.max(Duration::from_millis(earned)))
+}
+
 /// Reads the frames of `frames` into `sender` in chunks of at most `CHUNK_BYTES`. At `limit` bytes it sends
 /// `BodyEnd::TooLarge`; a client that goes away gives `BodyEnd::Cut`, and so does a body that sends no frame for
 /// `stream_idle`. A route that drops the receiver, and a body that is too large, end it with a drain of the rest.
-async fn pump(mut frames: BodyStream<Body>, sender: mpsc::Sender<Result<Bytes, BodyEnd>>, limit: u64, service: Arc<RouteService>) {
+///
+/// A body whose mean rate, after the grace, is below `stream_min_rate` resolves `too_slow` (the call ends with 408 and
+/// frees its place), and then the route gets `BodyEnd::Cut`. The rate counts only the time in which the pump waits for
+/// a frame of the client: a route that reads slowly does not make its client too slow.
+async fn pump(
+    mut frames: BodyStream<Body>,
+    (sender, too_slow): (mpsc::Sender<Result<Bytes, BodyEnd>>, oneshot::Sender<()>),
+    limit: u64,
+    service: Arc<RouteService>,
+) {
+    let settings = &service.settings;
+    let clock = service.clock.as_ref();
     let mut read = 0_u64;
+    let mut waited = Duration::ZERO;
     loop {
+        let left = rate_end(read, settings.stream_grace, settings.stream_min_rate).map(|end| end.saturating_sub(waited));
+        let wait = left.map_or(settings.stream_idle, |left| left.min(settings.stream_idle));
+        let start = clock.now_ms();
         let next = tokio::select! {
             biased;
             () = sender.closed() => return drain(frames, &service).await,
-            next = before(service.clock.as_ref(), service.settings.stream_idle, frames.next()) => next,
+            next = before(clock, wait, frames.next()) => next,
         };
+        let spent = u64::try_from(clock.now_ms().saturating_sub(start)).unwrap_or(0);
+        waited = waited.saturating_add(Duration::from_millis(spent));
         let frame = match next {
+            // The rate passed before the idle limit: the body is too slow.
+            None if left.is_some_and(|left| left <= settings.stream_idle) => {
+                let _ = too_slow.send(());
+                let _ = sender.send(Err(BodyEnd::Cut)).await;
+                return;
+            }
             None => {
                 let _ = sender.send(Err(BodyEnd::Cut)).await;
                 return;
@@ -1153,15 +1201,41 @@ async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, 
         session_slot: Some(slot),
     };
     // The bytes of the body count against the cap until the call has its place.
-    let answer = pool.route_holding(route, service.settings.limits, taken.bytes).await;
+    let holding = pool.route_holding(route, service.settings.limits, taken.bytes);
+    // A `stream` body that comes too slowly ends the call before its head: the drop of `holding` cuts the call and frees
+    // its place. The signal comes before the route sees the cut body, so the answer is always the 408.
+    let (answer, too_slow) = match taken.slow {
+        Some(slow) => tokio::select! {
+            biased;
+            Ok(()) = slow => (too_slow_answer(), true),
+            answer = holding => (answer, false),
+        },
+        None => (holding.await, false),
+    };
     let cookie = session.close(&answer).await;
     let mut response = answer_of(answer, parts.method == Method::HEAD);
+    if too_slow {
+        response = closing(response);
+    }
     // Only Rust writes the refresh cookie: `header_of` drops a route's own cookie of that name, and this one is the
     // cookie of the start of this call.
     if let Some(cookie) = cookie {
         response.headers_mut().append(SET_COOKIE, cookie);
     }
     response
+}
+
+/// The answer of a call whose `stream` body came below the lowest rate after the grace (`RouteSettings::stream_min_rate`).
+fn too_slow_answer() -> RouteResponse {
+    RouteResponse::Error {
+        status: 408,
+        code: "request_timeout".to_string(),
+        message: "the body came too slowly".to_string(),
+        field: None,
+        reason: None,
+        retry_after: None,
+        seq: None,
+    }
 }
 
 /// The HTTP answer of a route answer.
@@ -1621,11 +1695,22 @@ mod tests {
         let (_sender, frames) = fed();
         let (chunks, mut receiver) = mpsc::channel(BODY_CHUNKS);
         let start = Instant::now();
-        ferrobase_log::spawn(pump(frames, chunks, 1024, service.clone()));
+        ferrobase_log::spawn(pump(frames, (chunks, oneshot::channel().0), 1024, service.clone()));
         // The guard turns a missing cut into a failed assertion: the paused clock gets to it when the pump has no timer.
         let cut = tokio::time::timeout(service.settings.stream_idle * 2, receiver.recv()).await;
         assert!(matches!(cut, Ok(Some(Err(BodyEnd::Cut)))), "the body is cut at the idle limit: {cut:?}");
         assert_took(start, service.settings.stream_idle);
+    }
+
+    /// Task 11: the rate of a `stream` body counts after the grace, and each byte earns its share of a second.
+    #[test]
+    fn the_rate_end_of_a_body_is_the_grace_or_the_time_that_its_bytes_earn() {
+        let grace = Duration::from_secs(30);
+        assert_eq!(rate_end(0, grace, 16 * 1024), Some(grace));
+        assert_eq!(rate_end(16 * 1024 * 29, grace, 16 * 1024), Some(grace));
+        assert_eq!(rate_end(16 * 1024 * 60, grace, 16 * 1024), Some(Duration::from_secs(60)));
+        assert_eq!(rate_end(u64::MAX, grace, 1), Some(Duration::from_millis(u64::MAX)), "no overflow");
+        assert_eq!(rate_end(10, grace, 0), None, "a rate of 0 is no rate");
     }
 
     /// M1: a route that stops reading ends the pump at the drain limit, not at the idle limit of a client that is quiet.
@@ -1636,7 +1721,8 @@ mod tests {
         let (chunks, receiver) = mpsc::channel(BODY_CHUNKS);
         drop(receiver);
         let start = Instant::now();
-        let ended = tokio::time::timeout(service.settings.drain_wait * 2, pump(frames, chunks, 1024, service.clone())).await;
+        let pumped = pump(frames, (chunks, oneshot::channel().0), 1024, service.clone());
+        let ended = tokio::time::timeout(service.settings.drain_wait * 2, pumped).await;
         assert!(ended.is_ok(), "the pump ends at the drain limit");
         assert_took(start, service.settings.drain_wait);
     }
@@ -1647,7 +1733,7 @@ mod tests {
         let (sender, frames) = fed();
         let (chunks, mut receiver) = mpsc::channel(BODY_CHUNKS);
         let start = Instant::now();
-        let ended = ferrobase_log::spawn(pump(frames, chunks, 10, service.clone()));
+        let ended = ferrobase_log::spawn(pump(frames, (chunks, oneshot::channel().0), 10, service.clone()));
         sender.send(Ok(Bytes::from(vec![1_u8; 64]))).await.unwrap();
         assert!(matches!(receiver.recv().await, Some(Ok(chunk)) if chunk.len() == 10));
         assert!(matches!(receiver.recv().await, Some(Err(BodyEnd::TooLarge))));

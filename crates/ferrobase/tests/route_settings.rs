@@ -117,6 +117,9 @@ fn the_event_has_the_defaults_of_the_route_and_fetch_settings() {
     assert_eq!(fields["route_body_limit_mb"], 1, "{fields}");
     assert_eq!(fields["route_stream_limit_mb"], 1024, "{fields}");
     assert_eq!(fields["route_stream_limit_ms"], 600_000, "{fields}");
+    assert_eq!(fields["route_stream_calls"], defaults.route_stream_calls, "{fields}");
+    assert_eq!(fields["route_stream_grace_ms"], 30_000, "{fields}");
+    assert_eq!(fields["route_stream_min_bytes_per_second"], 16_384, "{fields}");
     assert_eq!(fields["fetch_allow_cidr"], "", "{fields}");
     assert_eq!(fields["fetch_calls"], 8, "{fields}");
     assert_eq!(fields["fetch_connections"], 256, "{fields}");
@@ -145,6 +148,24 @@ fn route_stream_limit_mb_is_in_the_event() {
 #[test]
 fn route_stream_limit_ms_is_in_the_event() {
     given("--route-stream-limit-ms", "4321", "route_stream_limit_ms", &json!(4321));
+}
+
+/// Task 11: the start names the stream cap in use, which is never above the route calls.
+#[test]
+fn route_stream_calls_is_in_the_event_at_most_the_route_calls() {
+    given("--route-stream-calls", "5", "route_stream_calls", &json!(5));
+    let fields = started_with(&["--route-stream-calls", "9", "--route-calls", "3"]);
+    assert_eq!(fields["route_stream_calls"], 3, "{fields}");
+}
+
+#[test]
+fn route_stream_grace_ms_is_in_the_event() {
+    given("--route-stream-grace-ms", "4567", "route_stream_grace_ms", &json!(4567));
+}
+
+#[test]
+fn route_stream_min_bytes_per_second_is_in_the_event() {
+    given("--route-stream-min-bytes-per-second", "2048", "route_stream_min_bytes_per_second", &json!(2048));
 }
 
 #[test]
@@ -183,12 +204,15 @@ fn lines_with(app: &str, data: &str, flag: &str, value: &str) -> Vec<Vec<String>
 /// A value above its largest value refuses the start of `serve`, `dev` and `test-server`, with the name of the flag.
 #[test]
 fn a_value_above_its_largest_value_is_refused_with_its_flag() {
-    let largest: [(&str, u64); 7] = [
+    let largest: [(&str, u64); 10] = [
         ("--route-calls", ferrobase::MAX_ROUTE_CALLS as u64),
         ("--route-wait-ms", ferrobase::MAX_ROUTE_WAIT_MS),
         ("--route-body-limit-mb", ferrobase::MAX_ROUTE_BODY_LIMIT_MB as u64),
         ("--route-stream-limit-mb", ferrobase::MAX_ROUTE_STREAM_LIMIT_MB as u64),
         ("--route-stream-limit-ms", ferrobase::MAX_ROUTE_STREAM_LIMIT_MS),
+        ("--route-stream-calls", ferrobase::MAX_ROUTE_CALLS as u64),
+        ("--route-stream-grace-ms", ferrobase::MAX_ROUTE_STREAM_GRACE_MS),
+        ("--route-stream-min-bytes-per-second", ferrobase::MAX_ROUTE_STREAM_MIN_RATE),
         ("--fetch-calls", ferrobase::MAX_FETCH_CALLS as u64),
         ("--fetch-connections", ferrobase::MAX_FETCH_CONNECTIONS as u64),
     ];

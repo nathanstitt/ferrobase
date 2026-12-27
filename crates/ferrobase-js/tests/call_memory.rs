@@ -85,8 +85,9 @@ jobs.define('read', () => { const rows = []; for (let i = 0; i < 12; i++) rows.p
 }
 
 /// A place of a thread holds the loaded size of a runtime, the growth cap and the call memory. A thread of 4 times the
-/// call memory and the cap, with a bundle of about 11 MiB, has room for 2 runtimes. A raised call that needs more places
-/// than that runs alone.
+/// call memory and the cap, with a bundle of about 11 MiB, has room for 2 runtimes. Route calls take at most half of
+/// them (Task 11), so a route call and a job fill the thread, and a second job waits. A raised call that needs more
+/// places than the thread has runs alone.
 #[test]
 fn a_place_of_a_thread_holds_the_loaded_size_and_the_growth_cap() {
     let settings =
@@ -94,15 +95,20 @@ fn a_place_of_a_thread_holds_the_loaded_size_and_the_growth_cap() {
     // Each package has the body, so the bundle holds it two times.
     let body = "const big = 'b'.repeat(9 << 19)\n";
     let routes = RoutePool::start_with(&[("notes", Some(3 * CALL_MEMORY)), ("crm", None)], settings, body);
-    let calls: Vec<_> = ["a", "b", "c"].iter().map(|gate| routes.spawn_route("crm", &format!("/big/{gate}"))).collect();
+    let call = routes.spawn_route("crm", "/big/a");
+    routes.pool.wait_for_counts(|counts| counts.shared_calls == 1);
+    let jobs: Vec<_> = (0..2).map(|_| spawn_job(&routes.runtime, &routes.pool, "hold", HOUR)).collect();
     routes.pool.wait_for_counts(|counts| counts.shared_calls + counts.waiting_calls == 3 && counts.shared_calls >= 2);
     assert_eq!((routes.pool.counts().shared_calls, routes.pool.counts().waiting_calls), (2, 1));
     let raised = routes.spawn_route("notes", "/big/raised");
-    for gate in ["a", "b", "c", "raised"] {
+    for gate in ["a", "job", "raised"] {
         routes.pool.open_for_tests(gate);
     }
-    for call in calls.into_iter().chain([raised]) {
+    for call in [call, raised] {
         assert_eq!(routes.status(call), 200);
+    }
+    for job in &jobs {
+        assert_eq!(job_result(job, "a held job"), Ok("\"held\"".to_string()));
     }
 }
 

@@ -21,7 +21,7 @@ const MIB: usize = 1024 * 1024;
 
 /// The flags of server code of `serve`, in the order of the table of spec section 13, then the flags of routes and of
 /// `fetch` (ruling 33 of plan 3b), then the flag of the writes.
-const FLAGS: [&str; 41] = [
+const FLAGS: [&str; 44] = [
     "--write-runtimes",
     "--shared-threads",
     "--runtime-memory-mb",
@@ -59,6 +59,9 @@ const FLAGS: [&str; 41] = [
     "--route-body-limit-mb",
     "--route-stream-limit-mb",
     "--route-stream-limit-ms",
+    "--route-stream-calls",
+    "--route-stream-grace-ms",
+    "--route-stream-min-bytes-per-second",
     "--fetch-allow-cidr",
     "--fetch-calls",
     "--fetch-connections",
@@ -134,6 +137,9 @@ fn the_defaults_are_those_of_the_spec() {
         route_body_limit_mb,
         route_stream_limit_mb,
         route_stream_limit,
+        route_stream_calls,
+        route_stream_grace,
+        route_stream_min_rate,
         fetch_allow_cidr,
         fetch_calls,
         fetch_connections,
@@ -143,6 +149,8 @@ fn the_defaults_are_those_of_the_spec() {
         max_change_bytes,
         loaded_memory_max_mb,
     } = settings.clone();
+    assert_eq!(route_stream_calls, 16.min((shared_threads * 102 / 2).max(1)), "Task 11: its own cap, at most the route calls");
+    assert_eq!((route_stream_grace, route_stream_min_rate), (ms(30_000), 16 * 1024));
     assert_eq!(loaded_memory_max_mb, 64);
     assert_eq!((public_url, development), (None, false), "the start sets them, not a flag");
     assert_eq!(max_change_bytes, 256 * 1024 * 1024);
@@ -467,12 +475,15 @@ fn a_retry_base_above_the_retry_max_is_refused() {
 /// concurrency panicked in the semaphore of tokio before. The twins: each largest value passes.
 #[test]
 fn a_count_above_its_largest_value_is_refused_with_its_name() {
-    let largest: [(&str, usize, &[&str]); 15] = [
+    let largest: [(&str, usize, &[&str]); 18] = [
         ("--route-calls", ferrobase::MAX_ROUTE_CALLS, &[]),
         ("--route-wait-ms", usize::try_from(ferrobase::MAX_ROUTE_WAIT_MS).unwrap(), &[]),
         ("--route-body-limit-mb", ferrobase::MAX_ROUTE_BODY_LIMIT_MB, &[]),
         ("--route-stream-limit-mb", ferrobase::MAX_ROUTE_STREAM_LIMIT_MB, &[]),
         ("--route-stream-limit-ms", usize::try_from(ferrobase::MAX_ROUTE_STREAM_LIMIT_MS).unwrap(), &[]),
+        ("--route-stream-calls", ferrobase::MAX_ROUTE_CALLS, &[]),
+        ("--route-stream-grace-ms", usize::try_from(ferrobase::MAX_ROUTE_STREAM_GRACE_MS).unwrap(), &[]),
+        ("--route-stream-min-bytes-per-second", usize::try_from(ferrobase::MAX_ROUTE_STREAM_MIN_RATE).unwrap(), &[]),
         ("--fetch-calls", ferrobase::MAX_FETCH_CALLS, &[]),
         ("--fetch-connections", ferrobase::MAX_FETCH_CONNECTIONS, &[]),
         ("--write-runtimes", ferrobase::MAX_WRITE_RUNTIMES, &[]),
@@ -626,6 +637,10 @@ fn each_flag_sets_its_field() {
         "3",
         "55",
         "57",
+        // At most the route calls, and not the default (16).
+        "7",
+        "69",
+        "73",
         "10.0.0.0/8",
         "59",
         "63",
@@ -674,6 +689,9 @@ fn each_flag_sets_its_field() {
         route_body_limit_mb: 3,
         route_stream_limit_mb: 55,
         route_stream_limit: ms(57),
+        route_stream_calls: 7,
+        route_stream_grace: ms(69),
+        route_stream_min_rate: 73,
         fetch_allow_cidr: vec!["10.0.0.0/8".parse().unwrap()],
         fetch_calls: 59,
         fetch_connections: 63,
@@ -799,6 +817,7 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         after_backlog,
         after_calls,
         route_calls,
+        stream_calls,
         registry_calls,
         registry_wait,
         listener_calls,
@@ -815,6 +834,7 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         public_url,
         development,
     } = pool;
+    assert_eq!(stream_calls, settings.route_stream_calls);
     assert_eq!(public_url.as_ref().map(url::Url::as_str), Some("https://app.example/"));
     assert!(development);
     // `App::pool_settings` gives the counts of the start; the settings alone give a new value.
@@ -885,6 +905,9 @@ fn the_route_flags_are_the_limits_of_the_http_side() {
     let routes = settings_of(&[]).routes();
     assert_eq!((routes.body_limit, routes.stream_limit), (MIB as u64, 1024 * MIB as u64));
     assert_eq!((routes.limits.wait, routes.limits.stream_call), (ms(5000), ms(600_000)));
+    assert_eq!((routes.stream_grace, routes.stream_min_rate), (ms(30_000), 16 * 1024));
+    let given = settings_of(&["--route-stream-grace-ms", "5", "--route-stream-min-bytes-per-second", "6"]).routes();
+    assert_eq!((given.stream_grace, given.stream_min_rate), (ms(5), 6));
     let routes = settings_of(&[
         "--route-wait-ms",
         "7",

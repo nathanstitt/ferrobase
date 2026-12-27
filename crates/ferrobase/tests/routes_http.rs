@@ -721,16 +721,81 @@ async fn an_upload_of_twice_the_limit_gets_the_413_every_time() {
 }
 
 /// Review of Task 13, I2(b): a `stream` route body that sends no frame for the idle limit is cut, and the route sees a cut
-/// body.
+/// body. The grace never ends, so that the rate of Task 11 (which ends the same body at 30 s with 408) does not come
+/// first: the clock of the test can run far ahead of the pump between two of its polls.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_route_body_that_goes_idle_is_cut() {
-    let served = serve_routes().await;
+    let served = serve_with(pool_settings(4), |mut settings| {
+        settings.stream_grace = Duration::MAX;
+        settings
+    })
+    .await;
     let mut socket = served.connect().await;
     let head = "POST /api/notes/stream-upload HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer t-alice\r\nTransfer-Encoding: chunked\r\n\r\n";
     socket.write_all(format!("{head}5\r\nhello\r\n").as_bytes()).await.unwrap();
     let answer = served.advance_until_done(Duration::from_secs(30), Served::read_to_close(socket)).await;
     assert!(answer.starts_with("HTTP/1.1 500"), "the route reads a cut body: {answer}");
     assert!(answer.contains("server_error"), "{answer}");
+}
+
+/// The shared calls of the pool now.
+fn shared_calls(served: &Served) -> usize {
+    served.built.pool.counts().shared_calls
+}
+
+/// Task 11 (B): a `stream` body below the lowest rate after the grace ends with 408 `request_timeout`, and its call ends,
+/// so its place comes back: a later stream call gets it. The idle limit is far, so only the rate can end the body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_body_below_the_rate_after_the_grace_ends_with_408_and_frees_its_place() {
+    let served = serve_with(PoolSettings { stream_calls: 1, ..pool_settings(4) }, |mut settings| {
+        settings.stream_idle = Duration::from_secs(3600);
+        settings.limits.wait = Duration::ZERO;
+        settings
+    })
+    .await;
+    let mut socket = served.connect().await;
+    let head = "POST /api/notes/stream-upload HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer t-alice\r\nTransfer-Encoding: chunked\r\n\r\n";
+    socket.write_all(format!("{head}5\r\nhello\r\n").as_bytes()).await.unwrap();
+    until("the slow call has its place", || shared_calls(&served) == 1).await;
+    // The twin: while the slow body holds the one stream place, another stream call gets none.
+    let busy = guard("a stream call", served.request(reqwest::Method::POST, "/ignore", Some("t-alice")).body("x").send()).await.unwrap();
+    assert_eq!(json_of(busy).await.0, 503, "the slow body holds the stream place");
+
+    let answer = served.advance_until_done(Duration::from_secs(1), Served::read_to_close(socket)).await;
+    assert!(answer.starts_with("HTTP/1.1 408"), "{answer}");
+    assert!(answer.contains("request_timeout"), "{answer}");
+    until("the call of the slow body ends", || shared_calls(&served) == 0).await;
+    let later = guard("a stream call", served.request(reqwest::Method::POST, "/ignore", Some("t-alice")).body("x").send()).await.unwrap();
+    assert_eq!(later.status().as_u16(), 200, "the place came back");
+}
+
+/// Task 11 (B), the twin: a `stream` body at the lowest rate goes on past the grace and is read to its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_body_at_the_rate_goes_on_past_the_grace() {
+    let served = serve_with(pool_settings(4), |mut settings| {
+        settings.stream_idle = Duration::from_secs(3600);
+        settings.stream_min_rate = 1024;
+        settings
+    })
+    .await;
+    let (chunks, receiver) = mpsc::channel::<Bytes>(4);
+    let body = futures_util::stream::unfold(receiver, |mut receiver| async move {
+        receiver.recv().await.map(|chunk| (Ok::<_, io::Error>(chunk), receiver))
+    });
+    let request = served.request(reqwest::Method::POST, "/stream-tally", Some("t-alice")).body(reqwest::Body::wrap_stream(body));
+    let answer = ferrobase_log::spawn(async move { request.send().await });
+    chunks.send(Bytes::from(vec![7_u8; 64 * 1024])).await.unwrap();
+    until("the server has read 64 KiB", || served.kv_rows() == 1).await;
+    // 40 s of waiting for the client: past the grace of 30 s, and 64 KiB at 1 KiB/s lasts 64 s.
+    for _ in 0..40 {
+        served.built.clock.advance(Duration::from_secs(1));
+        tokio::task::yield_now().await;
+    }
+    chunks.send(Bytes::from_static(b"hello")).await.unwrap();
+    drop(chunks);
+    let answer = guard("the answer", answer).await.unwrap().unwrap();
+    let (status, body) = json_of(answer).await;
+    assert_eq!((status, body), (200, json!({ "bytes": 64 * 1024 + 5 })));
 }
 
 /// Review of Task 13, M2: the HEAD answer of a GET that streams its body has no `Content-Length`: its length is not known.

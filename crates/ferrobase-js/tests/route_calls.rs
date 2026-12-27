@@ -776,19 +776,19 @@ routes.get('/ping', async () => new Response('pong'))",
     assert_eq!(head(&server, server.route("GET", "/ping", Some(alice()))).0, 200);
 }
 
-/// Review of Task 13, I2(b): the calls of `stream` routes hold at most a quarter of the route places (at least 1), so the
-/// normal routes keep the rest.
+/// Review of Task 13, I2(b), and Task 11: the calls of `stream` routes hold at most the stream cap (`stream_calls`), so
+/// the normal routes keep the rest.
 #[test]
-fn stream_route_calls_hold_at_most_a_quarter_of_the_route_places() {
+fn stream_route_calls_hold_at_most_the_stream_cap() {
     let server = server_with(
         "routes.get('/gate', async () => { await __test.wait('g12s'); return new Response('late') }, { stream: true })
 routes.get('/other', async () => new Response('other'), { stream: true })
 routes.get('/ping', async () => new Response('pong'))",
-        PoolSettings { route_calls: 4, ..settings() },
+        PoolSettings { route_calls: 4, stream_calls: 1, ..settings() },
     );
     let first = server.spawn_route(server.request("GET", "/gate", Some(alice()), None));
     wait_for(&server.pool, |counts| counts.shared_calls == 1);
-    // A quarter of 4 places is 1: the second stream call is refused, though 3 route places are free.
+    // A stream cap of 1: the second stream call is refused, though 3 route places are free.
     let (status, code, ..) = error_of(server.route("GET", "/other", Some(alice())));
     assert_eq!((status, code.as_str()), (503, "server_busy"));
     // The normal routes keep the rest.
@@ -799,6 +799,80 @@ routes.get('/ping', async () => new Response('pong'))",
     wait_for(&server.pool, |counts| counts.shared_calls == 0);
     // The place of the stream call is free again.
     assert_eq!(head(&server, server.route("GET", "/other", Some(alice()))).0, 200);
+}
+
+/// Gated `stream` routes and a normal route, for the tests of the caps of Task 11.
+const STREAM_GATES: &str = "routes.get('/gate/:name', async (_request, ctx) => { await __test.wait(ctx.params.name); return new Response('late') }, { stream: true })
+routes.get('/ping', async () => new Response('pong'))";
+
+/// Starts the gated stream calls `names` one after the other: each one has its place before the next starts.
+fn start_stream_calls(server: &Server, names: &[String]) -> Vec<tokio::task::JoinHandle<RouteResponse>> {
+    let mut calls = Vec::new();
+    for (index, name) in names.iter().enumerate() {
+        calls.push(server.spawn_route(server.request("GET", &format!("/gate/{name}"), Some(alice()), None)));
+        wait_for(&server.pool, move |counts| counts.shared_calls == index + 1);
+    }
+    calls
+}
+
+/// Opens the gates `names` and checks that each call answers 200.
+fn end_stream_calls(server: &Server, names: &[String], calls: Vec<tokio::task::JoinHandle<RouteResponse>>) {
+    for name in names {
+        server.pool.open_for_tests(name);
+    }
+    for call in calls {
+        let answer = server.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, call).await.expect("an answer").unwrap() });
+        assert_eq!(head(server, answer).0, 200);
+    }
+}
+
+/// Task 11 (C): the cap of the `stream` route calls is its own setting, 16 by default (the value before G125), and not a
+/// quarter of the route calls (12 of 51 at one default thread).
+#[test]
+fn sixteen_stream_calls_run_at_the_default_cap_and_the_next_is_503() {
+    let server = server_with(STREAM_GATES, PoolSettings { route_calls: 51, idle_runtimes: 0, ..shared_settings(1, 40) });
+    let names: Vec<String> = (0..16).map(|index| format!("c11s{index}")).collect();
+    let calls = start_stream_calls(&server, &names);
+    let (status, code, ..) = error_of(server.route("GET", "/gate/c11s-last", Some(alice())));
+    assert_eq!((status, code.as_str()), (503, "server_busy"), "a 17th stream call");
+    assert_eq!(head(&server, server.route("GET", "/ping", Some(alice()))).0, 200, "the normal routes keep their places");
+    end_stream_calls(&server, &names, calls);
+}
+
+/// Task 11 (C): the stream cap is never above the route cap. With 2 route calls, 2 stream calls run and the third is 503.
+#[test]
+fn the_stream_cap_is_clamped_to_the_route_cap() {
+    let server = server_with(STREAM_GATES, PoolSettings { route_calls: 2, ..settings() });
+    let names: Vec<String> = (0..2).map(|index| format!("c11c{index}")).collect();
+    let calls = start_stream_calls(&server, &names);
+    let (status, code, ..) = error_of(server.route("GET", "/gate/c11c-last", Some(alice())));
+    assert_eq!((status, code.as_str()), (503, "server_busy"), "a third stream call");
+    end_stream_calls(&server, &names, calls);
+}
+
+/// Task 11: the route cap is at most half of the places that the threads give at the loaded size, so that `after` runs
+/// and jobs keep the other half. A bundle of about 19 MiB on a thread of 8 places at loaded 0 gives 4 places (176 MiB /
+/// (19 + 20) MiB): 2 route calls run though `route_calls` is 4.
+#[test]
+fn the_route_cap_keeps_half_of_the_places_at_a_large_loaded_size() {
+    let code = format!(
+        "const big = 'b'.repeat(18 << 20)\n{STREAM_GATES}\nroutes.get('/hold/:name', async (_request, ctx) => {{ await __test.wait(ctx.params.name); return new Response(String(big.length)) }})"
+    );
+    let server = server_with(&code, PoolSettings { route_calls: 4, idle_runtimes: 0, ..settings() });
+    let mut calls = Vec::new();
+    for (index, name) in ["c11h0", "c11h1"].iter().enumerate() {
+        calls.push(server.spawn_route(server.request("GET", &format!("/hold/{name}"), Some(alice()), None)));
+        wait_for(&server.pool, move |counts| counts.shared_calls == index + 1);
+    }
+    let (status, code, ..) = error_of(server.route("GET", "/hold/c11h2", Some(alice())));
+    assert_eq!((status, code.as_str()), (503, "server_busy"), "a third route call at 4 places");
+    for name in ["c11h0", "c11h1"] {
+        server.pool.open_for_tests(name);
+    }
+    for call in calls {
+        let answer = server.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, call).await.expect("an answer").unwrap() });
+        assert_eq!(head(&server, answer).0, 200);
+    }
 }
 
 /// R13.

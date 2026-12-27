@@ -132,8 +132,9 @@ pub use instance::{Embedding, Instance, InstanceSpec, Opened, ReadOnlyHandle};
 pub use schema::load_schema;
 pub use server_code_settings::{
     FilledFrom, LogFormat, MAX_AFTER_HOOK_BACKLOG, MAX_AFTER_HOOK_CONCURRENCY, MAX_FETCH_CALLS, MAX_FETCH_CONNECTIONS, MAX_IDLE_RUNTIMES,
-    MAX_JOB_CONCURRENCY, MAX_ROUTE_BODY_LIMIT_MB, MAX_ROUTE_CALLS, MAX_ROUTE_STREAM_LIMIT_MB, MAX_ROUTE_STREAM_LIMIT_MS, MAX_ROUTE_WAIT_MS,
-    MAX_RUNTIME_QUEUE_LIMIT, MAX_SHARED_THREADS, MAX_WRITE_RUNTIMES, RouteFlags, ServerCodeFlags, ServerCodeSettings,
+    MAX_JOB_CONCURRENCY, MAX_ROUTE_BODY_LIMIT_MB, MAX_ROUTE_CALLS, MAX_ROUTE_STREAM_GRACE_MS, MAX_ROUTE_STREAM_LIMIT_MB,
+    MAX_ROUTE_STREAM_LIMIT_MS, MAX_ROUTE_STREAM_MIN_RATE, MAX_ROUTE_WAIT_MS, MAX_RUNTIME_QUEUE_LIMIT, MAX_SHARED_THREADS,
+    MAX_WRITE_RUNTIMES, RouteFlags, ServerCodeFlags, ServerCodeSettings,
 };
 use sha2::Digest;
 use static_files::StaticSite;
@@ -2361,6 +2362,9 @@ fn log_server_code_settings(settings: &ServerCodeSettings) {
         route_body_limit_mb = settings.route_body_limit_mb,
         route_stream_limit_mb = settings.route_stream_limit_mb,
         route_stream_limit_ms = ms(settings.route_stream_limit),
+        route_stream_calls = settings.route_stream_calls,
+        route_stream_grace_ms = ms(settings.route_stream_grace),
+        route_stream_min_bytes_per_second = settings.route_stream_min_rate,
         fetch_allow_cidr = %settings.fetch_allow_cidr.iter().map(ToString::to_string).collect::<Vec<_>>().join(","),
         fetch_calls = settings.fetch_calls,
         fetch_connections = settings.fetch_connections,

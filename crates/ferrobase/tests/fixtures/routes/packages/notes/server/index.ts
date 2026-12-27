@@ -126,6 +126,25 @@ routes.post(
     { stream: true }
 )
 
+// A stream route that writes a row when it has read 64 KiB of its body, so that a test knows that the server has those
+// bytes, and then answers with the count of all bytes.
+routes.post(
+    '/stream-tally',
+    async (request) => {
+        const reader = request.body!.getReader()
+        let bytes = 0
+        for (;;) {
+            const { done, value } = await reader.read()
+            if (done) break
+            const before = bytes
+            bytes += value.byteLength
+            if (before < 65536 && bytes >= 65536) await kv.set('tally', bytes)
+        }
+        return Response.json({ bytes })
+    },
+    { stream: true }
+)
+
 // A download that writes one chunk, then waits for the client to send its body, then writes the second chunk: the
 // client sends its body after it has read the first chunk, so the test needs no timer.
 routes.post(
