@@ -155,7 +155,8 @@ pub struct ServerCodeSettings {
     pub route_stream_calls: usize,
     /// `--route-stream-grace-ms`: the time of the body of a `stream` route before its rate counts, 30 s.
     pub route_stream_grace: Duration,
-    /// `--route-stream-min-bytes-per-second`: the lowest mean rate of the body of a `stream` route after the grace, 16 KiB.
+    /// `--route-stream-min-bytes-per-second`: the lowest rate of the body of a `stream` route after the grace, in the
+    /// last window of the grace's length, 16 KiB.
     pub route_stream_min_rate: u64,
     /// `--fetch-allow-cidr`: the ranges that `fetch` may reach though they are not public, none.
     pub fetch_allow_cidr: Vec<IpNet>,
