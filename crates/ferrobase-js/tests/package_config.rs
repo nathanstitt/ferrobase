@@ -20,7 +20,7 @@ use support::{CALL_MEMORY, HANG_GUARD, TestTimer};
 use zeroize::Zeroizing;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "items": {
             "fields": { "title": { "type": "text", "required": false } },

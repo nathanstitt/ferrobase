@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 
 use ferrobase_data::{PackageName, Peers, Schema, SchemaError};
 
-const NOTES: &str = r#"{"formatVersion":6,"collections":{"notes":{"fields":{"private":{"type":"bool","required":true,"default":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}}}}"#;
-const CORE: &str = r#"{"formatVersion":6,"collections":{"users":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+const NOTES: &str = r#"{"formatVersion":7,"collections":{"notes":{"fields":{"private":{"type":"bool","required":true,"default":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}}}}"#;
+const CORE: &str = r#"{"formatVersion":7,"collections":{"users":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
 
 fn package(name: &str) -> PackageName {
     PackageName::parse(name).unwrap()
@@ -15,7 +15,7 @@ fn package(name: &str) -> PackageName {
 /// the field `exists_field` of that collection.
 fn crm(target: &str, exists: &str, exists_field: &str) -> String {
     format!(
-        r#"{{"formatVersion":6,"collections":{{"deals":{{"fields":{{"note":{{"type":"relation","target":"{target}","onDelete":"restrict","required":false}}}},"indexes":[],"rules":{{"read":{{"_exists":{{"_collection":"{exists}","_on":{{"id":{{"_field":"note"}},"{exists_field}":false}}}}}},"create":null,"update":null,"delete":null}}}}}}}}"#
+        r#"{{"formatVersion":7,"collections":{{"deals":{{"fields":{{"note":{{"type":"relation","target":"{target}","onDelete":"restrict","required":false}}}},"indexes":[],"rules":{{"read":{{"_exists":{{"_collection":"{exists}","_on":{{"id":{{"_field":"note"}},"{exists_field}":false}}}}}},"create":null,"update":null,"delete":null}}}}}}}}"#
     )
 }
 

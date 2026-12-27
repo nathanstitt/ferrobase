@@ -1,6 +1,26 @@
 {
-  "formatVersion": 6,
+  "formatVersion": 7,
   "collections": {
+    "docs": {
+      "fields": {
+        "body": {
+          "type": "yjs",
+          "required": true,
+          "protectedKeys": []
+        },
+        "mode": {
+          "type": "text",
+          "required": false
+        }
+      },
+      "indexes": [],
+      "rules": {
+        "read": {},
+        "create": null,
+        "update": null,
+        "delete": null
+      }
+    },
     "items": {
       "fields": {
         "title": {

@@ -38,7 +38,7 @@ use crate::support;
 use aggregate_model::{model, same};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "parents": {
             "fields": {},

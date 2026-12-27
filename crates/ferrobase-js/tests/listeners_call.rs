@@ -30,7 +30,7 @@ use support::{HANG_GUARD, TestTimer, bundle, collect_events, job_result, seen, s
 use zeroize::Zeroizing;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": {

@@ -230,6 +230,9 @@ impl Ends {
 fn interrupt(ends: &Mutex<Ends>, heap: &Heap, control: &Control, timer: &dyn HookTimer) -> bool {
     #[cfg(feature = "test-support")]
     control.note_interrupt_poll();
+    // Read before the lock of `ends`, so that the lock of the process flags is never taken inside it.
+    #[cfg(feature = "test-support")]
+    let time_off = crate::runtime::time_interrupts_off();
     let mut ends = ends.lock().unwrap_or_else(PoisonError::into_inner);
     if ends.fired.is_some() {
         return true;
@@ -244,6 +247,10 @@ fn interrupt(ends: &Mutex<Ends>, heap: &Heap, control: &Control, timer: &dyn Hoo
         return true;
     }
     if ends.earliest().is_none() && ends.cpu.is_none() {
+        return false;
+    }
+    #[cfg(feature = "test-support")]
+    if time_off {
         return false;
     }
     let real_clock = ends.real_clock;
@@ -972,6 +979,7 @@ fn canonical(registration: &RawRegistration) -> String {
         RegistrationKind::Channel => "channel",
         RegistrationKind::ChannelRule => "channelRule",
         RegistrationKind::Listener => "listener",
+        RegistrationKind::YjsTrigger => "yjsTrigger",
         RegistrationKind::FrameAncestors => "frameAncestors",
     };
     let text = |text: Option<&str>| text.map_or_else(|| "-".to_string(), |text| format!("{}:{text}", text.len()));

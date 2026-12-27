@@ -307,9 +307,18 @@ function register(P, kind, name, collection, operation, job, attempts, run, cron
     if (index === -1) throw unavailable(name, 'a registration works only while the entry module loads')
     if (index === -2) throw new RangeErrorConstructor(`${name}: the bundle makes too many registrations`)
     MapSet(table, index, { __proto__: null, kind, operation, run, connect, P })
-    if (kind === 'job' && typeof job === 'string') MapSet(P.jobNames, job, true)
-    // A function rule of a channel names its registration by this index (`channelRuleSpec`).
+    if (kind === 'job' && typeof job === 'string') MapSet(P.jobNames, job, true)    // A function rule of a channel names its registration by this index (`channelRuleSpec`).
     return index
+}
+
+// The function of a trigger runs as a job: `runCall` compares the kind of the entry with the kind of the call.
+function registerTrigger(P, field, handler, options) {
+    const name = 'yjs.onAppend'
+    const delay = yjsOption(name, options, 'delayMs', (_name, value) => (typeof value === 'number' ? `${value}` : '<not a number>'))
+    const run = typeof handler === 'function' ? (ctx) => handler(ctx.payload, ctx) : handler
+    // The record names the field as its collection and the delay as its payload.
+    const index = register(P, 'yjsTrigger', name, field, null, null, null, run, null, null, delay)
+    MapSet(table, index, { __proto__: null, kind: 'job', operation: null, run, connect: undefined, P })
 }
 
 /**
@@ -1260,6 +1269,147 @@ function secretsOf(P) {
 // `unavailable_here` at the load, in a guard or a hook, and in a transaction, as `fetch` does.
 function pushOf(P) {
     return ObjectFreeze({ send: (options) => pushSend(P, options), removeDevices: (options) => pushRemoveDevices(P, options) })
+}
+
+// `yjs` (spec 2d section 15): each function is a request of the database primitive with the op `yjs.<name>`, with the
+// update or the state as bytes. In `db.transaction`, `apply`, `restore` and `createVersion` join the transaction.
+function yjsOf(P) {
+    return ObjectFreeze({
+        state: inCallOnly('yjs.state', (target, options) => yjsState(P, target, options)),
+        apply: inCallOnly('yjs.apply', (target, update, options) => yjsApply(P, target, update, options)),
+        createVersion: inCallOnly('yjs.createVersion', (target, options) => yjsCreateVersion(P, target, options)),
+        versions: inCallOnly('yjs.versions', (target) => yjsVersions(P, target)),
+        deleteVersion: inCallOnly('yjs.deleteVersion', (target, version) => yjsDeleteVersion(P, target, version)),
+        restore: inCallOnly('yjs.restore', (target, version, options) => yjsRestore(P, target, version, options)),
+        shareToken: inCallOnly('yjs.shareToken', (options) => yjsShareToken(P, options)),
+        onAppend: (field, handler, options) => registerTrigger(P, field, handler, options),
+    })
+}
+
+/** The members of an error of `yjs` that other errors do not have. */
+const YJS_ERROR_MEMBERS = ['seq', 'cause', 'applied', 'slices']
+
+/** Sends one `yjs` request with the bytes `bytes`, and gives the value and the bytes of the answer. */
+async function yjsAsk(P, name, fields, bytes) {
+    const message = { __proto__: null, op: name, name, view: openTransactions > 0 ? 'tx' : 'ctx', as: null }
+    const keys = ReflectOwnKeys(fields)
+    for (let i = 0; i < keys.length; i++) defineValue(message, keys[i], fields[keys[i]])
+    const pair = await P.requestBytes(JSONStringify(safeCopy(message, 0, null)), bytes)
+    const answer = JSONParse(pair[0])
+    if (answer.diverged === true) jobRunId = null
+    if (answer.error !== undefined) {
+        const error = answer.error
+        const thrown = new FerrobaseError(error.code, error.message)
+        for (let i = 0; i < YJS_ERROR_MEMBERS.length; i++) {
+            const key = YJS_ERROR_MEMBERS[i]
+            if (error[key] !== undefined && error[key] !== null) defineValue(thrown, key, error[key])
+        }
+        throw thrown
+    }
+    return { __proto__: null, value: answer.ok, bytes: pair[1] }
+}
+
+function yjsObject(name, value, what) {
+    if (value === null || typeof value !== 'object') throw typeError(name, `${what} must be an object`)
+    return value
+}
+
+function yjsString(name, value, what) {
+    if (typeof value !== 'string') throw typeError(name, `${what} must be a string`)
+    return value
+}
+
+/** `{ collection, id, field }`, the field of one row. */
+function yjsTarget(name, target) {
+    yjsObject(name, target, 'the target')
+    return {
+        __proto__: null,
+        collection: collectionArg(name, ownOption(name, target, 'collection')),
+        id: idArg(name, ownOption(name, target, 'id')),
+        field: yjsString(name, ownOption(name, target, 'field'), 'the field'),
+    }
+}
+
+/** The option `key` of `options`, or null; `check` reads a value that is there. */
+function yjsOption(name, options, key, check) {
+    if (options === undefined) return null
+    const value = ownOption(name, yjsObject(name, options, 'the options'), key)
+    return value === undefined ? null : check(name, value, key)
+}
+
+function yjsSeq(name, value, what) {
+    if (!NumberIsInteger(value) || value < 0) throw typeError(name, `${what} must be an integer of 0 or more`)
+    return value
+}
+
+async function yjsState(P, target, options) {
+    const name = 'yjs.state'
+    const fields = { __proto__: null, target: yjsTarget(name, target), seq: yjsOption(name, options, 'seq', yjsSeq) }
+    const answer = await yjsAsk(P, name, fields)
+    return { state: new Uint8ArrayConstructor(answer.bytes), seq: answer.value.seq }
+}
+
+async function yjsApply(P, target, update, options) {
+    const name = 'yjs.apply'
+    const fields = {
+        __proto__: null,
+        target: yjsTarget(name, target),
+        expectSeq: yjsOption(name, options, 'expectSeq', yjsSeq),
+        version: yjsOption(name, options, 'version', yjsString),
+    }
+    if (!ArrayBufferIsView(update) || TypedArrayTag(update) !== 'Uint8Array') throw typeError(name, 'the update must be a Uint8Array')
+    return (await yjsAsk(P, name, fields, bytesOf(update))).value
+}
+
+async function yjsCreateVersion(P, target, options) {
+    const name = 'yjs.createVersion'
+    const fields = {
+        __proto__: null,
+        target: yjsTarget(name, target),
+        label: yjsOption(name, options, 'label', yjsString),
+        kind: yjsOption(name, options, 'kind', yjsString),
+    }
+    return (await yjsAsk(P, name, fields)).value
+}
+
+async function yjsVersions(P, target) {
+    const name = 'yjs.versions'
+    return (await yjsAsk(P, name, { __proto__: null, target: yjsTarget(name, target) })).value
+}
+
+async function yjsDeleteVersion(P, target, version) {
+    const name = 'yjs.deleteVersion'
+    const fields = { __proto__: null, target: yjsTarget(name, target), version: yjsString(name, version, 'the version id') }
+    return (await yjsAsk(P, name, fields)).value
+}
+
+async function yjsRestore(P, target, version, options) {
+    const name = 'yjs.restore'
+    const fields = {
+        __proto__: null,
+        target: yjsTarget(name, target),
+        version: yjsString(name, version, 'the version id'),
+        expectSeq: yjsOption(name, options, 'expectSeq', yjsSeq),
+    }
+    return (await yjsAsk(P, name, fields)).value
+}
+
+async function yjsShareToken(P, options) {
+    const name = 'yjs.shareToken'
+    yjsObject(name, options, 'the options')
+    const share = yjsObject(name, ownOption(name, options, 'share'), 'share')
+    const fields = {
+        __proto__: null,
+        target: yjsTarget(name, ownOption(name, options, 'document')),
+        role: yjsString(name, ownOption(name, options, 'role'), 'role'),
+        share: {
+            __proto__: null,
+            collection: collectionArg(name, ownOption(name, share, 'collection')),
+            id: idArg(name, ownOption(name, share, 'id')),
+        },
+        expiresAt: yjsSeq(name, ownOption(name, options, 'expiresAt'), 'expiresAt'),
+    }
+    return (await yjsAsk(P, name, fields)).value
 }
 
 // `convert` (plan 2d-4, ruling 14): the functions are in `web/convert.js`. Each is a side request and throws
@@ -3341,6 +3491,7 @@ export function bind() {
         pages: pagesOf(P),
         rpc: rpcOf(P),
         channels: channelsOf(P),
+        yjs: yjsOf(P),
         listeners: listenerApiOf(P),
         kv: P.kv,
         files: filesOf(P),

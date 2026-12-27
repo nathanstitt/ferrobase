@@ -14,7 +14,7 @@ export interface LoggedStatement {
 }
 
 function value(input: unknown): SqlValue {
-    if (input === null || typeof input === 'string' || typeof input === 'number') return input
+    if (input === null || typeof input === 'string' || typeof input === 'number' || input instanceof Uint8Array) return input
     if (typeof input === 'bigint') return Number(input)
     throw new Error(`node:sqlite gave a value of type ${typeof input}`)
 }

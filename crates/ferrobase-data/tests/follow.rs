@@ -23,7 +23,7 @@ const RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 fn core_schema() -> Schema {
     let json = format!(
         r#"{{
-        "formatVersion": 6,
+        "formatVersion": 7,
         "collections": {{
             "users": {{ "fields": {{ "name": {{ "type": "text", "required": false }} }}, "indexes": [], "rules": {ALL} }},
             "user_groups": {{ "fields": {{ "name": {{ "type": "text", "required": true }} }}, "indexes": [], "rules": {ALL} }},
@@ -44,7 +44,7 @@ fn core_schema() -> Schema {
 fn schema() -> Schema {
     let json = format!(
         r#"{{
-        "formatVersion": 6,
+        "formatVersion": 7,
         "collections": {{
             "items": {{ "fields": {{ "title": {{ "type": "text", "required": false }} }}, "indexes": [], "rules": {ALL} }}
         }}

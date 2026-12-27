@@ -21,7 +21,7 @@ use ferrobase_data::{
 use ferrobase_sync::test_support::Client;
 use serde_json::{Value, json};
 
-const SCHEMA: &str = r#"{"formatVersion":6,"collections":{
+const SCHEMA: &str = r#"{"formatVersion":7,"collections":{
     "sealed":{"fields":{"title":{"type":"text","required":true}},"indexes":[],"rules":{"read":{"_or":[]},"create":null,"update":null,"delete":null}},
     "plain":{"fields":{"title":{"type":"text","required":true}},"indexes":[],"rules":{"read":{"_or":[]},"create":null,"update":null,"delete":null}}}}"#;
 

@@ -149,6 +149,10 @@ export function faulty(inner: QueueStorage): { storage: QueueStorage; faults: Fa
             return this.inner.notices
         }
 
+        get documents() {
+            return this.inner.documents
+        }
+
         durable(): Promise<boolean | null> {
             return this.inner.durable()
         }

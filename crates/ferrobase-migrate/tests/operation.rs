@@ -572,7 +572,7 @@ fn seq_and_horizon(conn: &Connection) -> (i64, i64) {
 
 /// The schema of `demo/notes` with `body` and `pinned`.
 fn notes_schema() -> ferrobase_data::Schema {
-    let schema_json = r#"{"formatVersion":6,"collections":{
+    let schema_json = r#"{"formatVersion":7,"collections":{
         "notes":{"fields":{"body":{"type":"text","required":false},"pinned":{"type":"int","required":false}},"indexes":[],
             "rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
     ferrobase_data::Schema::from_compiled(&name("demo"), schema_json).expect("schema")

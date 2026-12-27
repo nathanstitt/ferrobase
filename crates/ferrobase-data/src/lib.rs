@@ -15,6 +15,7 @@ mod build_identity;
 mod build_runs;
 mod call_seq;
 mod capture;
+mod checkpoint;
 pub mod connection;
 mod cron;
 pub mod database;
@@ -65,6 +66,7 @@ mod users_fields;
 mod wire;
 mod write_guard;
 mod write_key;
+pub mod yjs;
 
 pub use after_rows::{AfterSet, HookRef};
 pub use aggregate::{
@@ -79,6 +81,8 @@ pub use audit_read::{AuditCursor, AuditLogError, AuditOp, AuditPage, AuditQuery,
 pub use authority::{Authority, CheckOperation};
 pub use build_identity::{AppBuild, BuildIdentity, PackageBuild, ServerBuild};
 pub use call_seq::CallSeq;
+#[cfg(any(test, feature = "test-support"))]
+pub use checkpoint::{CheckpointEvent, CheckpointMode, OnCheckpoint};
 pub use connection::MAX_STORED_VALUE_BYTES;
 pub use cron::CronRow;
 pub use database::{
@@ -107,7 +111,7 @@ pub use kv::{KvAnswer, KvOp, MAX_KV_KEY_BYTES, MAX_KV_LIMIT_MAX, MAX_KV_LIST, MA
 pub use names::test_id;
 pub use names::{
     APP_PACKAGE, BUILTIN_PACKAGE, CollectionName, MAX_PACKAGE_NAME_BYTES, NameError, PackageName, RESERVED_PACKAGE_NAMES, RowId, UlidMaker,
-    UserId, after_run_ulid, first_table_word, is_ulid, job_ulid, new_ulid, table_owner,
+    UserId, after_run_ulid, first_table_word, is_ulid, job_ulid, new_ulid, table_owner, ulid_bits, ulid_of_bits,
 };
 pub use offboard::{
     MAX_COUNT, MAX_COUNT_KEYS, OffboardCounts, OffboardError, OffboardInput, OffboardParties, OffboardPhase, OffboardPlan, OffboardReport,
@@ -131,7 +135,10 @@ pub use scalar::test_user;
 pub use scalar::{
     MAX_DATE, MAX_INT, MAX_JSON_DEPTH, NotAScalar, Row, Scalar, SessionKindValue, SessionValues, StoredJson, StoredValueError, User, Value,
 };
-pub use schema::{Collection, Field, FieldType, FileOptions, FilterSql, Index, OnDelete, Peers, Rules, Schema, SchemaError, index_name};
+pub use schema::{
+    Collection, Extractor, Field, FieldType, FileOptions, FilterSql, Index, OnDelete, Peers, Rules, Schema, SchemaError, YjsOptions,
+    YjsText, index_name,
+};
 pub use search::{
     Analyzer, CheckedSearch, IndexNames, IndexObjects, MAX_SEARCH_FIELDS, MAX_SEARCH_OPS, MAX_SEARCH_TERMS, MAX_SEARCH_TEXT_BYTES,
     MAX_SNIPPET_TOKENS, MAX_SNIPPETS, MIN_PREFIX_CHARS, SEARCH_OPS_INTERVAL, Scope, SearchEngine, SearchError, SearchIndex, SearchQuery,
@@ -143,8 +150,8 @@ pub use seat::{SeatHook, SeatScript};
 pub use server_read::{ByteStop, FindQuery, MAX_FIND_ROWS, RowsWithin};
 pub use session::{
     Busy, DbError, HookAuthority, HookCall, HookDeadline, HookError, HookInput, HookKind, HookLimits, HookOutcome, HookReply, HookSession,
-    HookTable, JobChecked, JobCommit, Limit, NoServerCode, OpKind, Operation, Origin, RecordChange, ServerCode, TimeoutKind, TxReply,
-    TxRequest, TxServer, WriteSource, Written, call_backstop, hook_wall_default, transaction_wall_default, write_error,
+    HookTable, JobChecked, JobCommit, Limit, NewVersion, NoServerCode, OpKind, Operation, Origin, RecordChange, ServerCode, TimeoutKind,
+    TxReply, TxRequest, TxServer, WriteSource, Written, call_backstop, hook_wall_default, transaction_wall_default, write_error,
 };
 pub use shifted_clock::ShiftedClock;
 pub use trace::{Entered, TraceContext};
@@ -159,3 +166,9 @@ pub use wire::{Json, condition_from_str, read_condition, write_condition};
 pub use write_guard::GuardHold;
 pub use write_guard::{Decided, GUARD_ATTEMPTS, GuardRead, GuardedOp, GuardedVersion, WriteGuard, WriteGuards, with_guard_retries};
 pub use write_key::{Cut, JobWriteKey, WriteKey, WriteKeyError};
+#[cfg(any(test, feature = "test-support"))]
+pub use yjs::YjsAppendFault;
+pub use yjs::{
+    AppendBatch, AppendRefusal, Appended, BatchSource, Compacted, DocTarget, DocumentId, Loaded, ShareSource, StoreError, VersionKind,
+    VersionRow, VersionWrite,
+};

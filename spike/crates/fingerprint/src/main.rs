@@ -70,10 +70,8 @@ fn native_hash(pkg: &Path) -> anyhow::Result<(String, usize)> {
             }
         }
     }
-    let mut rel: Vec<(String, PathBuf)> = files
-        .into_iter()
-        .map(|p| (p.strip_prefix(pkg).unwrap().to_string_lossy().replace('\\', "/"), p))
-        .collect();
+    let mut rel: Vec<(String, PathBuf)> =
+        files.into_iter().map(|p| (p.strip_prefix(pkg).unwrap().to_string_lossy().replace('\\', "/"), p)).collect();
     rel.sort();
     let mut hasher = Sha256::new();
     for (name, path) in &rel {
@@ -147,7 +145,10 @@ fn main() -> anyhow::Result<()> {
     let fingerprint = hex(&Sha256::digest(text.as_bytes()))[..20].to_string();
     if args.iter().any(|a| a == "--json") {
         let packages: Vec<_> = linked.iter().map(|(n, v, c)| serde_json::json!({"name": n, "version": v, "nativeFiles": c})).collect();
-        println!("{}", serde_json::to_string_pretty(&serde_json::json!({"fingerprint": fingerprint, "inputs": inputs, "packages": packages}))?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({"fingerprint": fingerprint, "inputs": inputs, "packages": packages}))?
+        );
     } else {
         eprint!("{text}");
         println!("{fingerprint}");

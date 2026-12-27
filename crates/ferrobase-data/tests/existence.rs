@@ -21,7 +21,7 @@ use scripted::{Script, Scripted, Seen, keeps, never_ends};
 /// delete it. `logs`: open rules; a full-authority write of a log row runs the `before` hook that makes a nested
 /// write as a user.
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": {

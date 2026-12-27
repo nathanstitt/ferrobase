@@ -25,7 +25,7 @@ use support::{CALL_MEMORY, HANG_GUARD, TestTimer};
 
 /// `users` with the fields of the seat check, as the auth crate has it.
 const CORE_SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "users": {
             "fields": {
@@ -44,7 +44,7 @@ const CORE_SCHEMA: &str = r#"{
 }"#;
 
 const ITEMS_SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "items": {
             "fields": { "title": { "type": "text", "required": false } },

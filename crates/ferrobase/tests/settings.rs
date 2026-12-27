@@ -507,8 +507,9 @@ fn server_sessions_at_or_above_the_write_runtimes_are_refused() {
 #[test]
 fn one_write_runtime_starts_with_no_server_session() {
     let app = example_with_looping_hook();
-    // The example's `drive` defines a job, which needs a server session: the app of this test has hooks only.
+    // The example's `drive` and `driveref` define jobs, which need a server session: the app of this test has hooks only.
     std::fs::remove_dir_all(app.path().join("packages/drive")).unwrap();
+    std::fs::remove_dir_all(app.path().join("packages/driveref")).unwrap();
     let data = ferrobase_testlog::private_tempdir();
     let (_server, stderr) = spawn_serve(app.path(), data.path(), &["--write-runtimes", "1", "--log-format", "json"], "ferrobase=info");
     let started = line_where(stderr, |line| line.contains("server_code_settings"));

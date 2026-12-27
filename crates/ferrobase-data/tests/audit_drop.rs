@@ -12,12 +12,12 @@ use ferrobase_data::{AuditEntry, AuditSet, Authority, CollectionName, Database, 
 use ferrobase_migrate::{Decisions, MigrationFile, OperationWork, PackageMigrations, SkipDataSteps};
 
 /// `items` and `gone`, each with a field `title`; each user may write them.
-const ITEMS_AND_GONE: &str = r#"{"formatVersion":6,"collections":{
+const ITEMS_AND_GONE: &str = r#"{"formatVersion":7,"collections":{
     "items":{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}},
     "gone":{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
 
 /// One collection `items` with a field `title`; each user may write it.
-const ITEMS: &str = r#"{"formatVersion":6,"collections":{
+const ITEMS: &str = r#"{"formatVersion":7,"collections":{
     "items":{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
 
 const HEADER: &str = "-- ferrobase migration, format 1\n";
@@ -198,7 +198,7 @@ fn an_operation_whose_up_drops_a_collection_deletes_its_audit_rows_and_raises() 
 }
 
 /// `demo` after a change of `gone` that the generator makes as a rebuild: the field `title` is renamed to `note`.
-const ITEMS_AND_GONE_REBUILT: &str = r#"{"formatVersion":6,"collections":{
+const ITEMS_AND_GONE_REBUILT: &str = r#"{"formatVersion":7,"collections":{
     "items":{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}},
     "gone":{"fields":{"note":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
 

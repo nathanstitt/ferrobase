@@ -19,7 +19,7 @@ use ferrobase_data::{
 use scripted::Scripted;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": false } },
@@ -495,7 +495,7 @@ fn seed_put_refuses_a_work_that_does_not_write_its_row() {
 /// The schema of the file tests of `seed_put` (plan mail-2, Task 14): `demo/docs` with the file field `doc` of at most 10
 /// bytes of `text/plain`.
 const FILE_SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "docs": {
             "fields": { "doc": { "type": "file", "required": false, "public": false, "maxBytes": 10, "types": ["text/plain"], "thumbs": [] } },

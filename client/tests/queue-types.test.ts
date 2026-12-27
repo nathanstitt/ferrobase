@@ -157,7 +157,7 @@ describe('the types of the offline write queue', () => {
         expectTypeOf(sqlQueue).parameter(0).toEqualTypeOf<SqlDriver>()
         expectTypeOf<SqlDriver['open']>().returns.toEqualTypeOf<Promise<SqlDatabase>>()
         expectTypeOf<SqlDatabase>().toExtend<SqlRunner>()
-        expectTypeOf<SqlValue>().toEqualTypeOf<string | number | null>()
+        expectTypeOf<SqlValue>().toEqualTypeOf<string | number | Uint8Array | null>()
     })
 
     it('the public storage factories take no format (the format is a seam of the tests only)', () => {

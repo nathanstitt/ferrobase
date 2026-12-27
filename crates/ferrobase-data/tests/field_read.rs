@@ -13,7 +13,7 @@ use crate::support;
 /// rule cannot name a field that has a read rule).
 /// `pay`: the row's read rule reads `amount`, which nobody but an admin may read.
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "people": {
             "fields": {

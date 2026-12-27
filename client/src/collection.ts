@@ -142,6 +142,7 @@ const FIELD_KINDS: Readonly<Record<CompiledField['type'], ValueKind | null>> = {
     enum: 'text',
     relation: 'text',
     file: 'text',
+    yjs: 'text',
     int: 'number',
     real: 'number',
     date: 'number',
@@ -676,8 +677,9 @@ function utf8Bytes(text: string): number {
 
 /**
  * The first value of a row or a set that the schema refuses, as an `invalid_row` error that names the
- * field: an unknown field, null for a field that cannot hold null, an enum value outside the list, a text
- * above the `maxBytes` of its field, or an int or a date that is not an integer in its range. The server checks the same and more; this gives a fast,
+ * field: an unknown field, a derived field, null for a field that cannot hold null, an enum value outside the list, a
+ * text above the `maxBytes` of its field, or an int or a date that is not an integer in its range. The server checks
+ * the same and more; this gives a fast,
  * clear error before the write leaves the client.
  */
 function schemaProblem(address: string, definition: CompiledCollection, values: Row): FerrobaseError | null {
@@ -689,6 +691,9 @@ function schemaProblem(address: string, definition: CompiledCollection, values: 
         const field = definition.fields[name]
         if (field === undefined) {
             return invalid(name, `does not exist (fields: ${['id', ...Object.keys(definition.fields)].join(', ')})`)
+        }
+        if (field.type === 'text' && field.derived === true) {
+            return invalid(name, 'is derived: only the server writes it')
         }
         if (value === null) {
             if (field.required || field.default !== undefined) {
@@ -735,7 +740,7 @@ function checkOps(address: string, definition: CompiledCollection, ops: readonly
 
 /**
  * The row of the insert as the server will store it: each field that the insert leaves out (or gives
- * as `undefined`) gets its default, or null when it can hold null. So the optimistic row is the row
+ * as `undefined`) gets its default, or null when it can hold null; a derived field is left out. So the optimistic row is the row
  * that the server confirms. Each row gets its own copy of a default, so that a change of a json value
  * in one row changes no other row and not the schema. `_version` is 0 until the server's row replaces it.
  *
@@ -747,7 +752,9 @@ function filledRow(definition: CompiledCollection, value: Record<string, unknown
     const stored = typeof value._version === 'number'
     const row: Record<string, unknown> = stored ? { ...value } : Object.fromEntries(Object.entries(value).filter(([, field]) => field !== undefined))
     for (const [name, field] of Object.entries(definition.fields)) {
-        if (!(name in row)) {
+        // No row that a user gets holds a derived field, so the optimistic row does not hold one either.
+        const derived = field.type === 'text' && field.derived === true
+        if (!(name in row) && !derived) {
             if (field.default !== undefined) {
                 // A default is a JSON value. A JSON copy runs on every engine; `structuredClone` is not in all of them.
                 row[name] = JSON.parse(JSON.stringify(field.default))

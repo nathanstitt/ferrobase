@@ -16,7 +16,7 @@ use ferrobase_data::{
 const CAP: u64 = 2 * 1024 * 1024;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "folders": {
             "fields": { "title": { "type": "text", "required": false } },

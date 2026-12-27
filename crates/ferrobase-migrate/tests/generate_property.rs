@@ -238,7 +238,7 @@ fn backfill_for(b: &Schema, a_rows: &Rows, mapping: &Mapping, path: &str, p: &mu
         FieldType::Bool => p.chance(1, 2).to_string(),
         FieldType::Date => p.pick(&schemas::DATES).to_string(),
         FieldType::Enum(values) => json(p.pick(values).clone().into()),
-        FieldType::File(_) => json(ferrobase_data::test_id("file").into()),
+        FieldType::File(_) | FieldType::Yjs(_) => json(ferrobase_data::test_id("file").into()),
         FieldType::Json => loop {
             let candidate = *p.pick(&schemas::JSONS);
             if candidate != "null" {

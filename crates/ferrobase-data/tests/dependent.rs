@@ -24,7 +24,7 @@ use crate::support;
 /// `notes` is dependent: a note is visible to a member of its project. `members` has a pure read rule:
 /// a user reads the own member rows. `members` declares an index on `project`.
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "projects": {
             "fields": { "name": { "type": "text", "required": false } },
@@ -652,7 +652,7 @@ fn a_dependent_query_searches_the_index_of_the_dependency() {
 /// The membership of ruling 8 of plan mail-2 on `notes`: a direct `members` row of the note's mailbox for the user, or a
 /// `members` row of the mailbox whose group has the user (a join step through `group_members`).
 const GROUP_SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "mailboxes": { "fields": { "name": { "type": "text", "required": false } }, "indexes": [],
             "rules": { "read": {}, "create": {}, "update": {}, "delete": {} } },

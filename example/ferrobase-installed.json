@@ -11,6 +11,7 @@
         "packages/calendar": {},
         "packages/contacts": {},
         "packages/drive": {},
+        "packages/driveref": {},
         "packages/notes": {}
     }
 }

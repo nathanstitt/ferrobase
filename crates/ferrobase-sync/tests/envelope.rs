@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": true } },
@@ -56,11 +56,12 @@ fn hello_parses_from_the_json_of_the_spec() {
     let text = format!(
         r#"{{"t":"hello","protocol":9,"token":"{alice}","schemaVersion":null,"build":null,"platform":null,"resume":"9f2c41d07a6be3184c55e0a2d7f1b936"}}"#
     );
-    let ClientMessage::Hello { protocol, token, schema_version, build, platform, resume } = serde_json::from_str(&text).unwrap() else {
+    let ClientMessage::Hello { protocol, token, share, schema_version, build, platform, resume } = serde_json::from_str(&text).unwrap()
+    else {
         panic!("not a hello")
     };
     assert_eq!(protocol, 9);
-    assert_eq!(token, alice);
+    assert_eq!((token.as_deref(), share), (Some(alice.as_str()), None));
     assert_eq!((schema_version, build, platform), (None, None, None));
     assert_eq!(resume.as_deref(), Some("9f2c41d07a6be3184c55e0a2d7f1b936"));
 
@@ -92,6 +93,8 @@ fn hello_refuses_an_unknown_key_and_a_protocol_that_is_not_an_unsigned_integer()
         // A key that is there must have its type: null is no token (1c Task 13).
         r#"{"t":"hello","protocol":9,"token":null}"#.to_string(),
         r#"{"t":"hello","protocol":9,"token":5}"#.to_string(),
+        r#"{"t":"hello","protocol":9,"share":null}"#.to_string(),
+        r#"{"t":"hello","protocol":9,"share":5}"#.to_string(),
         format!(r#"{{"t":"hello","protocol":"1","token":"{alice}"}}"#),
         format!(r#"{{"t":"hello","protocol":-1,"token":"{alice}"}}"#),
         format!(r#"{{"t":"hello","protocol":1.5,"token":"{alice}"}}"#),
@@ -109,7 +112,7 @@ fn ready_and_the_refusal_serialize_to_the_json_of_the_spec() {
         session: "9f2c41d07a6be3184c55e0a2d7f1b936".into(),
         resumed: true,
         time: 1_765_065_600_000,
-        user: ReadyUser { id: UserId::from("01JEXAMPLE0000000000000001"), role: "member".into() },
+        user: Some(ReadyUser { id: UserId::from("01JEXAMPLE0000000000000001"), role: "member".into() }),
         auth: ReadyAuth { kind: "user", mfa: false, scopes: None, package: None, reason: None },
         limits: WireLimits {
             max_frame_bytes: 1_048_576,
@@ -126,11 +129,18 @@ fn ready_and_the_refusal_serialize_to_the_json_of_the_spec() {
             max_calls_in_flight: 16,
             max_channels: 64,
             max_channel_bytes: 16_384,
+            max_documents: 32,
+            max_update_bytes: 262_144,
+            chunk_bytes: 262_144,
+            chunk_window: 8,
+            max_transfer_bytes: 67_108_864,
+            yjs_rate_per_second: 100,
+            yjs_rate_burst: 400,
         },
     };
     assert_eq!(
         serde_json::to_string(&ready).unwrap(),
-        r#"{"t":"ready","protocol":9,"seq":57,"schemaVersion":"4be1c0d9a2f37e6b18d5c4a09e7f2b61","session":"9f2c41d07a6be3184c55e0a2d7f1b936","resumed":true,"time":1765065600000,"user":{"id":"01JEXAMPLE0000000000000001","role":"member"},"auth":{"kind":"user","mfa":false,"scopes":null,"package":null,"reason":null},"limits":{"maxFrameBytes":1048576,"maxLimit":1000,"maxSnapshotRows":10000,"maxSubscriptions":100,"writeKeyRetentionSeconds":604800,"ratePerSecond":50,"rateBurst":200,"keyValues":10000,"keySetBytes":1048576,"connectionKeyValues":100000,"callLimitMs":10000,"maxCallsInFlight":16,"maxChannels":64,"maxChannelBytes":16384}}"#
+        r#"{"t":"ready","protocol":9,"seq":57,"schemaVersion":"4be1c0d9a2f37e6b18d5c4a09e7f2b61","session":"9f2c41d07a6be3184c55e0a2d7f1b936","resumed":true,"time":1765065600000,"user":{"id":"01JEXAMPLE0000000000000001","role":"member"},"auth":{"kind":"user","mfa":false,"scopes":null,"package":null,"reason":null},"limits":{"maxFrameBytes":1048576,"maxLimit":1000,"maxSnapshotRows":10000,"maxSubscriptions":100,"writeKeyRetentionSeconds":604800,"ratePerSecond":50,"rateBurst":200,"keyValues":10000,"keySetBytes":1048576,"connectionKeyValues":100000,"callLimitMs":10000,"maxCallsInFlight":16,"maxChannels":64,"maxChannelBytes":16384,"maxDocuments":32,"maxUpdateBytes":262144,"chunkBytes":262144,"chunkWindow":8,"maxTransferBytes":67108864,"yjsRatePerSecond":100,"yjsRateBurst":400}}"#
     );
     assert_eq!(serde_json::to_string(&ServerMessage::Pong).unwrap(), r#"{"t":"pong"}"#);
     let refusal = ServerMessage::Error {
@@ -201,7 +211,9 @@ async fn protocol_9_gets_ready_with_every_field() {
             "maxFrameBytes": 1_048_576, "maxLimit": 1000, "maxSnapshotRows": 10_000, "maxSubscriptions": 100,
             "writeKeyRetentionSeconds": 604_800, "ratePerSecond": 50, "rateBurst": 200,
             "keyValues": 10_000, "keySetBytes": 1_048_576, "connectionKeyValues": 100_000,
-            "callLimitMs": 30_000, "maxCallsInFlight": 16, "maxChannels": 64, "maxChannelBytes": 16_384
+            "callLimitMs": 30_000, "maxCallsInFlight": 16, "maxChannels": 64, "maxChannelBytes": 16_384,
+            "maxDocuments": 32, "maxUpdateBytes": 262_144, "chunkBytes": 262_144, "chunkWindow": 8,
+            "maxTransferBytes": 67_108_864, "yjsRatePerSecond": 100, "yjsRateBurst": 400
         }),
     );
     let mut keys: Vec<&str> = ready.as_object().unwrap().keys().map(String::as_str).collect();

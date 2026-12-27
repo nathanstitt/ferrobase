@@ -33,7 +33,7 @@ const GOOD: PackageDecl = PackageDecl {
     crate_name: "demo-crate",
     description: "A demo package",
     peer_versions: &[],
-    schema: Some(r#"{"formatVersion":6,"collections":{}}"#),
+    schema: Some(r#"{"formatVersion":7,"collections":{}}"#),
     migrations: &[EmbeddedMigration { name: "0001_init.sql", sql: HEADER }],
     private_tables: &["_demo_state"],
     registries: &[HOOKS],
@@ -583,7 +583,7 @@ fn js_manifest(window: &str) -> Result<(), ManifestError> {
 
 /// The schema of the audit tests: `notes` is read by its owner only and has a relation of each kind; `projects` is read
 /// by each user, `teams` by a member only.
-const AUDITED: &str = r#"{"formatVersion":6,"collections":{
+const AUDITED: &str = r#"{"formatVersion":7,"collections":{
     "projects":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}},
     "teams":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{"_user":{"role":{"_eq":"member"}}},"create":null,"update":null,"delete":null}},
     "notes":{"fields":{

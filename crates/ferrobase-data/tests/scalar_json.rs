@@ -4,7 +4,7 @@ use ferrobase_data::{Authority, CollectionName, Database, Expr, Op, Options, Pac
 use crate::support;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": false }, "data": { "type": "json", "required": false } },

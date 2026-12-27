@@ -15,7 +15,7 @@ use ferrobase_data::{
 use scripted::Scripted;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "items": {
             "fields": { "title": { "type": "text", "required": false } },
@@ -43,7 +43,7 @@ fn schema() -> Schema {
 fn fk_schema(on_delete: &str) -> Schema {
     let crm = format!(
         r#"{{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {{
         "items": {{
             "fields": {{ "title": {{ "type": "text", "required": false }} }},
@@ -354,7 +354,7 @@ fn chain_schema(search: bool) -> Schema {
     let search = if search { r#","search": { "fields": ["title"], "analyzer": "words", "prefixIndex": true }"# } else { "" };
     let crm = format!(
         r#"{{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {{
         "items": {{
             "fields": {{ "title": {{ "type": "text", "required": false }} }},
@@ -373,7 +373,7 @@ fn chain_schema(search: bool) -> Schema {
 }}"#
     );
     let sales = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "deals": {
             "fields": { "line": { "type": "relation", "target": "crm/lines", "required": false, "onDelete": "cascade" } },

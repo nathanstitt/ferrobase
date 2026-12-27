@@ -250,7 +250,7 @@ pub(crate) enum Class {
 /// The class of a column of this type. `None` for `json`, which a pair cannot compare.
 fn column_class(field_type: &FieldType) -> Option<Class> {
     match field_type {
-        FieldType::Text | FieldType::Enum(_) | FieldType::Relation { .. } | FieldType::File(_) => Some(Class::Text),
+        FieldType::Text | FieldType::Enum(_) | FieldType::Relation { .. } | FieldType::File(_) | FieldType::Yjs(_) => Some(Class::Text),
         FieldType::Int | FieldType::Date | FieldType::Bool => Some(Class::Integer),
         FieldType::Real => Some(Class::Real),
         FieldType::Json => None,

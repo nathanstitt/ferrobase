@@ -17,7 +17,7 @@ use ferrobase_sync::auth::SessionKind;
 use serde_json::json;
 
 /// `demo/notes` (a title) and `demo/owned` (an owner, a user: the row goes with its user, by the foreign key).
-const SCHEMA: &str = r#"{"formatVersion":6,"collections":{
+const SCHEMA: &str = r#"{"formatVersion":7,"collections":{
     "notes":{"fields":{"title":{"type":"text","required":true}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}},
     "owned":{"fields":{"owner":{"type":"relation","target":"users","onDelete":"cascade","required":true}},"indexes":[],
         "rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;

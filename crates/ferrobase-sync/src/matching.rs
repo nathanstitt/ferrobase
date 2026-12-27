@@ -6,7 +6,9 @@
 //! read. Both paths compare rows by their VISIBLE CONTENT: for a collection with field read rules, the
 //! projected row without `_version`, so that a write that changes only fields the user cannot read sends
 //! that user nothing (its copy then keeps an older `_version`). For a collection without field read
-//! rules, the whole row with `_version`, as before: every write of a visible row is an update.
+//! rules, the whole row with `_version`, as before: every write of a visible row is an update. A `derived` field is
+//! in no row that a user gets: no user reads it. A write of only it is an update too (spec 17: the text write is a
+//! row change), so that the client has the new `_version`.
 use std::{
     collections::{BTreeMap, BTreeSet},
     hash::{DefaultHasher, Hasher},
@@ -68,12 +70,12 @@ pub(crate) fn event_with(
     match (before, after) {
         (false, Some(row)) => Some((Event::Insert, sent(row), id_of(row))),
         (true, Some(row)) => {
-            if !collection.has_field_read_rules() {
+            if !collection.hides_fields() {
                 return Some((Event::Update, Some(row.clone()), id_of(row)));
             }
             let new = row_as_sent(collection, user, row);
             let old = change.old.row().map(|old| row_as_sent(collection, user, old));
-            if old.is_some_and(|old| same_visible_content(&old, &new)) {
+            if old.is_some_and(|old| same_visible_content(&old, &new)) && !derived_changed(collection, change.old.row(), row) {
                 return None;
             }
             Some((Event::Update, Some(new), id_of(row)))
@@ -81,6 +83,11 @@ pub(crate) fn event_with(
         (true, None) => change.old.row().map(|row| (Event::Delete, None, id_of(row))),
         (false, None) => None,
     }
+}
+
+/// True when a `derived` field of the full rows differs.
+fn derived_changed(collection: &Collection, old: Option<&Row>, new: &Row) -> bool {
+    old.is_some_and(|old| collection.fields.iter().any(|(name, field)| field.derived && old.get(name) != new.get(name)))
 }
 
 /// True when two projected rows are equal apart from `_version`.
@@ -92,12 +99,13 @@ fn same_visible_content(a: &Row, b: &Row) -> bool {
 }
 
 /// The row of a change as it goes to `user` in a `change` frame of the in-memory path: projected
-/// (`Collection::project`). Give it the FULL row of the commit. A collection with no field read rule
-/// gives the row as it is. The rows of `Database::query` and `Database::query_ids` (snapshots and the
-/// `diff` of a dependent collection) are projected by the data layer and do not go through this.
+/// (`Collection::project`). Give it the FULL row of the commit. A collection that hides no field
+/// (`Collection::hides_fields`: no field read rule and no `derived` field) gives the row as it is. The rows
+/// of `Database::query` and `Database::query_ids` (snapshots and the `diff` of a dependent collection) are
+/// projected by the data layer and do not go through this.
 #[must_use]
 pub fn row_as_sent(collection: &Collection, user: &User, row: &Row) -> Row {
-    if collection.has_field_read_rules() { collection.project(row, user) } else { row.clone() }
+    if collection.hides_fields() { collection.project(row, user) } else { row.clone() }
 }
 
 /// A 64-bit hash of the visible content of a row as sent (see the module): of its JSON text, which has
@@ -119,7 +127,8 @@ pub fn fingerprint(collection: &Collection, row: &Row) -> u64 {
     }
     let mut hasher = DefaultHasher::new();
     let without_version;
-    let content = if collection.has_field_read_rules() && row.contains_key("_version") {
+    let ruled = collection.fields.values().any(|field| field.read.is_some());
+    let content = if ruled && row.contains_key("_version") {
         without_version = row.iter().filter(|(key, _)| key.as_str() != "_version").map(|(k, v)| (k.clone(), v.clone())).collect::<Row>();
         &without_version
     } else {
@@ -147,6 +156,24 @@ pub(crate) fn change_id(change: &Change) -> RowId {
 #[must_use]
 pub fn changed_ids(commit: &Commit, collection: &CollectionName) -> Vec<RowId> {
     commit.changes.iter().filter(|change| &change.collection == collection).map(change_id).collect()
+}
+
+/// Changes the held fingerprint of each row of `collection` (with the address `name`) whose `derived` field `commit`
+/// changed, so that the next `diff` that reads the row sends it as an `update`: with a field read rule the fingerprint
+/// has no `_version`, and no projected row holds a derived field (spec 17).
+pub(crate) fn expire_derived(collection: &Collection, name: &CollectionName, commit: &Commit, sent: &mut BTreeMap<RowId, u64>) {
+    let changed: BTreeSet<RowId> = commit
+        .changes
+        .iter()
+        .filter(|change| &change.collection == name)
+        .filter(|change| change.new.as_ref().is_some_and(|new| derived_changed(collection, change.old.row(), new)))
+        .map(change_id)
+        .collect();
+    for id in changed {
+        if let Some(print) = sent.get_mut(&id) {
+            *print = !*print;
+        }
+    }
 }
 
 /// The numbers of frames that one `diff` made.
@@ -223,7 +250,7 @@ mod tests {
         let rule = r#"{"_or":[{"private":{"_eq":false}},{"owner":{"_eq":{"_user":"id"}}}]}"#;
         let salary = if salary_rule { r#","read":{"owner":{"_eq":{"_user":"id"}}}"# } else { "" };
         let json = format!(
-            r#"{{"formatVersion":6,"collections":{{"notes":{{"fields":{{"title":{{"type":"text","required":false}},"private":{{"type":"bool","required":false}},"owner":{{"type":"text","required":false}},"salary":{{"type":"int","required":false{salary}}}}},"indexes":[],"rules":{{"read":{},"create":null,"update":null,"delete":null}}}}}}}}"#,
+            r#"{{"formatVersion":7,"collections":{{"notes":{{"fields":{{"title":{{"type":"text","required":false}},"private":{{"type":"bool","required":false}},"owner":{{"type":"text","required":false}},"salary":{{"type":"int","required":false{salary}}}}},"indexes":[],"rules":{{"read":{},"create":null,"update":null,"delete":null}}}}}}}}"#,
             if read { rule } else { "null" }
         );
         let schema = ferrobase_data::Schema::from_compiled(&ferrobase_data::PackageName::parse("notes").unwrap(), &json).unwrap();
@@ -313,6 +340,15 @@ mod tests {
         assert_eq!(fingerprint(&ruled, &titled(&test_id("a"), "x", 1)), fingerprint(&ruled, &titled(&test_id("a"), "x", 2)));
         assert_ne!(fingerprint(&ruled, &titled(&test_id("a"), "x", 1)), fingerprint(&ruled, &titled(&test_id("a"), "y", 1)));
         assert_ne!(fingerprint(&plain(), &titled(&test_id("a"), "x", 1)), fingerprint(&plain(), &titled(&test_id("a"), "x", 2)));
+    }
+
+    /// Spec 17: the path that queries rows again also sends a write of only a derived field.
+    #[test]
+    fn with_only_a_derived_field_the_fingerprint_has_the_version() {
+        let json = r#"{"formatVersion":7,"collections":{"notes":{"fields":{"title":{"type":"text","required":false},"body_text":{"type":"text","required":false,"derived":true}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}}}}"#;
+        let schema = ferrobase_data::Schema::from_compiled(&ferrobase_data::PackageName::parse("notes").unwrap(), json).unwrap();
+        let derived = &schema.collections[&CollectionName::parse("notes/notes").unwrap()];
+        assert_ne!(fingerprint(derived, &titled(&test_id("a"), "x", 1)), fingerprint(derived, &titled(&test_id("a"), "x", 2)));
     }
 
     #[test]

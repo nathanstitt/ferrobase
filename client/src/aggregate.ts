@@ -26,16 +26,17 @@ import {
     type KindOf,
     type ReadRulesOf,
     type RowRefs,
+    type SentFieldsOf,
     type FilterExpr,
     type ValueOf,
 } from './schema.ts'
 
 type Simplify<T> = { [K in keyof T]: T[K] } & {}
 
-/** The names of the declared fields of a collection (not `id`). */
-type FieldName<C extends CollectionHandle> = Extract<keyof FieldsOf<C>, string>
+/** The names of the declared fields of a collection (not `id`), but a derived field: no user reads one. */
+type FieldName<C extends CollectionHandle> = Extract<keyof SentFieldsOf<C>, string>
 
-/** The fields that a user can aggregate in principle: `id` and each field with no read rule. */
+/** The fields that a user can aggregate in principle: `id` and each field with no read rule that is not derived. */
 type OpenField<C extends CollectionHandle> = Exclude<FieldName<C>, ReadRulesOf<C>>
 
 /** The fields of `OpenField` whose kind is not json, whose value type passes `Test`. */

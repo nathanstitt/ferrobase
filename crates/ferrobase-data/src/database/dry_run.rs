@@ -170,7 +170,7 @@ mod tests {
     /// `demo/notes` with `secret` readable by `secret_read` (`{}`: each user).
     fn notes_schema(secret_read: &str) -> Schema {
         let text = format!(
-            r#"{{"formatVersion": 6, "collections": {{ "notes": {{
+            r#"{{"formatVersion": 7, "collections": {{ "notes": {{
                 "fields": {{
                     "title": {{ "type": "text", "required": true }},
                     "secret": {{ "type": "text", "required": false, "read": {secret_read} }}

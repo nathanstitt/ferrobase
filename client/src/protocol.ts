@@ -26,7 +26,9 @@ import type { Condition } from './wire.ts'
  * Version 8: `call` and `callResult` (2d-1); `ready.limits` has `callLimitMs` and `maxCallsInFlight`, and the error of a
  * `callResult` can have `seq`. Channels (2d-2): `chsub`, `chunsub`, `chpub`, `chready`, `chmsg`, `chgap` and `chclosed`;
  * `ready.limits` has `maxChannels` and `maxChannelBytes`.
- * Version 9: change signals: `watch`, `unwatch`, `watching` and `changed`.
+ * Version 9: change signals: `watch`, `unwatch`, `watching` and `changed`. Yjs documents (2d-3): `hello.share` (a `hello`
+ * has exactly one of `token` and `share`), and `ready.limits` has `maxDocuments`, `maxUpdateBytes`, `chunkBytes`,
+ * `chunkWindow`, `maxTransferBytes`, `yjsRatePerSecond` and `yjsRateBurst`.
  */
 export const PROTOCOL_VERSION = 9
 
@@ -139,12 +141,17 @@ export interface SearchSpec {
     snippets?: SnippetSpec[]
 }
 
+/** The credential of a `hello`: exactly one of a token and a share token (2d spec section 7.1). */
+export type HelloCredential =
+    /** An access token or an API token (1c spec section 9.2). */
+    | { token: string; share?: never }
+    /** The share token of one Yjs document (2d spec section 14.5): the connection has no user. */
+    | { share: string; token?: never }
+
 export type ClientMessage =
-    | {
+    | (HelloCredential & {
           t: 'hello'
           protocol: number
-          /** An access token or an API token (1c spec section 9.2). Required. */
-          token: string
           /** The schema version of the build (the define `__FERROBASE_SCHEMA_VERSION__`); null when the build has none. */
           schemaVersion: string | null
           /** The web build id (the meta tag `ferrobase-build`), or the native update id; null when none is known. */
@@ -153,7 +160,7 @@ export type ClientMessage =
           platform: ClientPlatform | null
           /** The `session` of the last `ready`: the server then says whether it is the same session. */
           resume?: string
-      }
+      })
     /**
      * `orderBy` (1 to 3 terms) makes the sub ordered: its rows are a window. `limit` (1 to 1000) sets the
      * window's end to the first-term value of the limit-th row; `until` gives that end, after the
@@ -223,7 +230,8 @@ export interface ReadyUser {
  * `reason` are those of a session of kind `package`; null for each other kind.
  */
 export interface ReadyAuth {
-    kind: 'user' | 'api_token' | 'impersonation' | 'package'
+    /** `share` for a share connection (2d spec section 14.5), whose `ready.user` is null. */
+    kind: 'user' | 'api_token' | 'impersonation' | 'package' | 'share'
     mfa: boolean
     scopes: string[] | null
     package: string | null
@@ -279,6 +287,20 @@ export interface WireLimits {
     maxChannels: number
     /** The largest message that a client can publish to a channel, in bytes. */
     maxChannelBytes: number
+    /** The most open Yjs documents of one connection (`yjs.maxDocumentsPerConnection`). */
+    maxDocuments: number
+    /** The largest Yjs update that the client sends whole after the first diff of a document, in bytes. */
+    maxUpdateBytes: number
+    /** The most data bytes of one chunk of a binary Yjs frame. */
+    chunkBytes: number
+    /** The chunks that a sender sends with no `chunk_ack`. */
+    chunkWindow: number
+    /** The largest chunked transfer, in bytes. */
+    maxTransferBytes: number
+    /** The binary frames per second that the connection may send in the long run. */
+    yjsRatePerSecond: number
+    /** The binary frames that the connection may send in a burst. */
+    yjsRateBurst: number
 }
 
 export type ServerMessage =
@@ -291,8 +313,9 @@ export type ServerMessage =
           resumed: boolean
           /** The server's clock in ms since the Unix epoch, read after `seq`: the queue measures the age of a write key with it. */
           time: number
-          /** The user of the connection and the role that `hello` read (1c spec section 9.2). */
-          user: ReadyUser
+          /** The user of the connection and the role that `hello` read (1c spec section 9.2); null for a share connection
+           * (2d spec section 14.5), and only with `auth.kind` `share`. */
+          user: ReadyUser | null
           /** The kind of the session, its MFA state and the scopes of an API token (1c spec section 9.2). */
           auth: ReadyAuth
           limits: WireLimits
@@ -706,8 +729,11 @@ export function parseServerMessage(text: string): ServerMessage | null {
     switch (json.t) {
         case 'ready': {
             const limits = parseLimits(json.limits)
-            const user = parseReadyUser(json.user)
             const auth = parseReadyAuth(json.auth)
+            // A share connection has no user, and only it (2d spec section 14.5).
+            const share = auth?.kind === 'share'
+            const user = share && json.user === null ? null : parseReadyUser(json.user)
+            const userOk = share ? json.user === null : user !== null
             return typeof json.protocol === 'number' &&
                 typeof json.seq === 'number' &&
                 typeof json.schemaVersion === 'string' &&
@@ -715,7 +741,7 @@ export function parseServerMessage(text: string): ServerMessage | null {
                 typeof json.resumed === 'boolean' &&
                 typeof json.time === 'number' &&
                 Number.isFinite(json.time) &&
-                user &&
+                userOk &&
                 auth &&
                 limits
                 ? {
@@ -805,7 +831,7 @@ function parseReadyUser(value: unknown): ReadyUser | null {
     return { id: value.id, role: value.role }
 }
 
-const SESSION_KINDS: ReadonlySet<unknown> = new Set(['user', 'api_token', 'impersonation', 'package'])
+const SESSION_KINDS: ReadonlySet<unknown> = new Set(['user', 'api_token', 'impersonation', 'package', 'share'])
 
 function isTextOrNull(value: unknown): value is string | null {
     return value === null || typeof value === 'string'
@@ -829,23 +855,54 @@ function parseReadyAuth(value: unknown): ReadyAuth | null {
     return { kind: value.kind, mfa: value.mfa, scopes, package: value.package, reason: value.reason }
 }
 
+/** The seven Yjs limits of `ready.limits` (2d spec section 19). Each is required and a positive safe integer, as each
+ * other required limit is except `ratePerSecond`, which may be 0 (`parseLimits`). */
+type YjsWireLimits = Pick<WireLimits, 'maxDocuments' | 'maxUpdateBytes' | 'chunkBytes' | 'chunkWindow' | 'maxTransferBytes' | 'yjsRatePerSecond' | 'yjsRateBurst'>
+
+function parseYjsLimits(value: Obj): YjsWireLimits | null {
+    const { maxDocuments, maxUpdateBytes, chunkBytes, chunkWindow, maxTransferBytes, yjsRatePerSecond, yjsRateBurst } = value
+    if (
+        !isPositiveCount(maxDocuments) ||
+        !isPositiveCount(maxUpdateBytes) ||
+        !isPositiveCount(chunkBytes) ||
+        !isPositiveCount(chunkWindow) ||
+        !isPositiveCount(maxTransferBytes) ||
+        !isPositiveCount(yjsRatePerSecond) ||
+        !isPositiveCount(yjsRateBurst)
+    ) {
+        return null
+    }
+    return { maxDocuments, maxUpdateBytes, chunkBytes, chunkWindow, maxTransferBytes, yjsRatePerSecond, yjsRateBurst }
+}
+
+function isPositiveCount(value: unknown): value is number {
+    return isCount(value) && value > 0
+}
+
+function isCount(value: unknown): value is number {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
 function parseLimits(value: unknown): WireLimits | null {
     if (!isObj(value)) {
         return null
     }
     const { maxFrameBytes, maxLimit, maxSnapshotRows, maxSubscriptions, writeKeyRetentionSeconds, ratePerSecond, rateBurst, callLimitMs, maxCallsInFlight, maxChannels, maxChannelBytes } = value
+    const yjs = parseYjsLimits(value)
     if (
-        typeof maxFrameBytes !== 'number' ||
-        typeof maxLimit !== 'number' ||
-        typeof maxSnapshotRows !== 'number' ||
-        typeof maxSubscriptions !== 'number' ||
-        typeof writeKeyRetentionSeconds !== 'number' ||
-        typeof ratePerSecond !== 'number' ||
-        typeof rateBurst !== 'number' ||
-        typeof callLimitMs !== 'number' ||
-        typeof maxCallsInFlight !== 'number' ||
-        typeof maxChannels !== 'number' ||
-        typeof maxChannelBytes !== 'number'
+        yjs === null ||
+        !isPositiveCount(maxFrameBytes) ||
+        !isPositiveCount(maxLimit) ||
+        !isPositiveCount(maxSnapshotRows) ||
+        !isPositiveCount(maxSubscriptions) ||
+        !isPositiveCount(writeKeyRetentionSeconds) ||
+        // A rate of 0 is a server value: a burst, then no refill (`Limits { rate_per_second: 0 }` in the server's tests).
+        !isCount(ratePerSecond) ||
+        !isPositiveCount(rateBurst) ||
+        !isPositiveCount(callLimitMs) ||
+        !isPositiveCount(maxCallsInFlight) ||
+        !isPositiveCount(maxChannels) ||
+        !isPositiveCount(maxChannelBytes)
     ) {
         return null
     }
@@ -861,12 +918,13 @@ function parseLimits(value: unknown): WireLimits | null {
         maxCallsInFlight,
         maxChannels,
         maxChannelBytes,
+        ...yjs,
     }
     // The key limits are optional: a field that is not a positive safe integer is left out (the client then uses its
     // constant). Unknown fields are left out too.
     for (const key of ['keyValues', 'keySetBytes', 'connectionKeyValues'] as const) {
         const limit = value[key]
-        if (typeof limit === 'number' && Number.isSafeInteger(limit) && limit > 0) {
+        if (isPositiveCount(limit)) {
             limits[key] = limit
         }
     }

@@ -159,6 +159,11 @@ export const docsNav: DocSection[] = [
                 description: 'Upload, attach and download files, on disk or in S3.',
             },
             {
+                slug: 'collaborative-documents',
+                label: 'Collaborative documents',
+                description: 'Store, sync and version a Yjs document for each row.',
+            },
+            {
                 slug: 'remote-command-line',
                 label: 'Remote command line',
                 description: 'Use the data of a running server from a script or an agent, and the v1 HTTP API.',

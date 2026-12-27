@@ -17,7 +17,7 @@ use ferrobase_sync::{
 use serde_json::{Value, json};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": {
@@ -461,7 +461,7 @@ hooks.before('notes/notes', 'create', ({ record }) => {
 #[tokio::test]
 async fn a_unique_conflict_of_one_field_names_its_field() {
     let schema = r#"{
-        "formatVersion": 6,
+        "formatVersion": 7,
         "collections": {
             "tags": {
                 "fields": {
@@ -511,7 +511,7 @@ async fn invalid_row_names_its_field() {
 #[tokio::test]
 async fn a_json_value_above_max_bytes_is_invalid_row_and_runs_no_hook() {
     let schema = r#"{
-        "formatVersion": 6,
+        "formatVersion": 7,
         "collections": {
             "docs": {
                 "fields": {

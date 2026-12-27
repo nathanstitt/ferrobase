@@ -21,7 +21,7 @@ use support::{TestTimer, bundle, tokio_runtime, within_guard};
 /// Three collections. A row of each is readable when it is public or when the user owns it; `authors.secret` has a field
 /// rule of its own. `comments.note` has an index, so that `comments_via_note` is a back relation of `notes`.
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "authors": {
             "fields": {

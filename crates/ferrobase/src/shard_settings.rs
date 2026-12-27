@@ -383,6 +383,9 @@ pub(crate) fn org_start(org: &OrgLayers, data: &Path, app: &Path, prebuilt: Opti
         max_connections_per_user: values.max_connections_per_user,
         max_closing_sockets: values.max_closing_sockets,
         max_calls_in_flight: values.max_calls_in_flight,
+        // The keys `channels.*` and `yjs.*` are keys of the org: the values of its own layers, not of the supervisor.
+        channels: values.channels,
+        yjs: values.yjs,
         allowed_origins: values.allowed_origins,
         ..base.sync.clone()
     };
@@ -548,4 +551,61 @@ fn is_private_v6(address: std::net::Ipv6Addr) -> bool {
 fn is_private_v4(address: std::net::Ipv4Addr) -> bool {
     let [first, second, ..] = address.octets();
     address.is_loopback() || address.is_private() || address.is_link_local() || first == 0 || (first == 100 && (64..128).contains(&second))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    /// Writes `text` to `path` with mode 0600.
+    fn private_file(path: &Path, text: &str) {
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// The `OrgStart` of an org whose `ferrobase.toml` is `toml` (no file when it is empty), under the supervisor's `set`
+    /// (with the public URL). The app has no `package.json`; the env file of the supervisor is empty.
+    fn org_start_of(toml: &str, set: &[(&str, &str)]) -> anyhow::Result<OrgStart> {
+        let (app, data, supervisor) =
+            (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
+        if !toml.is_empty() {
+            private_file(&data.path().join("ferrobase.toml"), toml);
+        }
+        let env_file = supervisor.path().join("supervisor.env");
+        private_file(&env_file, "");
+        let mut entries: BTreeMap<String, String> = [("http.publicUrl".to_string(), "https://acme.example.com".to_string())].into();
+        entries.extend(set.iter().map(|(key, value)| ((*key).to_string(), (*value).to_string())));
+        org_start(&OrgLayers::new(entries, env_file), data.path(), app.path(), None, Settings::default())
+    }
+
+    /// The refusal code of `result`, which must be an error.
+    fn code_of(result: anyhow::Result<OrgStart>) -> (Option<&'static str>, String) {
+        let error = result.err().expect("the start is refused");
+        let code = error.chain().find_map(|cause| cause.downcast_ref::<StartRefusal>()).map(|refusal| refusal.code);
+        (code, format!("{error:#}"))
+    }
+
+    /// Review I2 of plan 2d-3 Task 8: the keys `yjs.*` and `channels.*` are keys of the org. The values of its files reach
+    /// the settings of its hub; a value of the supervisor's `set` still applies; an org value of `yjs.maxStateBytes` past
+    /// the decode limit (ruling 25) refuses the org start with `invalid_config`, and the limit itself starts.
+    #[test]
+    fn org_files_give_the_yjs_and_channel_keys() {
+        let defaults = org_start_of("", &[]).unwrap().settings.sync;
+        assert_eq!((defaults.yjs.limits.chunk_window, defaults.channels.max_subscriptions), (8, 64), "the defaults");
+
+        let start = org_start_of("[yjs]\nchunkWindow = 7\n\n[channels]\nmaxSubscriptions = 9\n", &[]).unwrap();
+        let sync = start.settings.sync;
+        assert_eq!((sync.yjs.limits.chunk_window, sync.channels.max_subscriptions), (7, 9), "the values of the org file");
+
+        let sync = org_start_of("", &[("yjs.chunkWindow", "5"), ("channels.maxSubscriptions", "6")]).unwrap().settings.sync;
+        assert_eq!((sync.yjs.limits.chunk_window, sync.channels.max_subscriptions), (5, 6), "the values of the supervisor");
+
+        let (code, text) = code_of(org_start_of("[yjs]\nmaxStateBytes = 134217729\n", &[]));
+        assert_eq!(code, Some("invalid_config"), "{text}");
+        assert!(text.contains("yjs.maxStateBytes") && text.contains("134217728"), "{text}");
+        let at_the_limit = org_start_of("[yjs]\nmaxStateBytes = 134217728\n", &[]).unwrap();
+        assert_eq!(at_the_limit.settings.sync.yjs.limits.max_state_bytes, 134_217_728, "the twin at the limit");
+    }
 }

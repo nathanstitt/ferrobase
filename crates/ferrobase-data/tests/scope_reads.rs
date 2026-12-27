@@ -22,7 +22,7 @@ const DAY: Duration = Duration::from_secs(24 * 3600);
 fn schema() -> Schema {
     let json = format!(
         r#"{{
-        "formatVersion": 6,
+        "formatVersion": 7,
         "collections": {{
             "calendars": {{ "fields": {{ "title": {{ "type": "text", "required": false }} }}, "indexes": [], "rules": {ALL} }},
             "lists": {{ "fields": {{ "title": {{ "type": "text", "required": false }} }}, "indexes": [], "rules": {ALL} }},

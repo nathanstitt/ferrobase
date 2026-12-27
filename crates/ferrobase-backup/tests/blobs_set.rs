@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-const SCHEMA: &str = r#"{"formatVersion": 6, "collections": {}}"#;
+const SCHEMA: &str = r#"{"formatVersion": 7, "collections": {}}"#;
 const AT_MS: i64 = 1_765_681_200_000;
 const OWNER: &str = "00112233445566778899aabbccddeeff";
 /// A hash that no blob has.

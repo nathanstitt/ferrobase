@@ -24,8 +24,8 @@ use std::{
 
 use rolldown::{
     plugin::{
-        HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
-        HookUsage, Plugin, PluginContext, SharedLoadPluginContext, __inner::Pluginable,
+        __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
+        HookUsage, Plugin, PluginContext, SharedLoadPluginContext,
     },
     Bundler, BundlerOptions, InputItem, OutputFormat, Platform, ResolveOptions,
 };
@@ -163,8 +163,9 @@ impl Stylesheets<'_> {
             let file = dir.join(sub);
             return Ok(if file.extension().is_none() { file.with_extension("css") } else { file });
         }
-        let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
         let style = manifest
             .pointer("/exports/./style")
             .or_else(|| manifest.get("style"))
@@ -396,7 +397,9 @@ fn space() -> serde_content::Value<'static> {
     use serde_content::{Data, Struct, Value};
     let token = Value::Struct(Box::new(Struct {
         name: "Token".into(),
-        data: Data::Struct { fields: vec![("type".into(), Value::String("white-space".into())), ("value".into(), Value::String(" ".into()))] },
+        data: Data::Struct {
+            fields: vec![("type".into(), Value::String("white-space".into())), ("value".into(), Value::String(" ".into()))],
+        },
     }));
     Value::Struct(Box::new(Struct {
         name: "TokenOrValue".into(),
@@ -571,20 +574,29 @@ pub async fn build(app: &Path, platform: &str, css_entry: &str) -> anyhow::Resul
             })?,
         )?;
         let (base, files) = (app.to_path_buf(), written.clone());
-        globals.set("__writeFile", Function::new(ctx.clone(), move |path: String, text: String| {
-            files.borrow_mut().insert(normalize(&base.join(path)), text);
-        })?)?;
+        globals.set(
+            "__writeFile",
+            Function::new(ctx.clone(), move |path: String, text: String| {
+                files.borrow_mut().insert(normalize(&base.join(path)), text);
+            })?,
+        )?;
         let (base, files) = (app.to_path_buf(), written.clone());
-        globals.set("__renameFile", Function::new(ctx.clone(), move |from: String, to: String| {
-            let mut files = files.borrow_mut();
-            if let Some(text) = files.remove(&normalize(&base.join(from))) {
-                files.insert(normalize(&base.join(to)), text);
-            }
-        })?)?;
+        globals.set(
+            "__renameFile",
+            Function::new(ctx.clone(), move |from: String, to: String| {
+                let mut files = files.borrow_mut();
+                if let Some(text) = files.remove(&normalize(&base.join(from))) {
+                    files.insert(normalize(&base.join(to)), text);
+                }
+            })?,
+        )?;
         let (base, files) = (app.to_path_buf(), written.clone());
-        globals.set("__removeFile", Function::new(ctx.clone(), move |path: String| {
-            files.borrow_mut().remove(&normalize(&base.join(path)));
-        })?)?;
+        globals.set(
+            "__removeFile",
+            Function::new(ctx.clone(), move |path: String| {
+                files.borrow_mut().remove(&normalize(&base.join(path)));
+            })?,
+        )?;
         globals.set("__parseCss", Function::new(ctx.clone(), |code: String| parse_css(&code))?)?;
         let (base, files) = (app.to_path_buf(), written.clone());
         globals.set(

@@ -339,6 +339,8 @@ pub struct TestServerArgs {
     /// gives comes from the layers, as for `serve`. Each JS listener that no `--listen` names is bound on 127.0.0.1 with a
     /// free port (ruling 5).
     pub listeners: crate::listener_settings::ListenerFlags,
+    /// A lower `max_structs` of the Yjs decode limits (`--test-yjs-max-structs`), from 1 to the limit of production.
+    pub yjs_max_structs: Option<usize>,
     /// `--always-reuse-runtimes`: each shared thread keeps every runtime of a call that ended clean
     /// (`PoolSettings::always_reuse_runtimes`). No key of the layers gives it.
     pub always_reuse_runtimes: bool,
@@ -426,6 +428,13 @@ fn instance_fields(line: &serde_json::Value) -> serde_json::Map<String, serde_js
 ///
 /// As `serve`, and a temporary directory that cannot be made or removed.
 pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
+    // Never above production: a test server has no higher decode limit than a server of an app (ruling 25).
+    let most = ferrobase_yjs::PRODUCTION_READ_LIMITS.max_structs;
+    if let Some(given) = args.yjs_max_structs
+        && !(1..=most).contains(&given)
+    {
+        anyhow::bail!("invalid_config: --test-yjs-max-structs is from 1 to {most}, not {given}");
+    }
     let data = data_dir()?;
     private_database_files(data.path()).context("cannot make the database files of the test server private")?;
     let first = data.path().to_path_buf();
@@ -482,7 +491,12 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
     // `@ferrobase/client/testing` gives each listener of the ready line the host 127.0.0.1 (the line has the ports only),
     // so a bind on another address is refused here, with its key.
     only_ipv4_loopback(&crate::listener_settings::resolve(&layers, &registry)?)?;
+    let mut sync = crate::SyncSettings::default();
+    if let Some(max_structs) = args.yjs_max_structs {
+        sync.yjs.limits.read_limits.max_structs = max_structs;
+    }
     let settings = Settings {
+        sync,
         // The clock of the writer and of the JS listeners (their idle and frame limits; plan 3c-2, ruling 17, fact B4).
         harness: Some(Harness { clock: Arc::new(ShiftedClock::new()), control, throttles }),
         js_listener_defaults: true,
@@ -1200,6 +1214,7 @@ pub(crate) struct Running {
     /// The services below are weak, as the job runner: the routes do not hold an instance that closes.
     pub(crate) mail: Weak<MailService>,
     pub(crate) push: Weak<PushService>,
+    /// Its rooms hold the `yjs.onAppend` triggers.
     pub(crate) hub: Weak<Hub>,
     pub(crate) database: Weak<Database>,
     /// The server code of the live generation with its writer generation (`rust_runtime::pinned_code`): the session and the
@@ -1221,18 +1236,18 @@ impl Control for Running {
     }
 
     fn jobs_idle(&self) -> Pin<Box<dyn Future<Output = Result<(), UserRefusal>> + Send>> {
-        Box::pin(jobs_quiet(self.jobs.clone(), self.cron.clone()))
+        Box::pin(jobs_quiet(self.jobs.clone(), self.cron.clone(), self.hub.clone()))
     }
 
     fn jobs_drain(&self, within_ms: i64) -> Pin<Box<dyn Future<Output = Result<Drained, UserRefusal>> + Send>> {
-        let (jobs, cron) = (self.jobs.clone(), self.cron.clone());
+        let (jobs, cron, hub) = (self.jobs.clone(), self.cron.clone(), self.hub.clone());
         let (clock, database) = (self.clock.clone(), self.database.clone());
         // Fixed at the call, so a chain of retries or of new jobs cannot push it.
         let bound = ferrobase_data::Clock::now_ms(clock.as_ref()).saturating_add(within_ms);
         Box::pin(async move {
             let mut rounds = 0;
             loop {
-                jobs_quiet(jobs.clone(), cron.clone()).await?;
+                jobs_quiet(jobs.clone(), cron.clone(), hub.clone()).await?;
                 let database = database.upgrade().ok_or_else(stopped)?;
                 let next = job_read(move || database.next_job_at(ferrobase_data::JobKind::Job)).await?;
                 let now = ferrobase_data::Clock::now_ms(clock.as_ref());
@@ -1561,7 +1576,7 @@ async fn session_answer(auth: &Arc<Auth>, email: String, refresh: bool) -> Resul
 /// A task that ended with the server ends the wait. A request holds the tasks until it answers, so a stop that comes while
 /// a test still waits stops the runner at the end of that request. The stop waits for that request at most `STOP_LIMIT`
 /// (ruling 3b, `Slot::clear_router`); a reset waits for it with no bound (ruling 3a).
-async fn jobs_quiet(jobs: Weak<Jobs>, cron: Option<Weak<Cron>>) -> Result<(), UserRefusal> {
+async fn jobs_quiet(jobs: Weak<Jobs>, cron: Option<Weak<Cron>>, hub: Weak<Hub>) -> Result<(), UserRefusal> {
     let Some(jobs) = jobs.upgrade() else { return Ok(()) };
     let cron = match cron {
         Some(cron) => match cron.upgrade() {
@@ -1570,11 +1585,16 @@ async fn jobs_quiet(jobs: Weak<Jobs>, cron: Option<Weak<Cron>>) -> Result<(), Us
         },
         None => None,
     };
+    let Some(hub) = hub.upgrade() else { return Ok(()) };
+    // The schedules and the due triggers of `yjs.onAppend`: each of them can add a job.
     let idle = |cron: &Option<Arc<Cron>>| -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        match cron {
-            Some(cron) => Box::pin(cron.idle()),
-            None => Box::pin(std::future::ready(())),
-        }
+        let (cron, hub) = (cron.as_ref().map(|cron| cron.idle()), hub.clone());
+        Box::pin(async move {
+            if let Some(cron) = cron {
+                cron.await;
+            }
+            hub.rooms().triggers_idle().await;
+        })
     };
     if !until_quiet(|| idle(&cron), || jobs.idle(), IDLE_ROUNDS).await {
         tracing::warn!(
@@ -2208,7 +2228,7 @@ mod tests {
         let schema = ferrobase_data::Schema::from_compiled(
             &ferrobase_data::PackageName::parse("demo").unwrap(),
             concat!(
-                r#"{"formatVersion":6,"collections":{"items":{"fields":{"title":{"type":"text","required":false}},"#,
+                r#"{"formatVersion":7,"collections":{"items":{"fields":{"title":{"type":"text","required":false}},"#,
                 r#""indexes":[],"rules":{"read":{}}}}}"#,
             ),
         )

@@ -29,9 +29,9 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use zeroize::Zeroizing;
 
-/// The schema of the file tests: format 6, a package `app` with the collections `notes` and `private_notes`.
+/// The schema of the file tests: format 7, a package `app` with the collections `notes` and `private_notes`.
 pub const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": {

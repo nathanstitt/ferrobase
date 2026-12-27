@@ -8,7 +8,7 @@ use std::time::Duration;
 use ferrobase_data::files::{FilePlace, FileRecord, FilesAnswer, FilesOp, NewFile};
 use ferrobase_data::{CollectionName, Database, Durability, Options, Origin, PackageName, RowId, Schema, TestClock, test_id};
 
-const SCHEMA: &str = r#"{"formatVersion": 6, "collections": {}}"#;
+const SCHEMA: &str = r#"{"formatVersion": 7, "collections": {}}"#;
 
 /// The start of the test clock: 2026-12-10 in milliseconds.
 const NOW: i64 = 1_796_860_800_000;

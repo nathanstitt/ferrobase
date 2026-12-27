@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 /// `notes`: a user reads only the notes that they own. `marks`: everyone reads. `secret` has no read rule.
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": true }, "owner": { "type": "text", "required": true } },

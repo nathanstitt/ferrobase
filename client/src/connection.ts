@@ -19,7 +19,10 @@ import {
     type ServerMessage,
     type UntilValue,
     type WriteOp,
+    type WireLimits,
 } from './protocol.ts'
+import { createInsertWaiters } from './yjs-inserts.ts'
+import { createYjsSlot } from './yjs-link.ts'
 import {
     createKeySubscriptions,
     type KeyHandlers,
@@ -247,7 +250,16 @@ export function queueLinkOf(connection: Connection): QueueLink | undefined {
     return queueLinks.get(connection)
 }
 
+/**
+ * The members of `connection.yjs` (2d spec section 21). `@ferrobase/client/yjs` declares them and makes them when it is
+ * imported, so that the root of the package needs no `yjs` (plan 2d-3, ruling 21). An app that uses `connection.yjs`
+ * must import that module at run time, not only its types.
+ */
+export interface ConnectionYjs {}
+
 export interface Connection<R extends UnknownRpc = UnknownRpc> {
+    /** The Yjs documents of the connection: import `@ferrobase/client/yjs` for its members. */
+    readonly yjs: ConnectionYjs
     /**
      * Calls the server function `name` (protocol 8) and resolves with its result. The `R` of `connect<R>()` types the names,
      * the arguments and the result (the `Rpc` type of `ferrobase-rpc.ts`). A call is never kept for a later socket: with no
@@ -321,10 +333,14 @@ export interface Connection<R extends UnknownRpc = UnknownRpc> {
     readonly queue?: WriteQueue
     /**
      * The user of the connection and the role that the last `ready` gave (1c spec section 25); null before the first
-     * `ready`. Optional, so that a wrapper of a connection can leave it out.
+     * `ready`, and from a change of the user (an impersonation starts or ends) until the next `ready`. Optional, so
+     * that a wrapper of a connection can leave it out.
      */
     readonly user?: ReadyUser | null
-    /** The kind of the session, its MFA state and the scopes of an API token, from the last `ready`; null before it. */
+    /**
+     * The kind of the session, its MFA state and the scopes of an API token, from the last `ready`; null before it, and
+     * from a change of the user until the next `ready`, as `user` is.
+     */
     readonly auth?: ReadyAuth | null
     /**
      * Asks the server for a new access token of the connection's session (the `token` frame, 1c spec section 9.2): it
@@ -871,6 +887,37 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         },
         afterRateRetry: (then) => afterRateRetry(then),
     })
+    // The limits of the last `ready`, for the Yjs documents.
+    let readyLimits: WireLimits | null = null
+    // The Yjs documents (protocol 9): their binary frames go at once, with no place in the paced send queue.
+    const yjs = createYjsSlot({
+        ready: () => (isReady && socket !== null && readyLimits !== null && readyUser !== null ? { limits: readyLimits, user: readyUser } : null),
+        user: () => readyUser?.id ?? null,
+        failure: () => permanentFailure ?? (stopped ? new FerrobaseError('offline', 'The connection is closed') : null),
+        send: (frame) => {
+            if (isReady) {
+                socket?.send(frame)
+            }
+        },
+        now,
+        report,
+        documents: () => core?.documents ?? null,
+        pendingInsert: (documentId) => inserts.wait(documentId),
+    })
+
+    // A document waits while the queue loads, and while a write that inserts it has no answer.
+    const inserts = createInsertWaiters(
+        (documentId) =>
+            !loaded ||
+            [...writes.values()].some((write) => {
+                if (write.seq !== null) {
+                    return false
+                }
+                const ops: WriteOp[] = write.ops ?? JSON.parse(write.entry?.ops ?? '[]')
+                return ops.some((op) => op.op === 'insert' && Object.values(op.row).includes(documentId))
+            })
+    )
+
     // The change signal watches of the app (protocol 9). A `watch` takes a token of the send queue; an `unwatch` takes
     // none. As the channels, they need no load of the queue's store.
     const watches = createWatches({
@@ -1761,6 +1808,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                     if (writes.get(wireId) === write) {
                         writes.delete(wireId)
                         write.reject(error)
+                        inserts.notify()
                     }
                     drain()
                 }
@@ -2284,6 +2332,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         const devGlobal = globalThis as { __ferrobase_dev_connection__?: () => void }
         devGlobal.__ferrobase_dev_connection__?.()
         const ws = (options.webSocketFactory ?? ((url) => new WebSocket(url)))(options.url)
+        ws.binaryType = 'arraybuffer'
         socket = ws
         ws.addEventListener('open', () => {
             if (socket === ws) {
@@ -2300,9 +2349,15 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
             }
         })
         ws.addEventListener('message', (event) => {
-            if (socket === ws && typeof event.data === 'string') {
+            if (socket !== ws) {
+                return
+            }
+            if (typeof event.data === 'string') {
                 armKeepalive(ws)
                 handleFrame(event.data)
+            } else if (event.data instanceof ArrayBuffer) {
+                armKeepalive(ws)
+                yjs.sink()?.frame(new Uint8Array(event.data))
             }
         })
         ws.addEventListener('close', (event) => {
@@ -2353,6 +2408,12 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 write.reject(new FerrobaseError('closed', 'The user of the connection changed (an impersonation started or ended); the write was not sent again'))
             }
         }
+        // Before the next `ready`, the connection has no user: a Yjs document that opens now must not take the user
+        // before, or the `ready` of the new user ends it.
+        readyUser = null
+        readyAuth = null
+        // Before the next `ready`: the app must not read the local documents of the user before in between.
+        yjs.sink()?.userChanged()
         const ws = socket
         if (ws !== null) {
             handleClose()
@@ -2373,6 +2434,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         rejectTokenRequests()
         rejectCalls()
         channels.socketClosed()
+        yjs.sink()?.socketClosed()
         watches.socketClosed()
         if (code === 4001) {
             failPermanently(new FerrobaseError('unsupported_protocol', 'The server closed the connection: it does not serve this protocol version'))
@@ -2606,6 +2668,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         }
         settleRemoveOnlyFrames(message)
         handleMessage(message)
+        inserts.notify()
     }
 
     // The key of `unanswered` that a server frame answers, or null.
@@ -2649,6 +2712,15 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     function handleMessage(message: ServerMessage) {
         switch (message.t) {
             case 'ready':
+                // A ready with no user answers only a share `hello` (2d spec section 14.5), which this connection never
+                // sends: it has no user to bind its queue and its rows to, so the connection stops.
+                if (message.user === null) {
+                    stopEnded(
+                        new FerrobaseError('invalid_message', 'The server answered the hello of a user as a share connection; the connection stopped'),
+                        'The server gave the connection no user'
+                    )
+                    break
+                }
                 readyUser = message.user
                 readyAuth = message.auth
                 boundUser ??= message.user.id
@@ -2665,6 +2737,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 // A restarted server can have a lower number; this is the new base.
                 settledSeq = message.seq
                 maxFrameBytes = message.limits.maxFrameBytes
+                readyLimits = message.limits
                 serverKeyLimits = { values: message.limits.keyValues, bytes: message.limits.keySetBytes }
                 {
                     // `hello` took one token of the server's bucket.
@@ -2689,6 +2762,8 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 }
                 // A reconnect replays no message (2d spec 9.3): each channel handle subscribes again, with a new id.
                 channels.socketReady()
+                // Each open Yjs document sends its `state_request` again.
+                yjs.sink()?.ready()
                 watches.socketReady()
                 for (const listener of [...readyListeners]) {
                     callHandler(() => listener(resumed))
@@ -2976,6 +3051,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         }
         keys.fail(error)
         channels.endAll(error)
+        yjs.sink()?.stopped(error)
         watches.endAll(error)
         const failedAggs = [...aggs.values()]
         aggs.clear()
@@ -3158,6 +3234,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                         resendRefusedWrites()
                         flushOutbox()
                         drain()
+                        inserts.notify()
                         return
                     }
                 }
@@ -3191,6 +3268,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
             for (const pending of beforeLoad.splice(0)) {
                 pending.run()
             }
+            inserts.notify()
             // A `ready` that came during the load sent no subscription: they go now, before the writes.
             if (isReady) {
                 sendSubscriptions()
@@ -3264,6 +3342,10 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
             }
             return channels.open(name, key, handlers)
         }),
+        get yjs() {
+            // `@ferrobase/client/yjs` declares the members of this type and makes them (see `ConnectionYjs`).
+            return yjs.api() as ConnectionYjs
+        },
         watch: entered((collections: readonly string[], handlers: WatchHandlers): (() => void) => {
             const failure = permanentFailure ?? (stopped ? new FerrobaseError('offline', 'The connection is closed') : null)
             if (failure !== null) {
@@ -3428,7 +3510,10 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                     return
                 }
                 writes.set(wireId, write)
-                write.timer = setTimeout(() => lapse(wireId, write), maxWriteWaitMs)
+                write.timer = setTimeout(() => {
+                    lapse(wireId, write)
+                    inserts.notify()
+                }, maxWriteWaitMs)
                 if (isReady) {
                     sendWrite(wireId, write)
                 }
@@ -3539,6 +3624,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         }
         keys.fail(ended)
         channels.endAll(new FerrobaseError('closed', 'The connection was closed'))
+        yjs.sink()?.stopped(new FerrobaseError('closed', 'The connection was closed'))
         watches.endAll(new FerrobaseError('closed', 'The connection was closed'))
         for (const listener of [...closeListeners]) {
             callHandler(listener)

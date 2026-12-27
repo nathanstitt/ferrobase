@@ -129,11 +129,11 @@ fn a_js_package_has_no_private_table() {
 fn demo_schema() -> Schema {
     let mut schema = Schema::from_compiled(
         &PackageName::builtin(),
-        &format!(r#"{{"formatVersion":6,"collections":{{"users":{{"fields":{{}},"indexes":[],{NO_RULES}}}}}}}"#),
+        &format!(r#"{{"formatVersion":7,"collections":{{"users":{{"fields":{{}},"indexes":[],{NO_RULES}}}}}}}"#),
     )
     .expect("core");
     let demo = format!(
-        r#"{{"formatVersion":6,"collections":{{"items":{{"fields":{{"title":{{"type":"text","required":true}}}},"indexes":[],{NO_RULES}}}}}}}"#
+        r#"{{"formatVersion":7,"collections":{{"items":{{"fields":{{"title":{{"type":"text","required":true}}}},"indexes":[],{NO_RULES}}}}}}}"#
     );
     schema.merge(Schema::from_compiled(&name("demo"), &demo).expect("demo")).expect("merge");
     schema.validate().expect("valid");

@@ -17,7 +17,7 @@ use ferrobase_js::{Jobs, Pool, PoolSettings};
 use support::{CALL_MEMORY, alice, bundle, settle};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": {

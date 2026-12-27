@@ -87,12 +87,13 @@ use crate::{
     expand::{changed_links, expanded, split},
     keys::{FIELD_NAME_MESSAGE, KeySet, Refused, SetLimits, check_lists, field_name_ok, parse_values},
     limits::{AllowedOrigin, HubConfig, Limits, MAX_CHANNEL_KEY_BYTES, TokenBucket},
-    matching::{change_id, changed_ids, diff, event_for, event_with, fingerprint, id_of},
+    matching::{change_id, changed_ids, diff, event_for, event_with, expire_derived, fingerprint, id_of},
     protocol::{
         ClientMessage, ClientPlatform, ErrorBody, Event, HelloProtocol, KeySpec, Limit, MAX_ID_BYTES, MAX_WATCH_NAMES,
         MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ReadyAuth, ReadyUser, RefusedName, ServerMessage, Supported, UntilValue, WireLimits,
         collection_name, hello_protocol, parse_failure, rate_limited,
     },
+    rooms::{Rooms, socket::ConnYjs},
     time::Timer,
 };
 
@@ -125,6 +126,13 @@ struct HelloFields {
     schema_version: Option<String>,
     build: Option<String>,
     platform: Option<ClientPlatform>,
+}
+
+/// The credential of a `hello` as its frame gives it: a `hello` has exactly one of the two (spec 2d section 7.1). Both
+/// or neither is `invalid_message`. The share token is never logged, as the token is not.
+struct HelloCredential {
+    token: Option<String>,
+    share: Option<String>,
 }
 
 /// The generation that a client must have: the schema version of the server and the client build id of its web files.
@@ -173,6 +181,38 @@ pub fn session_fingerprint(database_id: u64, schema_version: &str, user: &User, 
     let reason = user.session.reason.as_deref().unwrap_or_default();
     for field in [schema_version, user.id.as_str(), user.role.as_str(), kind.as_str(), mfa, package, reason] {
         // A usize fits in a u64 on every target that Rust supports.
+        hash.update(u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
+        hash.update(field.as_bytes());
+    }
+    hash.finalize().iter().take(16).fold(String::with_capacity(32), |mut text, byte| {
+        text.push_str(&format!("{byte:02x}"));
+        text
+    })
+}
+
+/// The text that starts the input of the fingerprint of a share connection: not [`SESSION_TAG`], so that no share
+/// fingerprint equals the fingerprint of a user's session.
+const SHARE_SESSION_TAG: &[u8] = b"ferrobase-share-session-1";
+
+/// The `session` of the `ready` of a share connection (spec 2d section 14.5): as [`session_fingerprint`], over
+/// [`SHARE_SESSION_TAG`], the database id, then the schema version, the share collection, the share row id, the
+/// document (collection, row id, field) and the role of the credential. It holds no part of the token. A share
+/// connection is never resumed: it holds no rows.
+fn share_fingerprint(database_id: u64, schema_version: &str, claims: &crate::rooms::share::ShareClaims) -> String {
+    let mut hash = Sha256::new();
+    hash.update(SHARE_SESSION_TAG);
+    hash.update(database_id.to_be_bytes());
+    let (share_collection, document_collection) = (claims.share.0.to_string(), claims.document.collection.to_string());
+    let role = if claims.edit { "edit" } else { "read" };
+    for field in [
+        schema_version,
+        share_collection.as_str(),
+        claims.share.1.as_str(),
+        document_collection.as_str(),
+        claims.document.record.as_str(),
+        claims.document.field.as_str(),
+        role,
+    ] {
         hash.update(u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
         hash.update(field.as_bytes());
     }
@@ -253,6 +293,9 @@ struct Slots {
     sockets: AtomicUsize,
     /// The connections that each user holds (only users with at least one).
     users: Mutex<HashMap<UserId, usize>>,
+    /// The share connections of each share row, by `share:<share row id>` (spec 2d section 14.5; only keys with at least
+    /// one). They count against `max_connections_per_user`, apart from the users.
+    shares: Mutex<HashMap<String, usize>>,
     #[cfg(feature = "test-support")]
     probe: Probe,
 }
@@ -261,6 +304,11 @@ impl Slots {
     fn users(&self) -> MutexGuard<'_, HashMap<UserId, usize>> {
         // The map has no invariant that a panic can break half way.
         self.users.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn shares(&self) -> MutexGuard<'_, HashMap<String, usize>> {
+        // The map has no invariant that a panic can break half way.
+        self.shares.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Tells the tests that wait in `Hub::until` that a count changed; nothing in a release build.
@@ -290,9 +338,16 @@ struct Probe {
     frames: Arc<tokio::sync::RwLock<()>>,
     /// The client frames that wait at that gate now.
     at_frame: AtomicUsize,
+    /// Each read of a frame that the rooms sent to a connection holds a read guard; `Hub::hold_room_frames` holds the
+    /// write guard.
+    room_frames: Arc<tokio::sync::RwLock<()>>,
     /// Each decision of a channel function rule takes a read guard between its join and its handling;
     /// `Hub::hold_rule_decisions` holds the write guard.
     decisions: Arc<tokio::sync::RwLock<()>>,
+    /// Each send of binary frames takes a read guard before it starts; `Hub::hold_binary_sends` holds the write guard.
+    binary_sends: Arc<tokio::sync::RwLock<()>>,
+    /// The sends that wait at that gate now.
+    at_binary_send: AtomicUsize,
     /// The decisions that wait at that gate now.
     at_decision: AtomicUsize,
     /// Each turn takes a read guard after it made its frames (with the channel messages it drained), before it sends
@@ -324,6 +379,17 @@ async fn wait_at_join(hub: &Hub) {
 async fn wait_at_frame(hub: &Hub) {
     let probe = &hub.slots.probe;
     wait_at_gate(hub, &probe.frames, &probe.at_frame).await;
+}
+
+/// The next frame that the rooms sent to a connection. With the test hooks it holds a read guard of the gate of
+/// `Hub::hold_room_frames` while it waits. The receive is cancel safe, so a frame is never lost when another arm of
+/// the select wins.
+async fn next_room_frame(hub: &Hub, out: &mut tokio::sync::mpsc::Receiver<crate::rooms::RoomFrame>) -> Option<crate::rooms::RoomFrame> {
+    #[cfg(feature = "test-support")]
+    let _open = hub.slots.probe.room_frames.read().await;
+    #[cfg(not(feature = "test-support"))]
+    let _ = hub;
+    out.recv().await
 }
 
 /// Waits while a test holds the gate of the rule decisions (`Hub::hold_rule_decisions`), and counts the wait.
@@ -421,6 +487,26 @@ impl Drop for UserSlot {
     }
 }
 
+/// The place of a share connection in the limit of its share row (`Slots::shares`), given back on drop.
+struct ShareSlot {
+    slots: Arc<Slots>,
+    key: String,
+}
+
+impl Drop for ShareSlot {
+    fn drop(&mut self) {
+        let mut shares = self.slots.shares();
+        if let Some(count) = shares.get_mut(&self.key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                shares.remove(&self.key);
+            }
+        }
+        drop(shares);
+        self.slots.changed();
+    }
+}
+
 /// The places of one connection in the limits. They count a connection until the server decides to end
 /// it: they are given back (with all else the connection holds, `Connection::release`) before the close
 /// frame is sent, and, on a way out with no close frame (the client closed or went away, a send failed),
@@ -434,11 +520,13 @@ impl Drop for UserSlot {
 struct Places {
     socket: Option<SocketSlot>,
     user: Option<UserSlot>,
+    share: Option<ShareSlot>,
 }
 
 impl Places {
     fn give_back(&mut self) {
         self.user = None;
+        self.share = None;
         self.socket = None;
     }
 }
@@ -480,10 +568,9 @@ struct Feed {
     /// it after the call that dropped it returned sees the drop. The task reads it before it handles each client frame
     /// and each queued item, before it sends (`HubEnd::now`, `serve`), and before it publishes (`Connection::publish_now`).
     dropped: Arc<AtomicBool>,
-    /// The user of the connection, for the index.
-    user: UserId,
-    /// The session or the API token of the connection.
-    binding: Binding,
+    /// The user of the connection and its session or API token, for the index; `None` for a share connection, which no
+    /// revoke of a user, a session or a token reaches (spec 2d section 14.5).
+    holder: Option<(UserId, Binding)>,
     /// What the `hello` of the connection said about its build, for `Hub::close_stale`.
     hello: HelloFields,
     /// The generation at the join. A `hello` with no `build` and no `schemaVersion` cannot prove that it is current, so
@@ -531,15 +618,17 @@ fn unlink<K: std::hash::Hash + Eq>(map: &mut HashMap<K, HashSet<u64>>, key: &K, 
 
 impl Index {
     fn insert(&mut self, id: u64, feed: Feed) {
-        match &feed.binding {
-            Binding::Session(session) => {
-                self.by_session.entry(session.clone()).or_default().insert(id);
+        if let Some((user, binding)) = &feed.holder {
+            match binding {
+                Binding::Session(session) => {
+                    self.by_session.entry(session.clone()).or_default().insert(id);
+                }
+                Binding::ApiToken(token) => {
+                    self.by_token.entry(token.clone()).or_default().insert(id);
+                }
             }
-            Binding::ApiToken(token) => {
-                self.by_token.entry(token.clone()).or_default().insert(id);
-            }
+            self.by_user.entry(user.clone()).or_default().insert(id);
         }
-        self.by_user.entry(feed.user.clone()).or_default().insert(id);
         self.feeds.insert(id, feed);
     }
 
@@ -547,11 +636,13 @@ impl Index {
     fn remove(&mut self, id: u64) -> Option<Feed> {
         let feed = self.feeds.remove(&id)?;
         feed.dropped.store(true, Ordering::SeqCst);
-        match &feed.binding {
-            Binding::Session(session) => unlink(&mut self.by_session, session, id),
-            Binding::ApiToken(token) => unlink(&mut self.by_token, token, id),
+        if let Some((user, binding)) = &feed.holder {
+            match binding {
+                Binding::Session(session) => unlink(&mut self.by_session, session, id),
+                Binding::ApiToken(token) => unlink(&mut self.by_token, token, id),
+            }
+            unlink(&mut self.by_user, user, id);
         }
-        unlink(&mut self.by_user, &feed.user, id);
         Some(feed)
     }
 
@@ -623,7 +714,8 @@ pub struct Hub {
     pub(crate) aggregate_permits: Arc<Semaphore>,
     /// The server code of the app: the guards and hooks of a client batch run on it. `NoServerCode` until
     /// `attach_server_code`.
-    server_code: RwLock<Arc<dyn ServerCode>>,
+    /// Shared with the rooms, which read the after-append triggers of it.
+    server_code: Arc<RwLock<Arc<dyn ServerCode>>>,
     /// The call service: it finds a function and runs a `call`. `NoCalls` until `attach_calls`.
     calls: RwLock<Arc<dyn Calls>>,
     /// The channel service: it finds a channel and runs its function rules. `NoChannels` until `attach_channels`.
@@ -644,6 +736,9 @@ pub struct Hub {
     authenticator: OnceLock<Arc<dyn Authenticator>>,
     /// The clock of the authenticator, for a close at `Identity::expires_at`; set with `authenticator`.
     timer: OnceLock<Arc<dyn Timer>>,
+    /// The verifier of a `hello` `share` token (spec 2d section 14.5); set once by `attach_share_verifier`. A hub with
+    /// none refuses each share token.
+    share_verifier: OnceLock<Arc<dyn crate::rooms::share::ShareVerifier>>,
     /// The close code and reason of `close_all`, once it was called. Each connection task watches it, also one
     /// with no `hello` yet. It is set under the lock of `tasks` (no upgrade starts a task after it) and of
     /// `connections` (no `hello` registers after it).
@@ -651,6 +746,8 @@ pub struct Hub {
     /// The task of each connection, so that `close_all` can wait for their end. A task that ended is taken out
     /// at the next upgrade.
     tasks: Mutex<JoinSet<()>>,
+    /// The Yjs rooms of the hub (plan 2d-3 ruling 24), with the reassembly budget of its connections and its Yjs writer.
+    rooms: Arc<Rooms>,
 }
 
 /// How many queries of `sub` wait for a permit, run now, and ran at once at most, for tests and diagnostics.
@@ -836,6 +933,10 @@ impl Hub {
     /// `aggregate_queries` is 0, no query of that kind ever runs: give at least 1.
     pub fn with_config(config: HubConfig) -> Arc<Hub> {
         let HubConfig { limits, allowed_origins, local_origins, write_key_retention, generation_checks } = config;
+        let limits_yjs = limits.yjs.clone();
+        let server_code: Arc<RwLock<Arc<dyn ServerCode>>> = Arc::new(RwLock::new(Arc::new(NoServerCode)));
+        let rooms = Rooms::new(limits_yjs);
+        rooms.attach_code(Arc::downgrade(&server_code));
         Arc::new(Hub {
             connections: Connections::default(),
             feed_permits: Arc::new(Semaphore::new(limits.feed_queries)),
@@ -860,7 +961,8 @@ impl Hub {
             slots: Arc::default(),
             authenticator: OnceLock::new(),
             timer: OnceLock::new(),
-            server_code: RwLock::new(Arc::new(NoServerCode)),
+            share_verifier: OnceLock::new(),
+            server_code,
             calls: RwLock::new(Arc::new(NoCalls)),
             channels: RwLock::new(Arc::new(NoChannels)),
             channel_table: Arc::default(),
@@ -869,6 +971,7 @@ impl Hub {
             decided_calls: watch::Sender::new(0),
             stop: watch::Sender::new(None),
             tasks: Mutex::new(JoinSet::new()),
+            rooms,
         })
     }
 
@@ -903,7 +1006,37 @@ impl Hub {
     /// The clock of the channels of this hub: the `at` of each `chmsg`, and the time of the publish buckets. With none,
     /// the clock of the system.
     pub fn attach_clock(&self, clock: Arc<dyn Clock>) {
+        self.rooms.attach_clock(clock.clone());
         *self.clock.write().unwrap_or_else(std::sync::PoisonError::into_inner) = clock;
+    }
+
+    /// The Yjs rooms of this hub. They read the hub's clock (`attach_clock`) for the park time, the transfer times and
+    /// the binary bucket.
+    #[must_use]
+    pub fn rooms(&self) -> &Arc<Rooms> {
+        &self.rooms
+    }
+
+    /// The closer of the connection `id` for the rooms (ruling 44): it drops the connection from the index, and its task
+    /// closes with 1013 `fell_behind`, as for a commit feed that is full.
+    pub(crate) fn closer(&self, id: u64) -> crate::rooms::Closer {
+        let (connections, slots) = (self.connections.clone(), self.slots.clone());
+        crate::rooms::Closer::new(move || {
+            locked(&connections).remove(id);
+            slots.changed();
+        })
+    }
+
+    /// For `ferrobase_data::Options::on_yjs_append`: the appends that a row transaction committed (ruling 14). Each open
+    /// room of their documents loads again from the store. It runs on the writer thread and never waits.
+    #[must_use = "the callback does nothing until it is put in the database options"]
+    pub fn on_yjs_append(&self) -> ferrobase_data::yjs::OnYjsAppend {
+        let rooms = Arc::downgrade(&self.rooms);
+        Box::new(move |appended| {
+            if let Some(rooms) = rooms.upgrade() {
+                rooms.store_notice(appended);
+            }
+        })
     }
 
     /// The time of the hub's clock, in milliseconds since the Unix epoch.
@@ -988,6 +1121,18 @@ impl Hub {
         Some(UserSlot { slots: self.slots.clone(), user: user.clone() })
     }
 
+    /// Takes a place of the limit of the share row of `key` (`share:<share row id>`), or `None` when its share
+    /// connections are at `max_connections_per_user` (spec 2d section 14.5).
+    fn admit_share(&self, key: &str) -> Option<ShareSlot> {
+        let mut shares = self.slots.shares();
+        let count = shares.get(key).copied().unwrap_or(0);
+        if count >= self.limits.max_connections_per_user {
+            return None;
+        }
+        shares.insert(key.to_string(), count + 1);
+        Some(ShareSlot { slots: self.slots.clone(), key: key.to_string() })
+    }
+
     /// The limits that `ready` tells a client.
     fn wire_limits(&self) -> WireLimits {
         WireLimits {
@@ -1005,6 +1150,13 @@ impl Hub {
             max_calls_in_flight: self.limits.max_calls_in_flight,
             max_channels: self.limits.max_channels,
             max_channel_bytes: self.limits.channel_message_bytes,
+            max_documents: self.limits.yjs.max_documents_per_connection,
+            max_update_bytes: self.limits.yjs.max_update_bytes,
+            chunk_bytes: self.limits.yjs.chunk_bytes,
+            chunk_window: self.limits.yjs.chunk_window,
+            max_transfer_bytes: self.limits.yjs.max_transfer_bytes,
+            yjs_rate_per_second: self.limits.yjs.rate_per_second,
+            yjs_rate_burst: self.limits.yjs.rate_burst,
         }
     }
 
@@ -1098,6 +1250,29 @@ impl Hub {
     #[cfg(feature = "test-support")]
     pub async fn hold_frame_handles(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
         self.slots.probe.frames.clone().write_owned().await
+    }
+
+    /// Makes the frames that the rooms send to each connection wait in its queue, until the guard is dropped. A test hook:
+    /// the connection goes on with its other work (an open, its answer) meanwhile. Take it while no connection task
+    /// waits for a room frame (for example while a frame waits at the gate of [`Hub::hold_frame_handles`]), as a task that
+    /// waits holds a read guard.
+    #[cfg(feature = "test-support")]
+    pub async fn hold_room_frames(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.slots.probe.room_frames.clone().write_owned().await
+    }
+
+    /// Makes each send of binary frames wait, as a send to a client that does not read, until the guard is dropped (a
+    /// test hook).
+    #[cfg(feature = "test-support")]
+    pub async fn hold_binary_sends(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.slots.probe.binary_sends.clone().write_owned().await
+    }
+
+    /// The sends that wait at the gate of [`Hub::hold_binary_sends`] now. A test reading; [`Hub::until`] sees each change.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn binary_sends_held(&self) -> usize {
+        self.slots.probe.at_binary_send.load(Ordering::SeqCst)
     }
 
     /// The client frames that wait at the gate of [`Hub::hold_frame_handles`] now. A test reading; [`Hub::until`] sees
@@ -1208,8 +1383,16 @@ impl Hub {
     pub fn on_commit(&self) -> Box<dyn Fn(Arc<Commit>) + Send> {
         let connections = self.connections.clone();
         let counters = self.counters.clone();
+        let rooms = Arc::downgrade(&self.rooms);
         Box::new(move |commit| {
             counters.latest_commit.fetch_max(commit.seq, Ordering::Relaxed);
+            // The rooms first (ruling 50): they mark the rooms that the commit affects, so that no frame of a room (an
+            // awareness relay too) goes out between the publish of the commit and its mark. Before the lock of the
+            // index: no code calls into the rooms while it holds `connections` (the lock order of `rooms::room`). The
+            // rooms only mark and queue; the checks run on their recheck task.
+            if let Some(rooms) = rooms.upgrade() {
+                rooms.on_commit(&commit);
+            }
             let mut index = locked(&connections);
             let dropped: Vec<u64> = index
                 .feeds
@@ -1233,7 +1416,13 @@ impl Hub {
     #[must_use = "the callback does nothing until it is put in the database options"]
     pub fn on_raise(&self) -> Box<dyn Fn(u64) + Send> {
         let connections = self.connections.clone();
+        let rooms = Arc::downgrade(&self.rooms);
         Box::new(move |seq| {
+            // Rows of open documents can have changed with no Yjs write (a data step of a migration): each open room loads
+            // again from the store (ruling 43).
+            if let Some(rooms) = rooms.upgrade() {
+                rooms.reload_all();
+            }
             let mut index = locked(&connections);
             let all: Vec<u64> = index.feeds.keys().copied().collect();
             if !all.is_empty() {
@@ -1272,8 +1461,27 @@ impl Hub {
     ///
     /// When the hub has a database already.
     pub fn attach(self: &Arc<Self>, database: Arc<Database>, schema_version: String) {
-        assert!(self.database.set(database).is_ok(), "a hub takes one database");
+        assert!(self.database.set(database.clone()).is_ok(), "a hub takes one database");
+        self.rooms.attach_database(database);
         self.set_generation(schema_version, String::new());
+    }
+
+    /// Runs the start-up text pass (ruling 63): each document whose derived text is behind its appends is written. The
+    /// pass writes rows, so call it after `attach`, and after the server code of the database can run those writes.
+    pub fn write_stale_texts(&self) {
+        self.rooms.write_stale_texts();
+    }
+
+    /// Enqueues the after-append job of each document whose appends are not notified (spec 15.3). Call it at a start,
+    /// after `attach`, `attach_server_code` and the recovery of the job runner.
+    pub fn enqueue_pending_triggers(&self) {
+        self.rooms.queue_pending_triggers_at_start();
+    }
+
+    /// The server code changed (a reload, or a live swap): a document whose trigger failed can run again. Call it before
+    /// [`Hub::enqueue_pending_triggers`].
+    pub fn forget_trigger_runs(&self) {
+        self.rooms.forget_trigger_tried();
     }
 
     /// The schema version that `ready` reports now, or `None` before `attach`.
@@ -1421,6 +1629,16 @@ impl Hub {
         let _ = self.timer.set(timer);
     }
 
+    /// The verifier of `hello` `share` tokens (spec 2d section 14.5; ruling 17). The expiry of a share connection runs on
+    /// the clock of the rooms (`attach_clock`).
+    ///
+    /// # Panics
+    ///
+    /// On a second call: a hub takes one share verifier.
+    pub fn attach_share_verifier(&self, verifier: Arc<dyn crate::rooms::share::ShareVerifier>) {
+        assert!(self.share_verifier.set(verifier).is_ok(), "a hub takes one share verifier");
+    }
+
     /// What the change feed of dependent subscriptions did so far.
     #[must_use]
     pub fn feed_counts(&self) -> FeedCounts {
@@ -1517,8 +1735,7 @@ impl Hub {
     fn register(
         self: &Arc<Self>,
         id: u64,
-        user: &UserId,
-        binding: &Binding,
+        holder: Option<(&UserId, &Binding)>,
         hello: &HelloFields,
     ) -> Result<(Registration, FeedReceiver, u64), (u16, &'static str)> {
         let (commits, commits_receiver) = mpsc::channel(self.limits.commit_buffer);
@@ -1529,8 +1746,8 @@ impl Hub {
             return Err(stopped);
         }
         let joined = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        let feed =
-            Feed { commits, closer, dropped: dropped.clone(), user: user.clone(), binding: binding.clone(), hello: hello.clone(), joined };
+        let holder = holder.map(|(user, binding)| (user.clone(), binding.clone()));
+        let feed = Feed { commits, closer, dropped: dropped.clone(), holder, hello: hello.clone(), joined };
         index.insert(id, feed);
         let revokes = index.revokes;
         drop(index);
@@ -1577,7 +1794,7 @@ impl Sockets for Hub {
         self.close_where(END, |index| {
             ids_of(&index.by_user, user)
                 .into_iter()
-                .filter(|id| index.feeds.get(id).is_some_and(|feed| matches!(feed.binding, Binding::ApiToken(_))))
+                .filter(|id| index.feeds.get(id).is_some_and(|feed| matches!(feed.holder, Some((_, Binding::ApiToken(_))))))
                 .collect()
         });
     }
@@ -1641,6 +1858,17 @@ fn lock_tasks(tasks: &Mutex<JoinSet<()>>) -> MutexGuard<'_, JoinSet<()>> {
 struct Registration {
     connections: Connections,
     id: u64,
+}
+
+/// The state of a share connection after its `hello` (spec 2d section 14.5): the claims of its credential and its place
+/// in the index. Its expiry is the expiry wait of the connection (`Connection::expiry`), which closes the socket with
+/// 4002 for a share connection.
+pub(crate) struct ShareSession {
+    /// The claims of the credential of the `hello`.
+    pub(crate) claims: Arc<crate::rooms::share::ShareClaims>,
+    _registration: Registration,
+    /// The share collection of the claims in the rooms' set of share collections (review M8).
+    _collection: crate::rooms::share::ShareCollectionHold,
 }
 
 impl Drop for Registration {
@@ -2228,8 +2456,8 @@ impl Session {
 /// A client frame that came while the connection was busy, kept in arrival order.
 enum QueuedFrame {
     Text(String),
-    /// A binary frame: it is refused (`invalid_message`) in its turn.
-    Binary,
+    /// A binary Yjs frame: it is handled in its turn (`Connection::on_binary`).
+    Binary(bytes::Bytes),
 }
 
 /// The query that runs (or waits for its permit) while the connection keeps reading: one slot, taken by a
@@ -2428,9 +2656,12 @@ pub(crate) fn permitted_query<T: Send + 'static>(
 }
 
 pub(crate) struct Connection {
-    id: u64,
+    pub(crate) id: u64,
     pub(crate) hub: Arc<Hub>,
     pub(crate) session: Option<Session>,
+    /// The state of a share connection after its `hello` (spec 2d section 14.5): it has no `session`. A connection has at
+    /// most one of the two; with neither it has not sent `hello`.
+    pub(crate) share: Option<ShareSession>,
     /// Set by `hello`; the task loop takes it.
     new_commits: Option<FeedReceiver>,
     /// `Feed::dropped` of the feed that the task loop took from `new_commits` (the same `hello` as its `closed`).
@@ -2456,7 +2687,7 @@ pub(crate) struct Connection {
     /// nothing more, so that the client reconnects and takes new snapshots.
     pub(crate) closing: bool,
     /// Set when the task must send a close frame with this code and reason after its frames, and then end.
-    close_with: Option<(u16, &'static str)>,
+    pub(crate) close_with: Option<(u16, &'static str)>,
     /// The calls in flight, each with its call id. The drop of the connection drops the set, which aborts them: the
     /// answer is lost, and the writes that committed stay (spec 8.2 step 9).
     calls: JoinSet<(String, CallAnswer)>,
@@ -2490,6 +2721,8 @@ pub(crate) struct Connection {
     began: std::time::Instant,
     /// The address of the client from the upgrade (`upgrade_on`); each call gets it. No frame changes it.
     client: Option<IpAddr>,
+    /// The Yjs side: the binary bucket, the open documents, the transfers, and the binary frames to send.
+    pub(crate) yjs: ConnYjs,
 }
 
 /// The text of a `chpub` over the publish rate of its subscription: over its bucket, or over the wait list of its
@@ -2760,10 +2993,15 @@ impl Connection {
         rate_limited(text)
     }
 
+    /// True after a `hello` that passed: of a user (`session`) or of a share (`share`).
+    pub(crate) fn ready(&self) -> bool {
+        self.session.is_some() || self.share.is_some()
+    }
+
     async fn on_text(&mut self, text: &str) -> Vec<ServerMessage> {
         // The version of a first `hello` decides before the strict parse: a newer client's `hello` may
         // have fields that this version does not know. A second `hello` goes to the strict parse.
-        if self.session.is_none() {
+        if !self.ready() {
             match hello_protocol(text) {
                 Some(HelloProtocol::Invalid) => return self.refuse_protocol("a protocol that is not a version number".into()),
                 Some(HelloProtocol::Version(protocol)) if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&protocol) => {
@@ -2786,11 +3024,13 @@ impl Connection {
         };
         // After `hello`, `unsub` and `ping` are never refused: a client can always lower its load and show
         // that it is alive. Before `hello` every message takes a token, so a refused frame is never free work.
-        let free = self.session.is_some()
+        // A share connection refuses `unsub`, `chunsub` and `unwatch` with an answer, so only its `ping` is free.
+        let free = (self.session.is_some()
             && matches!(
                 message,
                 ClientMessage::Unsub { .. } | ClientMessage::ChUnsub { .. } | ClientMessage::Unwatch { .. } | ClientMessage::Ping {}
-            );
+            ))
+            || (self.share.is_some() && matches!(message, ClientMessage::Ping {}));
         if !free && !self.take_token() {
             return vec![self.refuse_rate(text)];
         }
@@ -2839,7 +3079,7 @@ impl Connection {
             }
             return vec![refusal];
         }
-        if self.session.is_none() && !matches!(message, ClientMessage::Hello { .. }) {
+        if !self.ready() && !matches!(message, ClientMessage::Hello { .. }) {
             let id = match &message {
                 ClientMessage::Sub { id, .. }
                 | ClientMessage::Agg { id, .. }
@@ -2864,6 +3104,9 @@ impl Connection {
                 limit: None,
             }];
         }
+        if let Some(refusal) = self.share_refusal(&message, keys_n) {
+            return vec![refusal];
+        }
         if let Some(refusal) = self.scope_refusal(&message, keys_n) {
             return vec![refusal];
         }
@@ -2871,7 +3114,7 @@ impl Connection {
             return refusal;
         }
         match message {
-            ClientMessage::Hello { protocol, token, schema_version, build, platform, resume } => {
+            ClientMessage::Hello { protocol, token, share, schema_version, build, platform, resume } => {
                 let span = Span::current();
                 span.record("protocol", protocol);
                 // For the log only; a client's text is cut and cleaned, as a user id is.
@@ -2881,7 +3124,7 @@ impl Connection {
                 if let Some(schema_version) = &schema_version {
                     span.record("client.schema_version", shown(schema_version));
                 }
-                self.hello(protocol, token, resume, HelloFields { schema_version, build, platform }).await
+                self.hello(protocol, HelloCredential { token, share }, resume, HelloFields { schema_version, build, platform }).await
             }
             // The token is never logged.
             ClientMessage::Token { id } => self.token(id).instrument(tracing::debug_span!("token", code = Empty)).await,
@@ -3533,13 +3776,26 @@ impl Connection {
     /// The protocol version is checked first, before the user: a client that this server cannot serve
     /// learns that, and the server reads nothing for it. Then the authenticator checks the token (1c spec section 9.3);
     /// the socket closes after its refusal.
-    async fn hello(&mut self, protocol: u32, token: String, resume: Option<String>, fields: HelloFields) -> Vec<ServerMessage> {
-        if self.session.is_some() {
+    async fn hello(
+        &mut self,
+        protocol: u32,
+        credential: HelloCredential,
+        resume: Option<String>,
+        fields: HelloFields,
+    ) -> Vec<ServerMessage> {
+        if self.ready() {
             return vec![error("invalid_message", "hello was sent already", None)];
         }
         if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&protocol) {
             return self.refuse_protocol(format!("protocol {protocol}"));
         }
+        let token = match credential {
+            HelloCredential { token: Some(token), share: None } => token,
+            HelloCredential { token: None, share: Some(share) } => return self.share_hello(protocol, share, fields).await,
+            HelloCredential { .. } => {
+                return vec![error("invalid_message", "a hello has exactly one of token and share", None)];
+            }
+        };
         let database = match self.database() {
             Ok(database) => database,
             Err(message) => return vec![*message],
@@ -3572,7 +3828,7 @@ impl Connection {
         };
         #[cfg(feature = "test-support")]
         wait_at_join(&self.hub).await;
-        let (registration, commits, joined_at) = match self.hub.register(self.id, &user.id, &binding, &fields) {
+        let (registration, commits, joined_at) = match self.hub.register(self.id, Some((&user.id, &binding)), &fields) {
             Ok(registered) => registered,
             // The hub closes all its sockets (`Hub::close_all`): this one gets no `ready`, and the same close.
             Err(stopped) => {
@@ -3659,8 +3915,95 @@ impl Connection {
             session,
             resumed,
             time,
-            user: ready_user,
+            user: Some(ready_user),
             auth,
+            limits: self.hub.wire_limits(),
+        }]
+    }
+
+    /// The `hello` of a share connection (spec 2d section 14.5; plan 2d-3 Task 13): the verifier checks the token
+    /// (`invalid_token` and `token_expired` close with 4002, as an access token does), the connection takes a place of the
+    /// limit of its share row (`share:<share row id>`), joins the index with no user, and gets `ready` with `user` null and
+    /// `auth.kind` `share`. Its expiry closes the socket with 4002, on the clock of the rooms.
+    async fn share_hello(&mut self, protocol: u32, share: String, fields: HelloFields) -> Vec<ServerMessage> {
+        let database = match self.database() {
+            Ok(database) => database,
+            Err(message) => return vec![*message],
+        };
+        let Some(schema_version) = self.hub.schema_version() else {
+            return vec![error("storage", "the server has no schema version", None)];
+        };
+        if !hello_field_ok(fields.build.as_deref()) || !hello_field_ok(fields.schema_version.as_deref()) {
+            return vec![error(
+                "invalid_message",
+                format!("build and schemaVersion are at most {MAX_ID_BYTES} printable ASCII characters"),
+                None,
+            )];
+        }
+        if let Some(refusal) = self.generation_refusal(&fields) {
+            return refusal;
+        }
+        let Some(verifier) = self.hub.share_verifier.get().cloned() else {
+            tracing::warn!("a hello share token, and the hub has no share verifier");
+            return self.refuse_auth(&AuthRefusal::InvalidToken, None);
+        };
+        // The token is never logged: only the code of a refusal.
+        let claims = match blocking(move || verifier.verify(&share)).await {
+            Ok(Ok(claims)) => claims,
+            Ok(Err(refusal)) => return self.refuse_auth(&refusal, None),
+            Err(failure) => return self.refuse_auth(&AuthRefusal::Storage(failure.to_string()), None),
+        };
+        // The hub checks the end on its own clock too: a verifier on another clock cannot open a credential past its end.
+        let clock = self.hub.rooms().clock();
+        if clock.now_ms() >= claims.expires_at {
+            return self.refuse_auth(&AuthRefusal::TokenExpired, None);
+        }
+        let key = claims.count_key();
+        let Some(share_slot) = self.hub.admit_share(&key) else {
+            let max = self.hub.limits.max_connections_per_user;
+            tracing::debug!(max, code = "too_many_connections", "refused a share connection");
+            self.close_with = Some((CLOSE_TRY_AGAIN, "too_many_connections"));
+            return vec![error("too_many_connections", format!("a share link holds at most {max} connections"), None)];
+        };
+        let (registration, commits, _) = match self.hub.register(self.id, None, &fields) {
+            Ok(registered) => registered,
+            Err(stopped) => {
+                drop(share_slot);
+                self.close_with = Some(stopped);
+                return Vec::new();
+            }
+        };
+        if let Some(refusal) = self.generation_refusal(&fields) {
+            return refusal;
+        }
+        let schema_version = self.hub.schema_version().unwrap_or(schema_version);
+        let read = blocking(move || {
+            let seq = database.seq()?;
+            Ok::<_, QueryError>((seq, database.now_ms(), database.database_id()?))
+        })
+        .await;
+        let (seq, time, database_id) = match read {
+            Ok(Ok(read)) => read,
+            Ok(Err(failure)) => return vec![HelloRead::of(&failure).frame("the sequence number")],
+            Err(failure) => return vec![HelloRead::Failed(failure.to_string()).frame("the sequence number")],
+        };
+        let session = share_fingerprint(database_id, &schema_version, &claims);
+        tracing::debug!(seq, kind = "share", "ready");
+        self.expiry = Some(clock.sleep_until(claims.expires_at));
+        // A share connection has no user and no session: its registration lives with the share state.
+        let collection = self.hub.rooms().hold_share_collection(&claims.share.0);
+        self.share = Some(ShareSession { claims: Arc::new(claims), _registration: registration, _collection: collection });
+        self.places.share = Some(share_slot);
+        self.new_commits = Some(commits);
+        vec![ServerMessage::Ready {
+            protocol,
+            seq,
+            schema_version,
+            session,
+            resumed: false,
+            time,
+            user: None,
+            auth: ReadyAuth { kind: "share", mfa: false, scopes: None, package: None, reason: None },
             limits: self.hub.wire_limits(),
         }]
     }
@@ -3734,16 +4077,7 @@ impl Connection {
                 return None;
             }
         };
-        let mark = self.session.as_ref()?.mark.clone()?;
-        let Some(authenticator) = self.hub.authenticator.get().cloned() else {
-            return Some(vec![error("storage", "the server cannot check tokens", Some(id))]);
-        };
-        let refusal = match blocking(move || authenticator.check_actor(&mark)).await {
-            Ok(Ok(())) => return None,
-            Ok(Err(refusal)) => refusal,
-            Err(failure) => AuthRefusal::Storage(failure.to_string()),
-        };
-        let mut answer = self.refuse_auth(&refusal, Some(id.clone()));
+        let mut answer = self.actor_check(id.clone()).await?;
         let is_call = matches!(message, ClientMessage::Call { .. });
         for frame in &mut answer {
             match frame {
@@ -3757,6 +4091,60 @@ impl Connection {
             }
         }
         Some(answer)
+    }
+
+    /// The actor check of an impersonation connection (1c spec section 21; plan 2d-3 ruling 42), for a frame with the id
+    /// `id` of any kind: the JSON frames of [`Connection::actor_refusal`], and each binary Yjs frame that reads or writes a
+    /// document (a `state_request`; Task 10 adds `update`). The authenticator checks the session and the actor's row now.
+    /// A refusal is the `error` frame with `id` and the close of spec 9.3 (4003 for `session_ended`); `None` when the
+    /// connection is no impersonation connection, or when the actor may still act.
+    pub(crate) async fn actor_check(&mut self, id: String) -> Option<Vec<ServerMessage>> {
+        let mark = self.session.as_ref()?.mark.clone()?;
+        let Some(authenticator) = self.hub.authenticator.get().cloned() else {
+            return Some(vec![error("storage", "the server cannot check tokens", Some(id))]);
+        };
+        let refusal = match blocking(move || authenticator.check_actor(&mark)).await {
+            Ok(Ok(())) => return None,
+            Ok(Err(refusal)) => refusal,
+            Err(failure) => AuthRefusal::Storage(failure.to_string()),
+        };
+        Some(self.refuse_auth(&refusal, Some(id)))
+    }
+
+    /// The refusal of each frame of a share connection other than `ping` and `token` (spec 2d section 14.5; ruling 16):
+    /// `not_allowed` before the frame's own handling, with its id (a `writeResult` for a `write`, a `callResult` for a
+    /// `call`). The connection stays open. `None` for a connection of a user.
+    fn share_refusal(&self, message: &ClientMessage, keys_n: Option<u64>) -> Option<ServerMessage> {
+        self.share.as_ref()?;
+        let text = "a share connection opens one document and sends no other frame";
+        // Refuse by default (ruling 16; spec risk 9): each frame but `ping` and `token`, also each frame kind that a later
+        // part adds. `token` goes to its own handling, which only a signed-in session passes.
+        let id = match message {
+            ClientMessage::Ping {} | ClientMessage::Token { .. } => return None,
+            ClientMessage::Write { id, .. } => {
+                record_failure("not_allowed", text);
+                let body = ErrorBody::new("not_allowed", text.to_string());
+                return Some(ServerMessage::WriteResult { id: id.clone(), ok: false, seq: None, error: Some(body) });
+            }
+            ClientMessage::Call { id, .. } => {
+                record_failure("not_allowed", text);
+                let body = ErrorBody::new("not_allowed", text.to_string());
+                return Some(ServerMessage::CallResult { id: id.clone(), ok: false, value: None, seq: None, error: Some(body) });
+            }
+            ClientMessage::Sub { id, .. }
+            | ClientMessage::Agg { id, .. }
+            | ClientMessage::Unsub { id }
+            | ClientMessage::ChSub { id, .. }
+            | ClientMessage::ChUnsub { id }
+            | ClientMessage::ChPub { id, .. }
+            | ClientMessage::Watch { id, .. }
+            | ClientMessage::Unwatch { id }
+            | ClientMessage::Keys { sub: id, .. } => Some(id.clone()),
+            ClientMessage::Hello { .. } => None,
+        };
+        tracing::debug!(code = "not_allowed", "refused a frame of a share connection");
+        record_failure("not_allowed", text);
+        Some(ServerMessage::Error { code: "not_allowed".into(), message: text.into(), id, n: keys_n, supported: None, limit: None })
     }
 
     /// The refusal of a frame that the scopes of the connection's API token do not allow (1c spec section 9.2): a `sub`,
@@ -4458,10 +4846,11 @@ impl Connection {
 
     /// Drops all that the connection holds but its socket, when the connection ends: the queues, the pending
     /// query and the waiting commit (and the permits they wait for), the re-run, the calls in flight, the session (its
-    /// subscriptions and its registration in the hub), the channel of commits, and its places in the limits.
-    /// A second call finds nothing left.
+    /// subscriptions and its registration in the hub), the channel of commits, its Yjs rooms and transfers, and its
+    /// places in the limits. A second call finds nothing left.
     fn release(&mut self) {
         self.clear_queues();
+        self.yjs_release();
         self.rerun = None;
         // The channel subscriptions leave the hub's table now; the queue's `Weak` links cover a way out with no release.
         self.channel_subs.clear();
@@ -4678,6 +5067,7 @@ impl Connection {
                     }
                     let Tracking::Queried { sent, held } = &mut subscription.tracking else { continue };
                     if let Some(requery) = requery {
+                        expire_derived(definition, &subscription.collection, commit, sent);
                         let query = Query {
                             database: &database,
                             user,
@@ -5226,7 +5616,8 @@ struct Query<'a> {
 /// skipped: it returns M. An id query gives the rows at M of the ids that commit `seq` changed and
 /// nothing about the rows that later commits changed, so it returns `seq`: each later commit is then
 /// handled for its own ids (its id query finds the same fingerprint and sends nothing for a row that
-/// this one sent already), and a later dependency change still makes its full query.
+/// this one sent already), and a later dependency change still makes its full query. A full query of a
+/// collection with a field read rule and a derived field returns `seq` too (ruling 65).
 ///
 /// # Errors
 ///
@@ -5344,7 +5735,12 @@ async fn follow(
         read_seq = snapshot.seq,
         "diff"
     );
-    Ok(if scope.is_some() { seq } else { snapshot.seq.max(seq) })
+    // With a field read rule the fingerprint of a row has no `_version`, and no row holds a derived field: a later
+    // commit that wrote only the derived field must still be handled (`expire_derived`), or the client keeps an old
+    // `_version` (ruling 65).
+    let version_needs_each_commit =
+        definition.fields.values().any(|field| field.read.is_some()) && definition.fields.values().any(|field| field.derived);
+    Ok(if scope.is_some() || version_needs_each_commit { seq } else { snapshot.seq.max(seq) })
 }
 
 /// Logs the end of a queried subscription (names and codes only) and gives its `error` frame's content.
@@ -5578,15 +5974,31 @@ async fn read_until_client_close(socket: &mut Socket, hub: &Hub) {
 /// Sends the messages, one frame each. False when the client has gone or did not take a frame for `patience`. Once
 /// the hub has dropped the connection (`dropped`, also during the send), only `error` frames go out: no data goes to
 /// a connection that a revoke ended. An `error` carries no row, and it can be the answer that ended the connection (a
-/// refused `token` frame ends its own session).
-async fn send_all(socket: &mut Socket, messages: Vec<ServerMessage>, patience: std::time::Duration, dropped: Option<&AtomicBool>) -> bool {
+/// refused `token` frame ends its own session). The binary Yjs frames `binary` go after the text frames, in order; none
+/// goes to a dropped connection (a binary frame can carry document content).
+async fn send_all(
+    socket: &mut Socket,
+    messages: Vec<ServerMessage>,
+    binary: Vec<bytes::Bytes>,
+    patience: std::time::Duration,
+    dropped: Option<&AtomicBool>,
+) -> bool {
+    let is_dropped = || dropped.is_some_and(|dropped| dropped.load(Ordering::SeqCst));
     let send = async {
         for message in messages {
-            if dropped.is_some_and(|dropped| dropped.load(Ordering::SeqCst)) && !matches!(message, ServerMessage::Error { .. }) {
+            if is_dropped() && !matches!(message, ServerMessage::Error { .. }) {
                 continue;
             }
             let Ok(text) = serde_json::to_string(&message) else { return false };
             if socket.send(Message::text(text)).await.is_err() {
+                return false;
+            }
+        }
+        for frame in binary {
+            if is_dropped() {
+                break;
+            }
+            if socket.send(Message::binary(frame)).await.is_err() {
                 return false;
             }
         }
@@ -5615,10 +6027,13 @@ async fn serve(
     let opened = tokio::time::Instant::now();
     let began = std::time::Instant::now();
     let bucket = TokenBucket::new(limits.rate_per_second, limits.rate_burst, began.elapsed());
+    // The binary bucket and the transfer times run on the hub's clock, so a test moves them with no wait.
+    let yjs = ConnYjs::new(&limits.yjs, hub.rooms().now(), limits.commit_buffer);
     let mut connection = Connection {
         id,
         hub,
         session: None,
+        share: None,
         new_commits: None,
         dropped: None,
         commits: None,
@@ -5638,12 +6053,13 @@ async fn serve(
         signal_due: None,
         next_channel_rule: 0,
         next_channel_serial: 0,
-        places: Places { socket: Some(slot), user: None },
+        places: Places { socket: Some(slot), user: None, share: None },
         close_place: None,
         expiry: None,
         bucket,
         began,
         client,
+        yjs,
     };
     let mut closed = None;
     // `Hub::close_all`, also for a socket with no `hello` yet (no feed of commits, so no `closed`).
@@ -5669,14 +6085,14 @@ async fn serve(
             break;
         }
         // A socket with no session must send a valid `hello` within the pre-hello time of its opening,
-        // whatever else it sends; after that, the idle time runs from the last frame.
-        let (deadline, reason) = match connection.session {
-            None => (opened + limits.pre_hello_timeout, "no_hello"),
-            Some(_) => (last_frame + limits.idle_timeout, "idle"),
-        };
+        // whatever else it sends; after that, the idle time runs from the last frame. A share connection
+        // (spec 14.5) has no session: its `hello` made its share state.
+        let said_hello = connection.session.is_some() || connection.share.is_some();
+        let (deadline, reason) =
+            if said_hello { (last_frame + limits.idle_timeout, "idle") } else { (opened + limits.pre_hello_timeout, "no_hello") };
         // The select below takes a ready frame before the time, so a socket that sends frames all the time
         // and no valid `hello` is closed here.
-        if connection.session.is_none() && tokio::time::Instant::now() >= deadline {
+        if !said_hello && tokio::time::Instant::now() >= deadline {
             tracing::debug!("closing a socket that sent no valid hello in time");
             close(&mut socket, &mut connection, CLOSE_IDLE, reason).await;
             break;
@@ -5696,7 +6112,7 @@ async fn serve(
             }
             Some(match frame {
                 QueuedFrame::Text(text) => connection.on_text(&text).await,
-                QueuedFrame::Binary => vec![error("invalid_message", "send text frames", None)],
+                QueuedFrame::Binary(bytes) => connection.on_binary(bytes).await,
             })
         } else {
             None
@@ -5717,6 +6133,14 @@ async fn serve(
         let outgoing = if let Some(outgoing) = queued_work {
             outgoing
         } else {
+            let yjs_due = connection.yjs.due_ms(connection.hub.rooms().limits().transfer_idle);
+            let yjs_clock = connection.hub.rooms().clock();
+            let yjs_wait = async move {
+                match yjs_due {
+                    Some(at_ms) => yjs_clock.sleep_until(at_ms).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
             biased;
             (code, reason) = hub_stopped(&mut stop) => {
@@ -5732,8 +6156,11 @@ async fn serve(
                 break;
             }
             () = expired(&mut connection.expiry), if connection.expiry.is_some() => {
-                tracing::debug!("closing a connection whose session expired");
-                close(&mut socket, &mut connection, CLOSE_SESSION_ENDED, "session_ended").await;
+                // A share credential that ends is an expired token (spec 2d section 14.5): 4002, as an access token.
+                let (code, reason) =
+                    if connection.share.is_some() { (CLOSE_AUTH, "token_expired") } else { (CLOSE_SESSION_ENDED, "session_ended") };
+                tracing::debug!(code, "closing a connection whose session or share credential expired");
+                close(&mut socket, &mut connection, code, reason).await;
                 break;
             }
             // A change of the channel definitions (plan 2d-2, ruling AF) before the socket and the channel queue: when a
@@ -5783,6 +6210,16 @@ async fn serve(
                 connection.start_rerun();
                 Vec::new()
             }
+            // The end of a Yjs open (spec 12.3), before the socket: a stream of frames must not keep a `state_reply` from
+            // its client. The open is pending work of the connection: the other arms go on while it loads.
+            Some(done) = connection.yjs.opens.next(), if !connection.yjs.opens.is_empty() => {
+                connection.finish_open(done).await
+            }
+            // The end of a Yjs update (I-4): pending work of the connection, as an open is, so that pings and commits go on
+            // while it waits for the work lock of its room.
+            Some(done) = connection.yjs.updates.next(), if !connection.yjs.updates.is_empty() => {
+                connection.finish_update(done).await
+            }
             // The end of a window of change signals, before the socket and the commits, as the re-run timer: a stream
             // that is always ready must not hold a signal back.
             () = tokio::time::sleep_until(connection.signal_due.unwrap_or_else(tokio::time::Instant::now)), if connection.signal_due.is_some() => {
@@ -5822,11 +6259,11 @@ async fn serve(
                     }
                     Some(Ok(Message::Text(text))) if busy => connection.on_busy_text(text.as_str()),
                     Some(Ok(Message::Text(text))) => connection.on_text(text.as_str()).await,
-                    Some(Ok(Message::Binary(_))) if busy => {
-                        connection.queued_frames.push_back(QueuedFrame::Binary);
+                    Some(Ok(Message::Binary(bytes))) if busy => {
+                        connection.queued_frames.push_back(QueuedFrame::Binary(bytes));
                         Vec::new()
                     }
-                    Some(Ok(Message::Binary(_))) => vec![error("invalid_message", "send text frames", None)],
+                    Some(Ok(Message::Binary(bytes))) => connection.on_binary(bytes).await,
                     Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
                 }
             }
@@ -5868,6 +6305,21 @@ async fn serve(
             () = connection.channel_queue.ready(), if connection.queued.is_empty() && connection.commit_wait.is_none() => {
                 connection.channel_frames()
             }
+            // The frames that the rooms send to this connection. The receiver's sender lives in the connection, so the
+            // channel never ends.
+            Some(frame) = next_room_frame(&connection.hub, &mut connection.yjs.out_rx) => {
+                connection.yjs_room_frame(frame);
+                Vec::new()
+            }
+            // A transfer that waited for the transfer budget, or an open that waited for its turn (ruling 85), goes on.
+            () = std::future::ready(()), if connection.yjs.can_resume() => connection.yjs_resume().await,
+            // A stalled inbound transfer, a chunked `state_reply` with no `chunk_ack` in time, or the end of the second of an
+            // awareness frame that waits (spec 12.5), on the hub's clock.
+            () = yjs_wait => {
+                let now = connection.hub.rooms().now();
+                connection.yjs_due(now);
+                Vec::new()
+            }
             () = tokio::time::sleep_until(deadline), if reading => {
                 tracing::debug!(reason, "closing an idle connection");
                 close(&mut socket, &mut connection, CLOSE_IDLE, reason).await;
@@ -5898,18 +6350,27 @@ async fn serve(
                 HubEnd::now(&stop, &generation_closes, connection.dropped.as_deref(), &mut closed, &connection.hub.connections)
         {
             let outgoing = only_auth_refusals(outgoing);
-            if send_all(&mut socket, outgoing, limits.idle_timeout, connection.dropped.as_deref()).await {
+            // No room frame goes out after the drop: only the auth refusals.
+            if send_all(&mut socket, outgoing, Vec::new(), limits.idle_timeout, connection.dropped.as_deref()).await {
                 end.close(&mut socket, &mut connection, commit_buffer).await;
             }
             break;
         }
         connection.hub.counters.peak_frames_per_send.fetch_max(outgoing.len(), Ordering::Relaxed);
+        let binary = std::mem::take(&mut connection.yjs.pending);
+        // The room frames in `binary` count against the frame budget until their send ends (ruling 85).
+        let sending = std::mem::take(&mut connection.yjs.sending);
+        #[cfg(feature = "test-support")]
+        if !binary.is_empty() {
+            let probe = &connection.hub.slots.probe;
+            wait_at_gate(&connection.hub, &probe.binary_sends, &probe.at_binary_send).await;
+        }
         // The send waits while the client does not read; the hub can drop the connection meanwhile. The send goes
         // first: frames that are ready (the `error` of a refused `token` frame whose end closed this connection) go
         // out before the close.
         let sent = tokio::select! {
             biased;
-            sent = send_all(&mut socket, outgoing, limits.idle_timeout, connection.dropped.as_deref()) => sent,
+            sent = send_all(&mut socket, outgoing, binary, limits.idle_timeout, connection.dropped.as_deref()) => sent,
             (code, reason) = hub_stopped(&mut stop) => {
                 close(&mut socket, &mut connection, code, reason).await;
                 break;
@@ -5923,6 +6384,7 @@ async fn serve(
                 break;
             }
         };
+        drop(sending);
         if !sent {
             break;
         }
