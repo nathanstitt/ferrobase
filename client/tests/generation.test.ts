@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type Connection, connect } from '../src/index.ts'
 import { PROTOCOL_VERSION } from '../src/protocol.ts'
-import { type FakeSocket, fakeSockets, fakeToken, READY_TIME, readyFor } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken, READY_AUTH, READY_TIME, readyFor } from './fake-socket.ts'
 import { testId } from './helpers.ts'
 
 const SCHEMA = 's'.repeat(32)
@@ -73,13 +73,14 @@ describe('protocol 7: generation', () => {
         onProtocolError?: (error: { code: string }) => void
         user?: string
         url?: string
+        token?: () => string
     }
 
     function open(options: OpenOptions = {}) {
         const fakes = fakeSockets()
         const connection = connect({
             url: options.url ?? 'ws://fake/ws',
-            auth: () => fakeToken(options.user ?? 'alice'),
+            auth: options.token ?? (() => fakeToken(options.user ?? 'alice')),
             webSocketFactory: fakes.factory,
             random: () => 0.5,
             onProtocolError: options.onProtocolError ?? (() => {}),
@@ -320,6 +321,83 @@ describe('protocol 7: generation', () => {
             ['ws://fake/ws', [first.key]],
             ['ws://other/ws', [other.key]],
         ])
+    })
+
+    /** A connection whose token function names another user from its second socket on. */
+    async function switchingPage() {
+        let user = 'alice'
+        const made = await openedSocket({ onStale: () => {}, token: () => fakeToken(user) })
+        made.socket(0).receive(readyFor(made.socket(0)))
+        /** The socket drops, and the next one gets a `ready` of `next`, with a session of `kind`. */
+        const reconnectAs = async (next: string, kind = 'user') => {
+            user = next
+            made.socket(0).fireClose(1012)
+            await vi.advanceTimersByTimeAsync(30_000)
+            made.socket(1).fireOpen()
+            made.socket(1).receive({ ...readyFor(made.socket(1)), auth: { ...READY_AUTH, kind } })
+            await vi.advanceTimersByTimeAsync(0)
+        }
+        const write = () =>
+            made.connection.write(insertOps).then(
+                () => 'resolved',
+                (error: { code: string }) => error.code
+            )
+        return { ...made, reconnectAs, write }
+    }
+
+    it('a 4005 keeps a write under the user of the ready that it went out under', async () => {
+        const storage = memoryStorage()
+        vi.stubGlobal('sessionStorage', storage)
+        const page = await switchingPage()
+        await page.reconnectAs('bob')
+        const result = page.write()
+        const sent = await page.socket(1).sentFrame((frame) => frame.t === 'write')
+        page.socket(1).fireClose(4005)
+        expect(await result).toBe('unknown_outcome')
+        expect(storedKeys(storage, 'bob')).toEqual([sent.key])
+        expect(storedKeys(storage, 'alice')).toEqual([])
+    })
+
+    it('a write of an impersonation session is not kept, and it ends with unknown_outcome', async () => {
+        const storage = memoryStorage()
+        vi.stubGlobal('sessionStorage', storage)
+        const page = await switchingPage()
+        await page.reconnectAs('bob', 'impersonation')
+        const result = page.write()
+        await page.socket(1).sentFrame((frame) => frame.t === 'write')
+        page.socket(1).fireClose(4005)
+        expect(await result).toBe('unknown_outcome')
+        expect(storedEntries(storage)).toEqual([])
+    })
+
+    it('a sent write is not sent again under another user, and it ends with unknown_outcome', async () => {
+        const storage = memoryStorage()
+        vi.stubGlobal('sessionStorage', storage)
+        const page = await switchingPage()
+        const result = page.write()
+        await page.socket(0).sentFrame((frame) => frame.t === 'write')
+        await page.reconnectAs('bob')
+        expect(page.socket(1).frames().filter((frame) => frame.t === 'write')).toEqual([])
+        expect(await result).toBe('unknown_outcome')
+    })
+
+    it('a session of an impersonation sends no kept write of its user', async () => {
+        const storage = memoryStorage()
+        const sent = await cutWrite(storage)
+        const page = await openedSocket({ onStale: () => {} })
+        page.socket(0).receive({ ...readyFor(page.socket(0)), auth: { ...READY_AUTH, kind: 'impersonation' } })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(page.socket(0).frames().filter((frame) => frame.t === 'write')).toEqual([])
+        expect(storedKeys(storage)).toEqual([sent.key])
+    })
+
+    it('an adopted write that 4005 cuts again keeps the time of its first send', async () => {
+        const storage = memoryStorage()
+        await cutWrite(storage)
+        const again = await reloadedPage({}, READY_TIME + 3_600_000)
+        expect(again.writes).toHaveLength(1)
+        again.socket.fireClose(4005)
+        expect(storedEntries(storage)[0]?.writes.map((write) => write.sentUnder)).toEqual([READY_TIME])
     })
 
     it('the drop of an expired entry keeps the entry of another user', async () => {

@@ -811,8 +811,10 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     // (A queue keeps its own entries, with their keys, in its storage.)
     let adoptedFor: string | null = null
     const inflightKeys = new Set<string>()
-    // The `time` of the `ready` that each write of `inflightKeys` first went out under (the age of its key).
-    const inflightSentUnder = new Map<string, number>()
+    // By key, for a connection with no queue: the first send of each write. `time` is that of its `ready` (the age of the
+    // key), `user` is the user of that `ready` (the write is kept for that user, and goes out under no other one), and a
+    // write of an impersonation session is not kept.
+    const sentAs = new Map<string, { time: number; user: string; impersonated: boolean }>()
     // The schema version of the last `ready`: the identity of the server when the page has no build id of its own.
     let readySchema: string | null = null
     // The answers of `requestToken`, by the id of the `token` frame.
@@ -1170,8 +1172,8 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 return null
             }
             write.resent = write.firstSentAt !== null
-            if (write.firstSentAt === null && core === null) {
-                inflightSentUnder.set(write.key, readyTime)
+            if (core === null && readyUser !== null && !sentAs.has(write.key)) {
+                sentAs.set(write.key, { time: readyTime, user: readyUser.id, impersonated: readyAuth?.kind === 'impersonation' })
             }
             write.firstSentAt ??= now()
             write.markedUnsent = false
@@ -2461,13 +2463,8 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
             return
         }
         goneStale = true
-        // With no `ready` there is no sent write, and `boundUser` can be null.
-        if (core === null && boundUser !== null) {
-            const pending = [...writes.values()].filter((write) => write.ops !== null && write.seq === null && (write.firstSentAt !== null || inflightKeys.has(write.key)))
-            // A kept write that this connection did not adopt stays: it is of another connection of this user.
-            const others = loadInflightWrites(options.url, boundUser).filter((write) => !inflightKeys.has(write.key))
-            const cut = pending.flatMap((write) => (write.ops === null ? [] : [{ key: write.key, ops: write.ops, sentUnder: inflightSentUnder.get(write.key) ?? readyTime }]))
-            saveInflightWrites(options.url, boundUser, [...others, ...cut], storageFailed)
+        if (core === null) {
+            keepCutWrites()
         }
         failPermanently(new FerrobaseError('generation_changed', 'The server changed: this client does not match it; reload or update the app'))
         state = 'stale'
@@ -2479,13 +2476,44 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         }
     }
 
-    // The first `ready` of a connection with no queue: the writes that the page before the reload left for this user go
-    // out again with their keys. A write of another user stays in the storage, and is never sent.
+    // Each sent write with no answer joins the kept writes of the user that it went out under. The other kept writes of
+    // that user stay: they are of another connection, or of a stop before this one.
+    function keepCutWrites() {
+        const cut = new Map<string, InflightWrite[]>()
+        for (const { key, ops, seq } of writes.values()) {
+            // An adopted write that did not go out yet has its record too.
+            const sent = sentAs.get(key)
+            if (ops === null || seq !== null || sent === undefined || sent.impersonated) {
+                continue
+            }
+            cut.set(sent.user, [...(cut.get(sent.user) ?? []), { key, ops, sentUnder: sent.time }])
+        }
+        for (const [user, added] of cut) {
+            const keys = new Set(added.map((write) => write.key))
+            const others = loadInflightWrites(options.url, user).filter((write) => !keys.has(write.key))
+            saveInflightWrites(options.url, user, [...others, ...added], storageFailed)
+        }
+    }
+
+    // A token function can name another user at a reconnect. A write that went out under the user before does not go out
+    // under this one: the server would run it as this user.
+    function endWritesOfAnotherUser(userId: string) {
+        for (const [wireId, write] of [...writes]) {
+            const sent = sentAs.get(write.key)
+            if (sent !== undefined && sent.user !== userId && write.seq === null) {
+                writes.delete(wireId)
+                write.reject(new FerrobaseError('unknown_outcome', 'The user of the connection changed before the server answered; the write may or may not be stored'))
+            }
+        }
+    }
+
+    // The first `ready` of a connection with no queue, of a session that is no impersonation: the writes that the page
+    // before the reload left for this user go out again with their keys. A write of another user stays in the storage, and is never sent.
     // A write whose key the server no longer keeps is not sent (the server would run it a second time, as for a queue
     // entry, `refuseExpired`): it leaves the storage and the app gets `unknown_outcome`. The adopted writes go before the
     // writes that the new page made before this `ready`, so that their order stays.
     function adoptInflight(userId: string, time: number, retentionSeconds: number) {
-        if (adoptedFor !== null) {
+        if (adoptedFor !== null || readyAuth?.kind === 'impersonation') {
             return
         }
         adoptedFor = userId
@@ -2499,7 +2527,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
             }
             kept.push({ key, ops, sentUnder })
             inflightKeys.add(key)
-            inflightSentUnder.set(key, sentUnder)
+            sentAs.set(key, { time: sentUnder, user: userId, impersonated: false })
             adopted.set(newId('w'), pendingWrite(key, ops, null, () => forgetInflight(key), () => forgetInflight(key)))
         }
         if (kept.length !== stored.length) {
@@ -2697,6 +2725,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 // caller made them: a repeat before a write that was made while the socket was down.
                 // With a queue, `drain` sends them: only stored entries, after their order check.
                 if (core === null) {
+                    endWritesOfAnotherUser(message.user.id)
                     adoptInflight(message.user.id, message.time, message.limits.writeKeyRetentionSeconds)
                     for (const [wireId, write] of writes) {
                         if (write.seq === null) {
