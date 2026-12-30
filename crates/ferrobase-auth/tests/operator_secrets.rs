@@ -4,7 +4,7 @@ use ferrobase_auth::{
     config_secrets::SecretSource,
     events::Source,
     operator::OperatorGroup,
-    operator_settings::WriteNeed,
+    operator_settings::{SecretCheck, WriteNeed},
     ops,
     test_support::{SettingsPatch, TestAuth, TestEvent, TestUser},
 };
@@ -42,6 +42,49 @@ async fn owner(auth: &TestAuth) -> (TestUser, Actor) {
 
 fn need(section: &str) -> WriteNeed {
     WriteNeed::Groups(vec![OperatorGroup::parse(&format!("secrets:{section}")).expect("a group")])
+}
+
+/// A check of the remove that refuses nothing.
+fn unchecked() -> SecretCheck {
+    Box::new(|_, _| Ok(()))
+}
+
+/// The dry run of the operator path: it gives the view that the answers need, and refuses what a write refuses of the key.
+#[tokio::test]
+async fn the_check_of_a_dry_run_gives_the_view_and_refuses_as_a_write() {
+    let restart = "pkg.demo.token";
+    let auth = TestAuth::start(patch().secret_key(restart, true).env("FERROBASE_BACKUP_S3_SECRET_ACCESS_KEY", MARKER)).await;
+    let secrets = auth.auth().secrets();
+    let view = secrets.operator_check(auth.auth(), restart).expect("a view");
+    assert_eq!((view.restart_needed, view.source), (true, None));
+    let view = secrets.operator_check(auth.auth(), MAIL).expect("a view");
+    assert_eq!((view.restart_needed, view.source), (false, None));
+    assert_eq!(code(secrets.operator_check(auth.auth(), BACKUP)), ("set_by_deployment", 409));
+    assert_eq!(code(secrets.operator_check(auth.auth(), LIST)), ("invalid_request", 400));
+    assert_eq!(code(secrets.operator_check(auth.auth(), "no.such")), ("invalid_request", 400));
+}
+
+#[tokio::test]
+async fn a_refused_check_keeps_the_secret() {
+    let auth = TestAuth::start(patch()).await;
+    let root = auth.make_superuser().await;
+    let actor = signed(&auth, &root).await;
+    let secrets = auth.auth().secrets();
+    let need = WriteNeed::SuperuserOr(Vec::new());
+    for key in [MAIL, BACKUP] {
+        secrets.operator_set(auth.auth(), &actor, SessionKind::User, key, value(), &need, &Source::default()).expect("a set");
+    }
+    let before = *secrets.changes().borrow();
+    let check: SecretCheck = Box::new(|rows, stored| {
+        let seen = format!("{rows:?} {stored:?}");
+        Err(AuthError::new("invalid_value", 400, seen))
+    });
+    let refused = secrets.operator_remove(auth.auth(), &actor, SessionKind::User, MAIL, &need, check, &Source::default());
+    let Err(refused) = refused else { panic!("the check refuses") };
+    assert_eq!((refused.code, refused.message), ("invalid_value", format!("{{}} {{{BACKUP:?}, {MAIL:?}}}")));
+    assert_eq!(secret_rows(&auth), 2);
+    assert_eq!(*secrets.changes().borrow(), before);
+    assert!(events(&auth, REMOVED).is_empty());
 }
 
 fn value() -> Zeroizing<String> {
@@ -95,10 +138,10 @@ async fn a_role_with_the_secret_group_sets_and_removes_a_secret() {
     let (plain, _) = secrets.get(auth.auth(), MAIL).expect("a read").expect("a value");
     assert_eq!(plain.as_str(), MARKER);
 
-    let gone = secrets.operator_remove(auth.auth(), &actor, SessionKind::User, MAIL, &need("mail"), &Source::default());
+    let gone = secrets.operator_remove(auth.auth(), &actor, SessionKind::User, MAIL, &need("mail"), unchecked(), &Source::default());
     assert!(gone.expect("a remove"));
     assert_eq!(*changes.borrow(), before + 2);
-    let again = secrets.operator_remove(auth.auth(), &actor, SessionKind::User, MAIL, &need("mail"), &Source::default());
+    let again = secrets.operator_remove(auth.auth(), &actor, SessionKind::User, MAIL, &need("mail"), unchecked(), &Source::default());
     assert!(!again.expect("a remove of no row"));
     assert_eq!(*changes.borrow(), before + 2);
     assert_eq!(secret_rows(&auth), 0);
@@ -122,7 +165,7 @@ async fn an_env_secret_refuses_with_set_by_deployment() {
     let error = set.expect_err("the env holds the key");
     assert_eq!((error.code, error.status), ("set_by_deployment", 409));
     assert!(error.message.contains(MAIL) && error.message.contains("env") && !error.message.contains(MARKER), "{}", error.message);
-    let remove = secrets.operator_remove(auth.auth(), &actor, SessionKind::User, MAIL, &need("mail"), &Source::default());
+    let remove = secrets.operator_remove(auth.auth(), &actor, SessionKind::User, MAIL, &need("mail"), unchecked(), &Source::default());
     assert_eq!(code(remove), ("set_by_deployment", 409));
     assert_eq!(secret_rows(&auth), 0);
     assert!(events(&auth, "operator.").is_empty());
@@ -138,14 +181,14 @@ async fn a_role_without_the_group_is_forbidden() {
     };
     // Before the transaction.
     assert_eq!(code(set(BACKUP, "backup")), ("forbidden", 403));
-    let remove = secrets.operator_remove(auth.auth(), &actor, SessionKind::User, BACKUP, &need("backup"), &Source::default());
+    let remove = secrets.operator_remove(auth.auth(), &actor, SessionKind::User, BACKUP, &need("backup"), unchecked(), &Source::default());
     assert_eq!(code(remove), ("forbidden", 403));
     // In the transaction: the actor still says `owner`.
     let root = auth.make_superuser().await;
     let root = signed(&auth, &root).await;
     auth.patch_user(&root, &user.id, &json!({"role": "member"})).await.expect("the new role");
     assert_eq!(code(set(MAIL, "mail")), ("forbidden", 403));
-    let remove = secrets.operator_remove(auth.auth(), &actor, SessionKind::User, MAIL, &need("mail"), &Source::default());
+    let remove = secrets.operator_remove(auth.auth(), &actor, SessionKind::User, MAIL, &need("mail"), unchecked(), &Source::default());
     assert_eq!(code(remove), ("forbidden", 403));
 
     assert_eq!(secret_rows(&auth), 0);
@@ -171,13 +214,13 @@ async fn the_operator_path_takes_no_list_no_bad_value_and_no_limited_session() {
         |kind, key: &str, value: Zeroizing<String>| secrets.operator_set(auth.auth(), &actor, kind, key, value, &need, &Source::default());
     let list = set(SessionKind::User, LIST, Zeroizing::new(format!("host={MARKER}")));
     assert_eq!(code(list), ("invalid_request", 400));
-    let remove = secrets.operator_remove(auth.auth(), &actor, SessionKind::User, LIST, &need, &Source::default());
+    let remove = secrets.operator_remove(auth.auth(), &actor, SessionKind::User, LIST, &need, unchecked(), &Source::default());
     assert_eq!(code(remove), ("invalid_request", 400));
     assert_eq!(code(set(SessionKind::User, "no.such", value())), ("invalid_request", 400));
     assert_eq!(code(set(SessionKind::User, MAIL, Zeroizing::new(String::new()))), ("invalid_request", 400));
     for kind in [SessionKind::Impersonation, SessionKind::Package] {
         assert_eq!(code(set(kind, MAIL, value())), ("not_allowed", 403), "{kind:?}");
-        let remove = secrets.operator_remove(auth.auth(), &actor, kind, MAIL, &need, &Source::default());
+        let remove = secrets.operator_remove(auth.auth(), &actor, kind, MAIL, &need, unchecked(), &Source::default());
         assert_eq!(code(remove), ("not_allowed", 403), "{kind:?}");
         let mfa = ops::operator_mfa_set(auth.auth(), &actor, kind, true, &Source::default());
         assert_eq!(code(mfa), ("not_allowed", 403), "{kind:?}");
@@ -197,7 +240,7 @@ async fn a_held_secret_is_refused_after_the_group() {
     };
     assert_eq!(code(set(BACKUP, "backup")), ("forbidden", 403));
     assert_eq!(code(set(MAIL, "mail")), ("shard_level_key", 403));
-    let remove = secrets.operator_remove(auth.auth(), &actor, SessionKind::User, MAIL, &need("mail"), &Source::default());
+    let remove = secrets.operator_remove(auth.auth(), &actor, SessionKind::User, MAIL, &need("mail"), unchecked(), &Source::default());
     assert_eq!(code(remove), ("shard_level_key", 403));
     assert_eq!(secret_rows(&auth), 0);
 }

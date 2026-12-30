@@ -24,7 +24,7 @@ use crate::{
     events::Source,
     manage::{Refusal, actor_in},
     operator::{OperatorEvent, OperatorGroup, record_operator_in},
-    operator_settings::{WriteNeed, refuse_limited_session, require},
+    operator_settings::{SecretCheck, WriteNeed, config_rows, refuse_limited_session, require, secret_keys_in},
     ops::note_from,
     secrets::{MasterKey, WrapLabel},
 };
@@ -368,11 +368,13 @@ impl Secrets {
 
     /// The remove of the operator path: [`Secrets::remove`] with the rules of [`Secrets::operator_set`] and the event
     /// `operator.secrets.removed`. A stale row of a key that the server does not read is not removed here. True when a
-    /// row went; the event and the generation follow only then.
+    /// row went; the event and the generation follow only then. `check` runs in the transaction before the row goes, so
+    /// that no other write can come between the check and the remove.
     ///
     /// # Errors
     ///
-    /// As [`Secrets::operator_set`].
+    /// As [`Secrets::operator_set`], and the refusal of `check`.
+    #[allow(clippy::too_many_arguments, reason = "each is one part of one write")]
     pub fn operator_remove(
         &self,
         auth: &Auth,
@@ -380,6 +382,7 @@ impl Secrets {
         kind: SessionKind,
         key: &str,
         need: &WriteNeed,
+        check: SecretCheck,
         source: &Source,
     ) -> AuthResult<bool> {
         refuse_limited_session(kind)?;
@@ -387,7 +390,8 @@ impl Secrets {
         self.refuse_list_key(key)?;
         let write = SecretWrite { actor, kind, key, need, source, function: "remove", event: "operator.secrets.removed" };
         let name = key.to_string();
-        let gone = self.operator_write(auth, write, move |tx, _, _, _| {
+        let gone = self.operator_write(auth, write, move |tx, _, _, kept| {
+            check(&config_rows(tx)?, &secret_keys_in(tx)?).map_err(|error| kept.refuse(error))?;
             let gone = tx.execute("DELETE FROM _secrets WHERE key = ?1", [&name])? > 0;
             Ok((gone, gone))
         })?;

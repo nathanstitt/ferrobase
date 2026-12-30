@@ -8,7 +8,7 @@ use ferrobase_config::{EnvSource, Layers, Registry, Source};
 use serde_json::Value;
 
 use crate::app::Package;
-use crate::config_command::{Entry, entries_of};
+use crate::config_command::{Entry, entries_in_use};
 
 /// What the start of a server read. A later change of a file or of the environment does not change it, because a value
 /// changes at a restart.
@@ -83,7 +83,7 @@ pub struct KeyView {
 /// A value of the layers that does not fit its key.
 pub fn key_views(snapshot: &ConfigSnapshot) -> anyhow::Result<Vec<KeyView>> {
     let ConfigSnapshot { layers, registry, data, auth, packages, started_at: _ } = snapshot;
-    let entries = entries_of(layers, registry, data, auth.clone(), packages)?;
+    let entries = entries_in_use(layers, registry, data, auth.clone(), packages)?;
     Ok(entries
         .into_iter()
         .filter_map(|entry| match entry {

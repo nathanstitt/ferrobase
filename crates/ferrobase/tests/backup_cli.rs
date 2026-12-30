@@ -6,6 +6,9 @@
 //! `HANG_GUARD` ends a wait on a failure path only. The S3 server of a test runs in the process of the test with the
 //! system clock (the child signs with the real time). Each directory is a private (0700) tempdir.
 use crate::common;
+use crate::remote_support::{email_of, request};
+// Its `Logged` keeps each line of stderr to the end; the one of this file is for one line.
+use crate::stored_settings::Logged as KeptLines;
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
@@ -423,6 +426,50 @@ fn s3_env<'a>(command: &'a mut Command, server: &S3Server, key: Option<&str>, se
         command.env("FERROBASE_BACKUP_S3_SECRET_ACCESS_KEY", secret);
     }
     command
+}
+
+/// A probe that the S3 service refuses stops no start when a stored value is part of the target: an operator may have no
+/// shell. The same target from the deployment alone still stops the start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_probe_of_a_stored_target_drops_the_stored_rows() {
+    let s3 = S3Server::start(Arc::new(ferrobase_data::SystemClock), BUCKET, "us-east-1", KEY_ID, S3_SECRET).await;
+    let key = new_key();
+    let deployed = ferrobase_testlog::private_tempdir();
+    let mut command = serve_command(Path::new(EXAMPLE), deployed.path());
+    s3_env(&mut command, &s3, Some(&key), Some("wrong")).env("FERROBASE_BACKUP_SCHEDULE", "0 3 * * *");
+    let refused = exit_output(&mut command);
+    assert_eq!(refused.status.code(), Some(1), "{}", all_output(&refused));
+    assert!(all_output(&refused).contains("backup_target_refused"), "{}", all_output(&refused));
+
+    let data = ferrobase_testlog::private_tempdir();
+    common::seed_owner(data.path());
+    let endpoint = serde_json::json!(s3.endpoint()).to_string();
+    for (row, value) in [
+        ("backup.target", "\"s3\""),
+        ("backup.s3.endpoint", endpoint.as_str()),
+        ("backup.s3.bucket", "\"bkt\""),
+        ("backup.s3.region", "\"us-east-1\""),
+        ("backup.s3.pathStyle", "true"),
+        ("backup.s3.accessKeyId", "\"mk-key-l5\""),
+        ("backup.schedule", "\"0 3 * * *\""),
+    ] {
+        crate::stored_settings::row(data.path(), row, value);
+    }
+    let mut command = serve_command(Path::new(EXAMPLE), data.path());
+    command.env("FERROBASE_BACKUP_KEY", &key).env("FERROBASE_BACKUP_S3_SECRET_ACCESS_KEY", "wrong");
+    let KeptLines { server, stderr } = KeptLines::start(command);
+    let token = token_for(data.path(), "probe");
+    common::auth_json(data.path(), &["set-superuser", "--user", &email_of("probe"), "--on"], "");
+    let (status, body) = request(&server.url, "GET", "/api/ferrobase/v1/operator/settings", Some(&token), None);
+    assert_eq!(status, 200, "{body}");
+    let target = body["keys"].as_array().unwrap().iter().find(|row| row["key"] == "backup.target").unwrap();
+    assert_eq!((&target["value"], &target["source"]), (&serde_json::json!("local"), &serde_json::json!("default")), "{target}");
+    drop(server);
+    let lines = stderr.join().unwrap();
+    let ignored: Vec<&String> = lines.iter().filter(|line| line.contains("stored_settings_ignored")).collect();
+    assert_eq!(ignored.len(), 1, "{lines:?}");
+    assert!(ignored[0].contains("probe_failed") && ignored[0].contains("backup.target"), "{ignored:?}");
+    assert!(lines.iter().all(|line| !line.contains("wrong") && !line.contains("mk-key-l5")), "{lines:?}");
 }
 
 /// A new backup key from the command itself.

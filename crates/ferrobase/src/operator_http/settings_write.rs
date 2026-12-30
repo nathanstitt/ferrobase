@@ -10,10 +10,11 @@ use std::sync::{Arc, OnceLock};
 use axum::body::Body;
 use axum::http::request::Parts;
 use axum::response::Response;
+use bytes::Bytes;
 use ferrobase_auth::config_secrets::{MAX_SECRET_BYTES, SecretSource};
 use ferrobase_auth::operator::{OperatorGroup, TokenStepUp};
 use ferrobase_auth::operator_grants::StepUpNeed;
-use ferrobase_auth::operator_settings::{MAX_SETTING_JSON, SettingChange, SettingCheck, SettingWrite, WriteNeed};
+use ferrobase_auth::operator_settings::{MAX_SETTING_JSON, SecretCheck, SettingChange, SettingCheck, SettingWrite, WriteNeed};
 use ferrobase_auth::ops::{operator_mfa_check, operator_mfa_set};
 use ferrobase_auth::{Auth, AuthError};
 use ferrobase_config::{EnvValues, Layers, Place, Source};
@@ -21,12 +22,12 @@ use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use tokio::sync::watch;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use super::gate::{self, GateGroup, Gated};
 use super::reads::unavailable;
 use super::{Logged, OpRoute, OperatorCaller, OperatorService, auth_refusal, invalid, query_of, stopped};
-use crate::config_command::{Entry, entries_of};
+use crate::config_command::{Entry, entries_in_use};
 use crate::config_view::{ConfigSnapshot, SourceKind};
 use crate::data_http::errors::ApiError;
 use crate::data_http::{DataApi, Refusal, json_answer, run_held};
@@ -92,12 +93,19 @@ fn public_host(snapshot: &ConfigSnapshot) -> &str {
     snapshot.auth.public_url.host_str().unwrap_or("localhost")
 }
 
-fn check_context<'a>(snapshot: &'a ConfigSnapshot, env: &'a EnvValues) -> CheckContext<'a> {
-    CheckContext { data: &snapshot.data, env, public_host: Some(public_host(snapshot)), packages: &snapshot.packages }
+/// `secrets` are the keys that have a stored secret.
+fn check_context<'a>(snapshot: &'a ConfigSnapshot, env: &'a EnvValues, secrets: &'a BTreeSet<String>) -> CheckContext<'a> {
+    CheckContext {
+        data: &snapshot.data,
+        env,
+        public_host: Some(public_host(snapshot)),
+        packages: &snapshot.packages,
+        stored_secrets: secrets,
+    }
 }
 
-fn check(snapshot: &ConfigSnapshot, section: &CheckSection, layers: &Layers) -> Result<(), CheckError> {
-    check_section(section, layers, &snapshot.registry, &check_context(snapshot, &layers.env))
+fn check(snapshot: &ConfigSnapshot, section: &CheckSection, layers: &Layers, secrets: &BTreeSet<String>) -> Result<(), CheckError> {
+    check_section(section, layers, &snapshot.registry, &check_context(snapshot, &layers.env, secrets))
 }
 
 fn in_section(snapshot: &ConfigSnapshot, key: &str, section: &CheckSection) -> bool {
@@ -116,23 +124,24 @@ fn section_layers(snapshot: &ConfigSnapshot, rows: &BTreeMap<String, Value>, sec
 
 /// Does to the stored values of `section` what a start does: the rows that [`sections_to_drop`] names are not in use,
 /// and a bad `api.tokenStepUp` is `required`.
-fn settle(snapshot: &ConfigSnapshot, layers: &mut Layers, section: &CheckSection) {
+fn settle(snapshot: &ConfigSnapshot, layers: &mut Layers, section: &CheckSection, secrets: &BTreeSet<String>) {
     if *section == CheckSection::Api {
         if layers.stored.get(TOKEN_STEP_UP).is_some_and(|raw| token_step_up_of(raw).is_none()) {
             layers.stored.insert(TOKEN_STEP_UP.to_string(), raw_of(&Value::from("required")));
         }
         return;
     }
-    let ctx = check_context(snapshot, &layers.env);
+    let ctx = check_context(snapshot, &layers.env, secrets);
     let drops = sections_to_drop(layers, &snapshot.registry, &ctx, std::slice::from_ref(section));
     for (_, keys) in drops {
         layers.drop_stored(&keys.iter().map(String::as_str).collect::<Vec<_>>());
     }
 }
 
-/// The value and the source of each key that is not a secret, as `layers` give them.
+/// The value and the source of each key that is not a secret, as `layers` give them. A section that does not resolve (the
+/// deployment or a directory changed under the server) is no error: its keys have the value of their layer, else `null`.
 fn values_in(snapshot: &ConfigSnapshot, layers: &Layers) -> anyhow::Result<BTreeMap<String, (Value, SourceKind)>> {
-    let entries = entries_of(layers, &snapshot.registry, &snapshot.data, snapshot.auth.clone(), &snapshot.packages)?;
+    let entries = entries_in_use(layers, &snapshot.registry, &snapshot.data, snapshot.auth.clone(), &snapshot.packages)?;
     Ok(entries
         .into_iter()
         .filter_map(|entry| match entry {
@@ -146,16 +155,21 @@ fn value_in(snapshot: &ConfigSnapshot, layers: &Layers, key: &str) -> anyhow::Re
     values_in(snapshot, layers)?.remove(key).ok_or_else(|| anyhow::anyhow!("the key {key} has no value entry"))
 }
 
-/// The value of `key` that a start with the stored rows `rows` would use, and its source. It reads the rows of the
-/// section of the key only. For many keys, use [`effective_all`].
+/// The value of `key` that a start with the stored rows `rows` and the stored secrets `secrets` would use, and its
+/// source. It reads the rows of the section of the key only. For many keys, use [`effective_all`].
 ///
 /// # Errors
 /// A value of another layer that does not fit its key.
-pub(crate) fn effective(snapshot: &ConfigSnapshot, rows: &BTreeMap<String, Value>, key: &str) -> anyhow::Result<(Value, SourceKind)> {
+pub(crate) fn effective(
+    snapshot: &ConfigSnapshot,
+    rows: &BTreeMap<String, Value>,
+    secrets: &BTreeSet<String>,
+    key: &str,
+) -> anyhow::Result<(Value, SourceKind)> {
     let layers = match allow_entry(key, &snapshot.registry) {
         Some(entry) => {
             let mut layers = section_layers(snapshot, rows, &entry.section);
-            settle(snapshot, &mut layers, &entry.section);
+            settle(snapshot, &mut layers, &entry.section, secrets);
             layers
         }
         // No write stores such a key.
@@ -172,12 +186,13 @@ pub(crate) fn effective(snapshot: &ConfigSnapshot, rows: &BTreeMap<String, Value
 pub(crate) fn effective_all(
     snapshot: &ConfigSnapshot,
     rows: &BTreeMap<String, Value>,
+    secrets: &BTreeSet<String>,
 ) -> anyhow::Result<BTreeMap<String, (Value, SourceKind)>> {
     let mut layers = layers_with(snapshot, rows);
     let sections: BTreeSet<CheckSection> =
         layers.stored.keys().filter_map(|key| allow_entry(key, &snapshot.registry).map(|entry| entry.section)).collect();
     for section in sections {
-        settle(snapshot, &mut layers, &section);
+        settle(snapshot, &mut layers, &section, secrets);
     }
     values_in(snapshot, &layers)
 }
@@ -232,34 +247,39 @@ fn source_words(source: &Source) -> &'static str {
 
 impl Judge {
     /// The checks of the write on the stored rows `rows` as they are after it; `previous` is the value that the row of the
-    /// key held before. It gives the value that was in use before the write. The write runs it in its transaction, so it
-    /// does only what must be atomic with the rows.
-    fn check(&self, rows: &BTreeMap<String, Value>, previous: Option<&Value>) -> Result<Option<Value>, AuthError> {
+    /// key held before; `secrets` are the keys of the stored secrets. It gives the value that was in use before the write.
+    /// The write runs it in its transaction, so it does only what must be atomic with the rows.
+    fn check(
+        &self,
+        rows: &BTreeMap<String, Value>,
+        previous: Option<&Value>,
+        secrets: &BTreeSet<String>,
+    ) -> Result<Option<Value>, AuthError> {
         let Judge { config, key, entry, change } = self;
-        // A stored `null` gives no parser a value: a remove is the way to take a stored value away.
-        if matches!(change, SettingChange::Set(Value::Null)) {
-            return Err(AuthError::new("invalid_value", 400, format!("the value of {key} is null; DELETE removes a stored value")));
-        }
         if matches!(change, SettingChange::Set(value) if value.to_string().len() > MAX_SETTING_JSON) {
             let message = format!("the value of {key} has more than {MAX_SETTING_JSON} bytes of JSON");
             return Err(AuthError::new("invalid_value", 400, message));
         }
         let layers = section_layers(config, rows, &entry.section);
         self.check_deployment(&layers)?;
+        // A stored `null` gives no parser a value: a remove is the way to take a stored value away.
+        if matches!(change, SettingChange::Set(Value::Null)) {
+            return Err(AuthError::new("invalid_value", 400, format!("the value of {key} is null; DELETE removes a stored value")));
+        }
         let mut before = rows.clone();
         match previous {
             Some(value) => before.insert(key.clone(), value.clone()),
             None => before.remove(key),
         };
-        if let Err(error) = check(config, &entry.section, &layers) {
+        if let Err(error) = check(config, &entry.section, &layers, secrets) {
             // A DELETE in a section that fails already goes on: else two bad rows of one section would block each other.
             let removes_from_a_bad_section = *change == SettingChange::Remove
-                && check(config, &entry.section, &section_layers(config, &before, &entry.section)).is_err();
+                && check(config, &entry.section, &section_layers(config, &before, &entry.section), secrets).is_err();
             if !removes_from_a_bad_section {
                 return Err(invalid_value(key, &error));
             }
         }
-        let (old, _) = effective(config, &before, key).map_err(|error| storage(&error))?;
+        let (old, _) = effective(config, &before, secrets, key).map_err(|error| storage(&error))?;
         Ok(Some(old).filter(|old| !old.is_null()))
     }
 
@@ -275,13 +295,14 @@ impl Judge {
     }
 
     /// What the stored rows `rows` after the write give; `start` is [`Judge::start_value`].
-    fn outcome(&self, rows: &BTreeMap<String, Value>, start: Option<&Value>) -> Result<Outcome, AuthError> {
+    fn outcome(&self, rows: &BTreeMap<String, Value>, secrets: &BTreeSet<String>, start: Option<&Value>) -> Result<Outcome, AuthError> {
         let Judge { config, key, entry, .. } = self;
         let mut layers = section_layers(config, rows, &entry.section);
-        settle(config, &mut layers, &entry.section);
+        settle(config, &mut layers, &entry.section, secrets);
         let step_up = layers.raw(&config.registry, TOKEN_STEP_UP).and_then(|(raw, _)| token_step_up_of(&raw));
         let upgrades = match entry.section {
-            CheckSection::Upgrades => Some(UpgradeSettings::resolve(&layers, &config.registry).map_err(|error| storage(&error))?),
+            // A deployment value that does not resolve leaves the live settings as they are.
+            CheckSection::Upgrades => UpgradeSettings::resolve(&layers, &config.registry).ok(),
             CheckSection::Api | CheckSection::Backup | CheckSection::Mail | CheckSection::Package(_) => None,
         };
         let (value, source) = value_in(config, &layers, key).map_err(|error| storage(&error))?;
@@ -406,9 +427,9 @@ pub(super) async fn setting(
     let need = needs(&key, &entry);
     let group = GateGroup::Before { need: need.clone(), call_group: call_group.clone(), event: kind, function };
     let gated = gate::open(api, checked, route, parts, body, group, logged).await?;
-    // A secret is not a row of `_settings`: its value is never read back, and it has no check of a section.
+    // A secret is not a row of `_settings`, and its value is never read back.
     if entry.secret {
-        return secret(gated, parts, key, need, removes, request_id).await;
+        return secret(gated, parts, SecretTarget { config, key, section: entry.section }, need, removes, request_id).await;
     }
 
     let (change, dry_run) = if removes {
@@ -444,17 +465,17 @@ pub(super) async fn setting(
     let (outcome, removed) = run_held(place, move || {
         let seen = Arc::new(OnceLock::new());
         let (found, checking) = (seen.clone(), judge.clone());
-        let check: SettingCheck = Box::new(move |rows, previous| {
-            let old = checking.check(rows, previous)?;
+        let check: SettingCheck = Box::new(move |rows, previous, secrets| {
+            let old = checking.check(rows, previous, secrets)?;
             // The check runs one time, so the cell is empty.
-            let _ = found.set(rows.clone());
+            let _ = found.set((rows.clone(), secrets.clone()));
             Ok(old)
         });
         let written = auth.operator_setting_write(&caller, &actor, write, check, &source)?;
         // The rest runs off the writer, on the rows of the transaction; `written.order` keeps the live values in the
         // order of the commits.
-        let rows = seen.get().ok_or_else(|| AuthError::storage("the write ran no check"))?;
-        let outcome = judge.outcome(rows, start.as_ref())?;
+        let (rows, secrets) = seen.get().ok_or_else(|| AuthError::storage("the write ran no check"))?;
+        let outcome = judge.outcome(rows, secrets, start.as_ref())?;
         if sets_step_up {
             auth.set_token_step_up(written.order, outcome.step_up);
         }
@@ -469,16 +490,54 @@ pub(super) async fn setting(
     Ok(answer(&key, &change, applies_at, &outcome, removed, false))
 }
 
-/// The write of a secret, from the body to the answer. A dry run checks the key, the form of the value and the sources
-/// of the deployment; the group was checked before the body.
-async fn secret(gated: Gated, parts: &Parts, key: String, need: WriteNeed, removes: bool, request_id: &str) -> Result<Response, Refusal> {
+/// The secret that a request writes.
+struct SecretTarget {
+    config: Arc<ConfigSnapshot>,
+    key: String,
+    section: CheckSection,
+}
+
+/// Refuses the remove of a secret that the next start needs with the stored rows `rows`; `stored` are the keys of the
+/// stored secrets before the remove. It goes on when the section fails also with the secret, as a remove of a row does.
+fn check_secret_remove(target: &SecretTarget, rows: &BTreeMap<String, Value>, stored: &BTreeSet<String>) -> Result<(), AuthError> {
+    let SecretTarget { config, key, section } = target;
+    let layers = section_layers(config, rows, section);
+    let mut after = stored.clone();
+    after.remove(key);
+    match check(config, section, &layers, &after) {
+        Err(error) if check(config, section, &layers, stored).is_ok() => Err(invalid_value(key, &error)),
+        _ => Ok(()),
+    }
+}
+
+/// Zeroes the body of a secret write. A buffer that the transport still shares is left as it is, and so are the copies
+/// that the transport made: the value can stay in memory until the server uses that memory again.
+fn erase(body: Bytes) {
+    if let Ok(mut own) = body.try_into_mut() {
+        own.as_mut().zeroize();
+    }
+}
+
+/// The write of a secret, from the body to the answer. A dry run checks the key, the form of the value, the sources of
+/// the deployment and, for a remove, the checks of the next start; the group was checked before the body.
+async fn secret(
+    mut gated: Gated,
+    parts: &Parts,
+    target: SecretTarget,
+    need: WriteNeed,
+    removes: bool,
+    request_id: &str,
+) -> Result<Response, Refusal> {
+    let body = std::mem::take(&mut gated.bytes);
     let (value, dry_run) = if removes {
         (None, dry_run_of(parts)?)
     } else {
         let [] = query_of(&parts.uri, [])?;
+        let parsed = ferrobase_json::from_slice::<PutSecret>(&body);
+        erase(body);
         // The error of the parse can quote the body: it is not in the answer and not in a log.
-        let PutSecret { value, dry_run } = ferrobase_json::from_slice(&gated.bytes)
-            .map_err(|_| invalid("the body is {value, dryRun?} with a text value and no other key"))?;
+        let PutSecret { value, dry_run } =
+            parsed.map_err(|_| invalid("the body is {value, dryRun?} with a text value and no other key"))?;
         if value.is_empty() || value.len() > MAX_SECRET_BYTES || value.contains('\0') {
             let message = format!("a secret value is 1 to {MAX_SECRET_BYTES} bytes and has no NUL character");
             return Err(refusal(400, "invalid_value", &message));
@@ -486,11 +545,19 @@ async fn secret(gated: Gated, parts: &Parts, key: String, need: WriteNeed, remov
         (Some(value), dry_run)
     };
 
-    let (auth, name) = (gated.caller.auth.clone(), key.clone());
-    let stored = ferrobase_log::spawn_blocking(move || auth.secrets().operator_check(&auth, &name))
-        .await
-        .map_err(|error| stopped(&error, request_id))?
-        .map_err(|error| auth_refusal(&error, request_id))?;
+    let target = Arc::new(target);
+    let (auth, checking) = (gated.caller.auth.clone(), target.clone());
+    let stored = ferrobase_log::spawn_blocking(move || {
+        let stored = auth.secrets().operator_check(&auth, &checking.key)?;
+        if removes {
+            check_secret_remove(&checking, &auth.operator_setting_rows()?, &auth.operator_secret_keys()?)?;
+        }
+        Ok(stored)
+    })
+    .await
+    .map_err(|error| stopped(&error, request_id))?
+    .map_err(|error: AuthError| auth_refusal(&error, request_id))?;
+    let key = target.key.clone();
     let restart = stored.restart_needed;
     if dry_run {
         let removed = removes.then(|| stored.source == Some(SecretSource::Database));
@@ -499,10 +566,13 @@ async fn secret(gated: Gated, parts: &Parts, key: String, need: WriteNeed, remov
 
     let (OperatorCaller { auth, caller, actor, source, place, .. }, _) =
         gated.step_up(&parts.headers, StepUpNeed::Grantable, request_id).await?;
-    let name = key.clone();
     let removed = run_held(place, move || match value {
-        Some(value) => auth.secrets().operator_set(&auth, &actor, caller.kind, &name, value, &need, &source).map(|_| None),
-        None => auth.secrets().operator_remove(&auth, &actor, caller.kind, &name, &need, &source).map(Some),
+        Some(value) => auth.secrets().operator_set(&auth, &actor, caller.kind, &target.key, value, &need, &source).map(|_| None),
+        None => {
+            let writing = target.clone();
+            let check: SecretCheck = Box::new(move |rows, stored| check_secret_remove(&writing, rows, stored));
+            auth.secrets().operator_remove(&auth, &actor, caller.kind, &target.key, &need, check, &source).map(Some)
+        }
     })
     .await
     .map_err(|error| stopped(&error, request_id))?
@@ -536,9 +606,10 @@ fn check_now(judge: &Judge, auth: &Auth) -> Result<Checked, AuthError> {
         SettingChange::Set(value) => rows.insert(judge.key.clone(), value.clone()),
         SettingChange::Remove => rows.remove(&judge.key),
     };
-    judge.check(&rows, previous.as_ref())?;
+    let secrets = auth.operator_secret_keys()?;
+    judge.check(&rows, previous.as_ref(), &secrets)?;
     let start = judge.start_value()?;
-    let outcome = judge.outcome(&rows, start.as_ref())?;
+    let outcome = judge.outcome(&rows, &secrets, start.as_ref())?;
     Ok((previous, start, outcome))
 }
 

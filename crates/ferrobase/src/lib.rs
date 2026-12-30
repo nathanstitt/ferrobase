@@ -1670,14 +1670,6 @@ async fn start(
     }
     auth_inputs.add_package_keys(package_settings.secret_keys, package_settings.restart_keys);
     let package_config = package_settings.config;
-    let config = Arc::new(config_view::ConfigSnapshot {
-        layers: package_layers.clone(),
-        registry: registry.clone(),
-        data: data.to_path_buf(),
-        auth: auth_inputs.settings.clone(),
-        packages: app.packages.clone(),
-        started_at,
-    });
     // A directory that does not verify stops the start before anything is built: no fallback to a build. It loads after
     // the app: the bundle of the build must have the packages of the app (plan 4a-2, ruling 14).
     // An org of a shard opens only a build of its own set (plan 9-1, ruling 2b): the inputs that `ferrobase build --data`
@@ -2017,18 +2009,35 @@ async fn start(
     // through it while the server runs.
     // The ops of the backup and push services are set before the socket starts: the set of ops is fixed at the start. `dev`
     // and `test-server` have no backup service.
+    let open_backup = |backup: &backup_settings::BackupSettings| {
+        let (database, files) = (database.clone(), files.clone());
+        backup_service::BackupService::open(backup, data, database, files, &auth, auth_inputs.env(), Some(version.clone()))
+    };
     let backup_open = match settings.harness.is_none() {
-        true => Some(backup_service::BackupService::open(
-            &settings.backup,
-            data,
-            database.clone(),
-            files.clone(),
-            &auth,
-            auth_inputs.env(),
-            Some(version.clone()),
-        )?),
+        true => Some(match open_backup(&settings.backup) {
+            Ok(service) => service,
+            // A stored value never stops a start: a probe that refuses an S3 target takes the stored `backup.*` values out,
+            // and the start goes on with the target of the deployment. The line of the drop has no text of the probe.
+            Err(_)
+                if matches!(settings.backup.target, backup_settings::BackupTargetChoice::S3(_))
+                    && stored_settings::drop_after_probe(&mut package_layers, &registry) =>
+            {
+                settings.backup = backup_settings::BackupSettings::resolve(&package_layers, &registry, data)?;
+                open_backup(&settings.backup)?
+            }
+            Err(error) => return Err(error),
+        }),
         false => None,
     };
+    // After the last drop of a stored value, so that the settings screen shows what the start uses.
+    let config = Arc::new(config_view::ConfigSnapshot {
+        layers: package_layers.clone(),
+        registry: registry.clone(),
+        data: data.to_path_buf(),
+        auth: auth_inputs.settings.clone(),
+        packages: inputs.app.packages.clone(),
+        started_at,
+    });
     // Each set names the schema version of the current generation (fact C30): an operation changes it.
     if let Some(service) = &backup_open {
         let current = Arc::downgrade(&live);

@@ -2,7 +2,10 @@
 //!
 //! The auth crate owns the table `_settings`, the re-read of the actor and the events. The binary owns the checks of the
 //! value: it gives them as a [`SettingCheck`], which runs inside the write transaction.
-use std::{collections::BTreeMap, sync::atomic::Ordering};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::atomic::Ordering,
+};
 
 use ferrobase_sync::auth::SessionKind;
 use rusqlite::{Connection, params};
@@ -99,10 +102,15 @@ pub struct SettingWrite {
     pub kind: &'static str,
 }
 
-/// The checks of the binary. It takes the stored config rows as they are after the change and the value that the row of
-/// the key held before (`None` for no row), and gives the value that was in use before the write, or a refusal. It runs
-/// inside the write transaction, so it reads no database.
-pub type SettingCheck = Box<dyn FnOnce(&BTreeMap<String, Value>, Option<&Value>) -> Result<Option<Value>, AuthError> + Send>;
+/// The checks of the binary. It takes the stored config rows as they are after the change, the value that the row of the
+/// key held before (`None` for no row) and the keys of the stored secrets, and gives the value that was in use before the
+/// write, or a refusal. It runs inside the write transaction, so it reads no database.
+pub type SettingCheck =
+    Box<dyn FnOnce(&BTreeMap<String, Value>, Option<&Value>, &BTreeSet<String>) -> Result<Option<Value>, AuthError> + Send>;
+
+/// The check of the binary for the remove of a secret. It takes the stored config rows and the keys of the stored secrets
+/// as they are before the remove, or gives a refusal. It runs inside the write transaction, so it reads no database.
+pub type SecretCheck = Box<dyn FnOnce(&BTreeMap<String, Value>, &BTreeSet<String>) -> Result<(), AuthError> + Send>;
 
 /// What a write did.
 #[derive(Debug, Clone, PartialEq)]
@@ -177,7 +185,7 @@ impl Auth {
                 SettingChange::Set(value) => rows.insert(write.key.clone(), value.clone()),
                 SettingChange::Remove => rows.remove(&write.key),
             };
-            let old = check(&rows, previous.as_ref()).map_err(|error| kept.refuse(error))?;
+            let old = check(&rows, previous.as_ref(), &secret_keys_in(tx)?).map_err(|error| kept.refuse(error))?;
             let removed = match &write.change {
                 SettingChange::Set(value) => {
                     let user = match &actor {
@@ -229,6 +237,15 @@ impl Auth {
         self.db.auth_read(config_rows).map_err(|error| AuthError::storage(format!("the stored settings cannot be read: {error}")))
     }
 
+    /// The keys that have a stored secret now, with no value: the check of a change before its write.
+    ///
+    /// # Errors
+    ///
+    /// `storage`.
+    pub fn operator_secret_keys(&self) -> AuthResult<BTreeSet<String>> {
+        self.db.auth_read(secret_keys_in).map_err(|error| AuthError::storage(format!("the stored secrets cannot be read: {error}")))
+    }
+
     /// The live value of `api.tokenStepUp`: the step-up check of each operator change reads it.
     #[must_use]
     pub fn token_step_up(&self) -> TokenStepUp {
@@ -278,7 +295,7 @@ impl Auth {
 
 /// The stored config rows: the rows of `_settings` whose key has a `.`. A row whose text is not JSON is left out, as at
 /// the start, so that it cannot stop the write that replaces or removes it.
-fn config_rows(conn: &Connection) -> rusqlite::Result<BTreeMap<String, Value>> {
+pub(crate) fn config_rows(conn: &Connection) -> rusqlite::Result<BTreeMap<String, Value>> {
     let mut statement = conn.prepare("SELECT key, value FROM _settings WHERE instr(key, '.') > 0")?;
     let mut read = statement.query([])?;
     let mut rows = BTreeMap::new();
@@ -289,6 +306,11 @@ fn config_rows(conn: &Connection) -> rusqlite::Result<BTreeMap<String, Value>> {
         }
     }
     Ok(rows)
+}
+
+/// The keys of the rows of `_secrets`.
+pub(crate) fn secret_keys_in(conn: &Connection) -> rusqlite::Result<BTreeSet<String>> {
+    conn.prepare("SELECT key FROM _secrets")?.query_map([], |row| row.get(0))?.collect()
 }
 
 /// The detail of the event of `write`, beside the base keys. A sensitive key has `changed` and no value.

@@ -518,19 +518,69 @@ pub(crate) fn entries_of(
     auth: AuthSettings,
     packages: &[Package],
 ) -> anyhow::Result<Vec<Entry>> {
+    entries_with(layers, registry, data, auth, packages, false)
+}
+
+/// [`entries_of`] for the answers of a running server, where a section that an operator may write can stop to resolve
+/// (a directory or a deployment value changed). Such a section is no error: each of its keys has the value of its layer,
+/// and `null` with the source `default` when no layer gives one.
+pub(crate) fn entries_in_use(
+    layers: &Layers,
+    registry: &Registry,
+    data: &Path,
+    auth: AuthSettings,
+    packages: &[Package],
+) -> anyhow::Result<Vec<Entry>> {
+    entries_with(layers, registry, data, auth, packages, true)
+}
+
+/// The settings of the section `prefix`. With `lenient`, a section that does not resolve gives its defaults, and its
+/// prefix goes to `unresolved`.
+fn section_or_default<T: Default>(
+    resolved: anyhow::Result<T>,
+    prefix: &'static str,
+    lenient: bool,
+    unresolved: &mut Vec<&'static str>,
+) -> anyhow::Result<T> {
+    match resolved {
+        Err(_) if lenient => {
+            unresolved.push(prefix);
+            Ok(T::default())
+        }
+        resolved => resolved,
+    }
+}
+
+fn entries_with(
+    layers: &Layers,
+    registry: &Registry,
+    data: &Path,
+    auth: AuthSettings,
+    packages: &[Package],
+    lenient: bool,
+) -> anyhow::Result<Vec<Entry>> {
+    let mut unresolved = Vec::new();
     let serve = serve_settings::resolve(&ServeGiven::default(), layers, registry)?;
     let code = serve_settings::server_code_of(ServerCodeFlags::default(), layers, registry)?;
     let files = FileSettings::resolve(layers, registry)?;
-    let mail = MailSettings::resolve(layers, registry)?;
+    let mail = section_or_default(MailSettings::resolve(layers, registry), "mail.", lenient, &mut unresolved)?;
     let push = PushSettings::resolve(layers, registry)?;
     let log = LogSettings::resolve(layers, registry)?;
-    let backup = BackupSettings::resolve(layers, registry, data)?;
+    let backup = section_or_default(BackupSettings::resolve(layers, registry, data), "backup.", lenient, &mut unresolved)?;
     let tls = TlsSettings::resolve(layers, registry)?;
-    let upgrades = UpgradeSettings::resolve(layers, registry)?;
+    let upgrades = section_or_default(UpgradeSettings::resolve(layers, registry), "upgrades.", lenient, &mut unresolved)?;
     let backup_dir = BackupSettings::default_dir(data);
     let pool = code.pool();
     let defaults = Defaults { serve, code, pool, auth, files, mail, push, log, backup, tls, upgrades, backup_dir };
     let mut entries: Vec<Entry> = registry.keys().map(|spec| entry(spec, layers, registry, &defaults, packages)).collect();
+    // The defaults above stand in for a section that did not resolve: they are not its values.
+    for entry in &mut entries {
+        if let Entry::Value { key, value, source: Source::Default, .. } = entry
+            && unresolved.iter().any(|prefix| key.starts_with(prefix))
+        {
+            *value = Value::Null;
+        }
+    }
     entries.extend(provider_secrets(layers, registry));
     Ok(entries)
 }

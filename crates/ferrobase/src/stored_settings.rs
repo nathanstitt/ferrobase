@@ -10,13 +10,13 @@ use std::{
 
 use anyhow::Context as _;
 use ferrobase_auth::operator::TokenStepUp;
-use ferrobase_config::{EnvValues, Layers, Place, Raw, Registry, shown_key};
+use ferrobase_config::{EnvValues, Layers, Place, Raw, Registry, Source, shown_key};
 use ferrobase_data::connection;
 use serde_json::Value;
 
 use crate::{
     app::Package,
-    backup_settings::BackupSettings,
+    backup_settings::{BackupSettings, S3_SECRET_KEY},
     mail_settings::{MailSettings, MailTransport},
     operation::record::{database_file, has_table},
     upgrade_settings::UpgradeSettings,
@@ -255,6 +255,8 @@ pub struct CheckContext<'a> {
     pub public_host: Option<&'a str>,
     /// The installed packages; empty for a command with no app.
     pub packages: &'a [Package],
+    /// The keys that have a stored secret.
+    pub stored_secrets: &'a BTreeSet<String>,
 }
 
 /// Why a check of a section refuses a key, in a closed set of words that a client gets.
@@ -336,7 +338,12 @@ fn run_check(section: &CheckSection, layers: &Layers, registry: &Registry, ctx: 
             _ => Ok(()),
         },
         CheckSection::Upgrades => UpgradeSettings::check(layers, registry),
-        CheckSection::Backup => BackupSettings::resolve(layers, registry, ctx.data)?.start_key(ctx.env).map(drop),
+        CheckSection::Backup => {
+            let backup = BackupSettings::resolve(layers, registry, ctx.data)?;
+            backup.start_key(ctx.env)?;
+            let from_env = ctx.env.get(&Registry::env_name(S3_SECRET_KEY)).is_some();
+            backup.start_secret(from_env || ctx.stored_secrets.contains(S3_SECRET_KEY))
+        }
         CheckSection::Mail => {
             let mail = MailSettings::resolve(layers, registry)?;
             match ctx.public_host {
@@ -395,21 +402,54 @@ pub fn fall_back(
 ) -> BTreeMap<String, &'static str> {
     let mut dropped = BTreeMap::new();
     for (section, keys) in sections_to_drop(layers, registry, ctx, sections) {
-        let shown: Vec<&str> = keys.iter().map(|key| shown_key(key)).collect();
-        // The message of the check is not written: it can quote a value.
-        tracing::error!(
-            event = "stored_settings_ignored",
-            section = %section.name(),
-            keys = %shown.join(", "),
-            "stored_settings_ignored: the stored values of a section do not pass its check, so none of them is in use"
-        );
-        layers.drop_stored(&keys.iter().map(String::as_str).collect::<Vec<_>>());
-        for key in keys {
-            layers.stored_ignored.insert(key.clone(), "section_check".to_owned());
-            dropped.insert(key, "section_check");
-        }
+        drop_section(layers, &section, &keys, "section_check");
+        dropped.extend(keys.into_iter().map(|key| (key, "section_check")));
     }
     dropped
+}
+
+/// Takes the stored values `keys` of `section` out of the layer, with one `error` line.
+fn drop_section(layers: &mut Layers, section: &CheckSection, keys: &[String], reason: &'static str) {
+    let shown: Vec<&str> = keys.iter().map(|key| shown_key(key)).collect();
+    // The message of the failed check is not written: it can quote a value.
+    tracing::error!(
+        event = "stored_settings_ignored",
+        section = %section.name(),
+        keys = %shown.join(", "),
+        reason,
+        "stored_settings_ignored: the start cannot use the stored values of a section, so none of them is in use"
+    );
+    layers.drop_stored(&keys.iter().map(String::as_str).collect::<Vec<_>>());
+    layers.stored_ignored.extend(keys.iter().map(|key| (key.clone(), reason.to_owned())));
+}
+
+/// For a start whose S3 backup target the probe refuses: when a stored value of `backup.*` is in use, drops all of them,
+/// so that the start goes on with the target of the deployment. False when no stored value is in use: the refusal is
+/// then the deployment's own, and the start stops.
+pub(crate) fn drop_after_probe(layers: &mut Layers, registry: &Registry) -> bool {
+    let keys: Vec<String> =
+        layers.stored.keys().filter(|key| core_entry(key).is_some_and(|entry| entry.section == CheckSection::Backup)).cloned().collect();
+    let in_use = keys.iter().any(|key| layers.raw(registry, key).is_some_and(|(_, source)| source == Source::Stored));
+    if in_use {
+        drop_section(layers, &CheckSection::Backup, &keys, "probe_failed");
+    }
+    in_use
+}
+
+/// The keys that have a stored secret in the database of `data`, read with no file made or changed. A database that cannot
+/// be read gives no key: the read of the stored values has its line for that.
+fn secret_rows(data: &Path) -> BTreeSet<String> {
+    let read = || -> anyhow::Result<BTreeSet<String>> {
+        let Some(file) = database_file(data)? else { return Ok(BTreeSet::new()) };
+        let conn = connection::open_unchanged(&file, false)?;
+        if !has_table(&conn, "_secrets")? {
+            return Ok(BTreeSet::new());
+        }
+        let mut statement = conn.prepare("SELECT key FROM _secrets")?;
+        let keys = statement.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(keys)
+    };
+    read().unwrap_or_default()
 }
 
 /// [`fall_back`] for the sections of the core, for a caller that is about to resolve them.
@@ -420,7 +460,8 @@ pub(crate) fn fall_back_core(
     public_host: Option<&str>,
 ) -> BTreeMap<String, &'static str> {
     let env = layers.env.clone();
-    let ctx = CheckContext { data, env: &env, public_host, packages: &[] };
+    let stored_secrets = secret_rows(data);
+    let ctx = CheckContext { data, env: &env, public_host, packages: &[], stored_secrets: &stored_secrets };
     fall_back(layers, registry, &ctx, &[CheckSection::Upgrades, CheckSection::Backup, CheckSection::Mail])
 }
 
@@ -448,7 +489,8 @@ pub(crate) fn settle_packages(layers: &mut Layers, registry: &Registry, data: &P
     let sections: BTreeSet<CheckSection> =
         layers.stored.keys().filter_map(|key| package_of(key).map(|name| CheckSection::Package(name.to_owned()))).collect();
     let env = layers.env.clone();
-    let ctx = CheckContext { data, env: &env, public_host: None, packages };
+    // The check of a package reads no secret.
+    let ctx = CheckContext { data, env: &env, public_host: None, packages, stored_secrets: &BTreeSet::new() };
     fall_back(layers, &registry, &ctx, &sections.into_iter().collect::<Vec<_>>());
     Ok(())
 }

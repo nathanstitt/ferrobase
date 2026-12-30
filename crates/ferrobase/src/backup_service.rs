@@ -18,14 +18,16 @@ use ferrobase_backup::parts::BackupParts;
 use ferrobase_backup::target::{LocalTarget, Target, read_owner};
 use ferrobase_backup::writer::{SetSource, write_set};
 use ferrobase_backup::{BackupError, BackupKey, S3Target, prune, read_sealed_manifest};
-use ferrobase_config::{EnvValues, Registry};
+use ferrobase_config::EnvValues;
 use ferrobase_data::files::Files;
 use ferrobase_data::{Clock, Database, database_file};
 use ferrobase_js::CronSpec;
 use ferrobase_s3::{S3Config, S3Secret};
 use serde_json::{Value, json};
 
-use crate::backup_settings::{BACKUP_KEY_ENV, BackupSettings, BackupTargetChoice, S3_SECRET_KEY, backup_key, checked_dir};
+use crate::backup_settings::{
+    BACKUP_KEY_ENV, BackupSettings, BackupTargetChoice, S3_SECRET_KEY, backup_key, checked_dir, missing_secret_message,
+};
 use crate::store_service::AuthS3Secret;
 
 /// The parts of this binary (ruling 13): empty today. `serve` and `ferrobase backup restore` both call this one function,
@@ -156,22 +158,24 @@ impl BackupService {
             }
             BackupTargetChoice::S3(config) => {
                 let key = backup_key(env)?.map(Arc::new);
-                match (key, missing_s3_secret(secret.as_ref())) {
-                    (Some(key), None) => {
+                // A secret that does not open is as one that is not there.
+                let present = matches!(secret.secret(), Ok(Some(_)));
+                match (key, present) {
+                    (Some(key), true) => {
                         let target = open_s3(config, secret, &database, &key, data)?;
                         (Held::S3(Arc::new(target)), Some(key))
                     }
-                    (key, secret_missing) => {
+                    (key, present) => {
+                        // A schedule needs the key and the secret at the start; with no schedule only a set or a list does.
+                        // The rules are those that the settings screen checks before it writes a value.
+                        settings.start_key(env)?;
+                        settings.start_secret(present)?;
                         let missing = match key {
                             None => format!(
                                 "set {BACKUP_KEY_ENV} (base64url of 32 bytes; `ferrobase backup new-key` makes one) for backup.target = s3"
                             ),
-                            Some(_) => secret_missing.unwrap_or_default(),
+                            Some(_) => missing_secret_message(),
                         };
-                        // A schedule needs the key and the secret at the start; with no schedule only a set or a list does.
-                        if settings.schedule.is_some() {
-                            bail!("{missing}");
-                        }
                         tracing::warn!(
                             event = "backup_not_ready",
                             "backup_not_ready: the S3 backup target has no backup key or no S3 secret; `backup now` needs them"
@@ -391,16 +395,6 @@ pub(crate) async fn list_pre_migration(data: &Path) -> Result<Value, AuthError> 
         .map_err(|_| failed(&BackupError::Internal))?
         .map_err(|error| failed(&error))?;
     sets_json(&opened, None).await.map_err(|error| failed(&error))
-}
-
-/// The text of a missing S3 secret, or `None` when the secret is there.
-fn missing_s3_secret(secret: &dyn S3Secret) -> Option<String> {
-    (!matches!(secret.secret(), Ok(Some(_)))).then(|| {
-        format!(
-            "set the secret {S3_SECRET_KEY} (`ferrobase config secret set {S3_SECRET_KEY}`, or the env name {}) for backup.target = s3",
-            Registry::env_name(S3_SECRET_KEY)
-        )
-    })
 }
 
 /// The S3 target, checked (the probe of 1e-5; the caller checked the secret). The probe runs on a target of its own: the

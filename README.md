@@ -363,7 +363,8 @@ A stored value wins over `package.json` and over the default. Each other source 
 A stored value never stops the start. A package operation and a `SIGHUP` reload read the stored values of the new set of packages by the same rules:
 
 - A stored value that is not on the list, that names no key, or that is not JSON is not in use. One `error` line says so: `stored_setting_ignored`, with the key and the reason (`off_allowlist`, `unknown_key`, `not_json` or `invalid_value`).
-- When the stored values of a section (`upgrades`, `backup`, `mail` or `pkg.<package>`) do not pass the checks of a start, and the section passes without them, none of them is in use. One `error` line says so: `stored_settings_ignored`, with the section and the keys.
+- When the stored values of a section (`upgrades`, `backup`, `mail` or `pkg.<package>`) do not pass the checks of a start, and the section passes without them, none of them is in use. One `error` line says so: `stored_settings_ignored`, with the section, the keys and the reason `section_check`.
+- When the S3 service refuses the bucket of `backup.target` at a start and a stored `backup.*` value is in use, the start drops the stored `backup.*` values (the reason `probe_failed`) and goes on with the target of the deployment. With no stored value in use, the start stops.
 - A stored `api.tokenStepUp` that is not in use gives `required`, also when `package.json` says `off`.
 - When the database cannot be read, no stored value is in use. One `error` line says so: `stored_settings_unread`.
 
@@ -1770,10 +1771,10 @@ An app screen can call operator functions as a signed-in user. A script can call
   - **Events.** A write makes `operator.settings.set {key, value, old}` or `operator.settings.removed {key, old}`. A `PUT` of `api.tokenStepUp` makes `operator.settings.api_token_step_up {key, old, new}` in place of `set`. `old` is the value in use before the write. A value of more than 1 KiB is cut, with `truncated: true`. For `mail.smtp.username`, `mail.smtp.host`, `backup.s3.accessKeyId` and `backup.s3.endpoint`, the event has `changed: true` and no value. A `forbidden` makes the event of the write with the outcome `forbidden`, with the same bound as a refused `POST grants`.
   - **Secrets.** `PUT settings/<key>` and `DELETE settings/<key>` also write a secret: `backup.s3.secretAccessKey`, `mail.smtp.password` and each declared secret of an installed package. A list secret is not writable.
     - A secret needs `secrets:<section>` only, and a grant for it has that group. The server checks the group before it reads the body.
-    - The `value` of a `PUT` is a text of 1 to 65,536 bytes with no NUL character. A value of another type is 400 `invalid_request`. A text that does not fit is 400 `invalid_value`.
+    - The `value` of a `PUT` is a text of 1 to 65,536 bytes with no NUL character. A value of another type, also `null`, is 400 `invalid_request`. A text that does not fit is 400 `invalid_value`.
     - No answer, event or log line holds the value. `GET settings` shows only `set` and `source`.
     - While the environment or `.env` sets the secret, `PUT` and `DELETE` are 409 `set_by_deployment`. The command `ferrobase config secret set` does not change: it stores the value below the deployment value.
-    - A secret has no check of a section. A dry run checks the key, the form of the value and `set_by_deployment`, and needs no step-up.
+    - A `DELETE` must not leave a next start that stops. With `backup.target = s3` and a `backup.schedule`, a `DELETE` of `backup.s3.secretAccessKey` is 400 `invalid_value` with `needs_other_key`, and so is a write of the two while the secret is not there. A dry run checks the key, the form of the value, `set_by_deployment` and this rule, and needs no step-up.
     - The answer of `PUT` is `{key, source: "database", appliesAt, pending, dryRun}`. The answer of `DELETE` is `{key, removed, source: "default", appliesAt, pending, dryRun}`. `appliesAt` is `now`. For a secret that a Rust package requires, it is `restart`, and `pending` is true after each change of the stored value.
     - A write makes `operator.secrets.set {key}` or `operator.secrets.removed {key}`.
 - **Write of `requireMfa`.** `PUT mfa` sets the org setting `requireMfa`. It applies at once.

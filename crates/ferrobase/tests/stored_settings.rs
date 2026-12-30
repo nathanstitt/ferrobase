@@ -259,6 +259,27 @@ fn a_stored_s3_target_with_no_key_is_dropped_at_start() {
     assert!(ignored[0].contains("backup.target"), "{ignored:?}");
 }
 
+/// As a `config secret remove` leaves the rows: the start needs the secret for an S3 target with a schedule.
+#[test]
+fn a_stored_s3_target_with_a_schedule_and_no_secret_is_dropped_at_start() {
+    let data = seeded_data();
+    for (key, value) in [
+        ("backup.target", "\"s3\""),
+        ("backup.s3.endpoint", "\"https://s3.example.test\""),
+        ("backup.s3.bucket", "\"sets\""),
+        ("backup.s3.accessKeyId", "\"AKIAEXAMPLE\""),
+        ("backup.schedule", "\"0 3 * * *\""),
+    ] {
+        row(data.path(), key, value);
+    }
+    let mut command = serve_command(Path::new(EXAMPLE), data.path());
+    command.env("FERROBASE_BACKUP_KEY", data_encoding::BASE64URL_NOPAD.encode(&[9_u8; 32]));
+    let lines = Logged::start(command).stop();
+    let ignored = with(&lines, "stored_settings_ignored");
+    assert_eq!(ignored.len(), 1, "{lines:?}");
+    assert!(ignored[0].contains("backup.target"), "{ignored:?}");
+}
+
 #[test]
 fn a_bad_stored_package_value_is_dropped_at_start() {
     let app = common::example_copy();
@@ -284,7 +305,13 @@ fn a_section_is_dropped_only_when_it_passes_without_its_rows() {
             stored: rows.iter().map(|(key, value)| ((*key).to_string(), stored_settings::raw_of(&json!(value)))).collect(),
             ..Layers::default()
         };
-        let ctx = stored_settings::CheckContext { data: data.path(), env: &layers.env, public_host: Some("a.example"), packages: &[] };
+        let ctx = stored_settings::CheckContext {
+            data: data.path(),
+            env: &layers.env,
+            public_host: Some("a.example"),
+            packages: &[],
+            stored_secrets: &BTreeSet::new(),
+        };
         stored_settings::sections_to_drop(&layers, &registry, &ctx, &sections)
     };
     let window = [("upgrades.window", "bogus")];

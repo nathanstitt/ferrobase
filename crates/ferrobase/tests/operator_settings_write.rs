@@ -704,6 +704,76 @@ fn a_null_value_is_invalid_value() {
         assert_eq!(answer.1["error"]["message"], json!(message), "{}", answer.1);
         assert_eq!(stored(&app, key), None, "{key}");
     }
+    // A key of the deployment is refused for that first, whatever the value is.
+    let app = serve_scene(Scene { env: &[("FERROBASE_BACKUP_KEEP", "3")], ..Scene::default() });
+    let answer = put(&app, &self::root(&app), "backup.keep", Value::Null);
+    assert_eq!(answer_code(&answer), (409, "set_by_deployment"), "{}", answer.1);
+}
+
+/// A schedule with an S3 target needs the S3 secret at the start: no write may leave the two without it.
+#[test]
+fn no_write_leaves_an_s3_schedule_without_its_secret() {
+    let backup_key = data_encoding::BASE64URL_NOPAD.encode(&[9_u8; 32]);
+    let env = [("FERROBASE_BACKUP_KEY", backup_key.as_str())];
+    let app = serve_scene(Scene { env: &env, ..Scene::default() });
+    let root = root(&app);
+    let secret = "backup.s3.secretAccessKey";
+    for (key, value) in [
+        (secret, "the-secret"),
+        ("backup.s3.endpoint", "https://s3.example.test"),
+        ("backup.s3.bucket", "sets"),
+        ("backup.s3.accessKeyId", "AKIAEXAMPLE"),
+        ("backup.target", "s3"),
+        ("backup.schedule", "0 3 * * *"),
+    ] {
+        let answer = put(&app, &root, key, json!(value));
+        assert_eq!(answer.0, 200, "{key}: {}", answer.1);
+    }
+    let needs = |key: &str| format!("the setting {key} does not pass its check: {secret} needs_other_key");
+    let dry = send(&app, "DELETE", &format!("settings/{secret}?dryRun=true"), &root, None);
+    for answer in [dry, delete(&app, &root, secret)] {
+        assert_eq!(answer_code(&answer), (400, "invalid_value"), "{}", answer.1);
+        assert_eq!(answer.1["error"]["message"], json!(needs(secret)), "{}", answer.1);
+    }
+    assert_eq!(settings_row(&app, &root, secret)["set"], json!(true));
+
+    // With no schedule a set needs the secret, and no start does: the remove passes.
+    assert_eq!(delete(&app, &root, "backup.schedule").0, 200);
+    let answer = delete(&app, &root, secret);
+    assert_eq!((answer.0, &answer.1["removed"]), (200, &json!(true)), "{}", answer.1);
+    for dry in [true, false] {
+        let body = json!({"value": "0 3 * * *", "dryRun": dry});
+        let answer = send(&app, "PUT", "settings/backup.schedule", &root, Some(&body));
+        assert_eq!(answer_code(&answer), (400, "invalid_value"), "{}", answer.1);
+        assert_eq!(answer.1["error"]["message"], json!(needs("backup.schedule")), "{}", answer.1);
+    }
+    assert_eq!(stored(&app, "backup.schedule"), None);
+}
+
+/// A section that fails with and without its stored values, as after a change of a directory under the running server: the
+/// reads and the removes go on, and a write is refused.
+#[test]
+fn a_section_that_the_deployment_breaks_answers_no_storage_error() {
+    let places = ferrobase_testlog::private_tempdir();
+    let sets = places.path().join("sets");
+    let dir = format!("backup.dir={}", sets.display());
+    let app = serve_scene(Scene { args: &["--set", &dir], ..Scene::default() });
+    let root = root(&app);
+    assert_eq!(put(&app, &root, "backup.keep", json!(9)).0, 200);
+    // A link into the database directory: no start takes it as a backup directory.
+    std::fs::remove_dir_all(&sets).expect("the directory of the sets");
+    std::os::unix::fs::symlink(app.data.path().join("db"), &sets).expect("a link");
+
+    let answer = put(&app, &root, "backup.keep", json!(5));
+    assert_eq!(answer_code(&answer), (400, "invalid_value"), "{}", answer.1);
+    assert_eq!(settings_row(&app, &root, "backup.keep")["secret"], json!(false));
+    let dry = send(&app, "DELETE", "settings/backup.keep?dryRun=true", &root, None);
+    assert_eq!((dry.0, &dry.1["source"]), (200, &json!("default")), "{}", dry.1);
+    let answer = delete(&app, &root, "backup.keep");
+    assert_eq!((answer.0, &answer.1["removed"]), (200, &json!(true)), "{}", answer.1);
+    assert_eq!(stored(&app, "backup.keep"), None);
+    let removed = operator_events(&app, "operator.settings.removed");
+    assert_eq!(removed[0].1["old"], json!(9), "{removed:?}");
 }
 
 #[test]

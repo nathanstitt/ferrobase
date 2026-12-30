@@ -14,11 +14,20 @@ use zeroize::Zeroizing;
 
 use crate::file_settings::{refusal, s3_keys_of};
 use crate::serve_settings::{scalar, whole};
+use crate::stored_settings::{CheckReason, key_fault};
 
 pub use ferrobase_backup::BACKUP_KEY_ENV;
 
 /// The env name of the S3 secret of the backups, for the commands with no database (ruling 17).
 pub const S3_SECRET_KEY: &str = "backup.s3.secretAccessKey";
+
+/// The text of a missing S3 secret.
+pub(crate) fn missing_secret_message() -> String {
+    format!(
+        "set the secret {S3_SECRET_KEY} (`ferrobase config secret set {S3_SECRET_KEY}`, or the env name {}) for backup.target = s3",
+        Registry::env_name(S3_SECRET_KEY)
+    )
+}
 
 /// A key of the backups: of the org, as each org has its own backups.
 const fn backup_key_spec(key: &'static str, place: Place) -> KeySpec {
@@ -125,6 +134,18 @@ impl BackupSettings {
             );
         }
         Ok(key)
+    }
+
+    /// The S3 secret that `serve` needs at its start: with `backup.target` s3 and a schedule it is required. `present` is
+    /// true when the env, the `.env` file or a stored value gives it.
+    ///
+    /// # Errors
+    /// No secret with the S3 target and a schedule; the message holds no value.
+    pub fn start_secret(&self, present: bool) -> anyhow::Result<()> {
+        if !present && self.schedule.is_some() && matches!(self.target, BackupTargetChoice::S3(_)) {
+            return Err(key_fault(S3_SECRET_KEY, CheckReason::NeedsOtherKey, missing_secret_message()));
+        }
+        Ok(())
     }
 
     /// The parsed schedule.
