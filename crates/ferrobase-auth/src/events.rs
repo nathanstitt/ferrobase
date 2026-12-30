@@ -64,6 +64,14 @@ pub const EVENTS: &[&str] = &[
     "operator.grant.created",
     "operator.grant.used",
     "operator.grant.revoked",
+    // The writes of stored settings and secrets, of `requireMfa`, and the automatic upgrades.
+    "operator.settings.set",
+    "operator.settings.removed",
+    "operator.settings.api_token_step_up",
+    "operator.secrets.set",
+    "operator.secrets.removed",
+    "operator.mfa.set",
+    "operator.packages.auto_upgrade",
     // A session from the route of a package (the package-sessions design).
     "session.package_start",
     // A user that `ctx.auth.users.ensure` of a package made (the package-sessions design, R12).

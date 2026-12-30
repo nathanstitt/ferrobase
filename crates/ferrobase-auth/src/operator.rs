@@ -236,11 +236,16 @@ impl Auth {
     /// other actor. The caller reads the actor from the users row for each request, so a change of role applies at once.
     #[must_use]
     pub fn operator_groups(&self, actor: &Actor) -> GroupSet {
-        match actor {
-            Actor::User { superuser: true, .. } => GroupSet::all(),
-            Actor::User { role, .. } => self.settings.operator_permissions.of_role(role),
-            Actor::Cli { .. } | Actor::System | Actor::Package { .. } => GroupSet::default(),
-        }
+        groups_of(&self.settings.operator_permissions, actor)
+    }
+}
+
+/// [`Auth::operator_groups`] for a write closure, which holds the settings and not the service.
+pub(crate) fn groups_of(permissions: &OperatorPermissions, actor: &Actor) -> GroupSet {
+    match actor {
+        Actor::User { superuser: true, .. } => GroupSet::all(),
+        Actor::User { role, .. } => permissions.of_role(role),
+        Actor::Cli { .. } | Actor::System | Actor::Package { .. } => GroupSet::default(),
     }
 }
 
@@ -254,6 +259,15 @@ pub const OPERATOR_EVENTS: &[(&str, &[&str])] = &[
     ("operator.grant.created", &["group", "fn", "outcome", "grantId", "singleUse", "expiresAt", "count"]),
     ("operator.grant.used", &["group", "fn", "outcome", "reason", "grantId", "count"]),
     ("operator.grant.revoked", &["group", "fn", "outcome", "grantId", "count"]),
+    // The writes of stored settings and secrets, of `requireMfa`, and the automatic upgrades. No kind of a secret has a
+    // key for a value.
+    ("operator.settings.set", &["group", "fn", "outcome", "key", "value", "old", "changed", "truncated", "count"]),
+    ("operator.settings.removed", &["group", "fn", "outcome", "key", "old", "changed", "truncated", "count"]),
+    ("operator.settings.api_token_step_up", &["group", "fn", "outcome", "key", "old", "new", "truncated", "count"]),
+    ("operator.secrets.set", &["group", "fn", "outcome", "key", "count"]),
+    ("operator.secrets.removed", &["group", "fn", "outcome", "key", "count"]),
+    ("operator.mfa.set", &["group", "fn", "outcome", "value", "count"]),
+    ("operator.packages.auto_upgrade", &["group", "fn", "outcome", "runId", "reason", "count"]),
 ];
 
 /// One operator event (plan G16 PR 2, ruling 11). It never holds a grant text, a secret value or a request body.

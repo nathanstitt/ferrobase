@@ -102,7 +102,19 @@ fn the_operator_kinds_are_the_operator_events() {
     let listed: BTreeSet<&str> = OPERATOR_EVENTS.iter().map(|(name, _)| *name).collect();
     let events: BTreeSet<&str> = EVENTS.iter().copied().filter(|name| name.starts_with("operator.")).collect();
     assert_eq!(listed, events);
-    assert_eq!(listed, BTreeSet::from(["operator.grant.created", "operator.grant.used", "operator.grant.revoked"]));
+    let kinds = [
+        "operator.grant.created",
+        "operator.grant.used",
+        "operator.grant.revoked",
+        "operator.settings.set",
+        "operator.settings.removed",
+        "operator.settings.api_token_step_up",
+        "operator.secrets.set",
+        "operator.secrets.removed",
+        "operator.mfa.set",
+        "operator.packages.auto_upgrade",
+    ];
+    assert_eq!(listed, BTreeSet::from(kinds));
 }
 
 /// The writer refuses a kind that is not an operator event. It also refuses a detail key that its kind does not list.

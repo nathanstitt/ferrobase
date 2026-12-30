@@ -354,6 +354,9 @@ pub struct Auth {
     /// The keys that an admin write must not change, set once when the service is the auth of an org of a shard
     /// ([`Auth::supervise`]). Empty when unset.
     held_keys: std::sync::OnceLock<BTreeSet<String>>,
+    /// The live value of `api.tokenStepUp`: the start value of the settings, then each stored change
+    /// ([`Auth::set_token_step_up`]).
+    pub(crate) token_step_up: tokio::sync::watch::Sender<crate::operator::TokenStepUp>,
     /// The installed JS packages (R19): a package start or ensure of another package is refused inside its write. `None`
     /// until the server sets it at its start, so each start is refused until then (fail closed).
     pub(crate) installed_packages: Mutex<Option<BTreeSet<String>>>,
@@ -540,6 +543,7 @@ impl Auth {
             .auth_read(|conn| conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM users WHERE superuser = 1)", [], |row| row.get(0)))
             .map_err(|error| AuthError::storage(format!("the users cannot be read: {error}")))?;
         let setup = crate::setup::SetupSlot::new(required, &settings)?;
+        let token_step_up = tokio::sync::watch::Sender::new(settings.api_token_step_up);
         let auth = Arc::new_cyclic(|this| Auth {
             this: this.clone(),
             db,
@@ -571,6 +575,7 @@ impl Auth {
             extra_ops: std::sync::OnceLock::new(),
             offboard: RwLock::new(None),
             held_keys: std::sync::OnceLock::new(),
+            token_step_up,
             installed_packages: Mutex::default(),
             data,
             provider_http: Mutex::default(),

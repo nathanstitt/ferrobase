@@ -681,7 +681,7 @@ impl Auth {
         if call.need == StepUpNeed::SessionOnly {
             return Err(OperatorRefusal::reauth(GrantReason::SessionOnly));
         }
-        match (grant, self.settings.api_token_step_up) {
+        match (grant, self.token_step_up()) {
             (Some(text), _) => self.use_grant(caller, actor, call, text, source),
             (None, TokenStepUp::Off) => Ok(StepUpProof::NotRequired),
             (None, TokenStepUp::Required) => Err(OperatorRefusal::reauth(GrantReason::Missing)),

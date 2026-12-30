@@ -40,6 +40,7 @@ mod offboard;
 mod oidc;
 mod operator_grants;
 mod operator_settings;
+mod operator_settings_write;
 mod operator_step_up;
 mod otp;
 mod owner_role_start;
