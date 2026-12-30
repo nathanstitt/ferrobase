@@ -127,6 +127,27 @@ impl Database {
         Ok(())
     }
 
+    /// Writes the row `key` as `attempting`, with no run, when no row has this key, and then trims old rows. True when it
+    /// wrote the row. One statement decides, so of two callers only one gets true.
+    ///
+    /// # Errors
+    /// `WriteError` of the writer.
+    pub fn upgrade_claim(&self, key: &str) -> Result<bool, WriteError> {
+        let now_ms = self.now_ms();
+        let key = key.to_string();
+        let (_, claimed) = self.system_write(Vec::new(), move |tx| {
+            let added = tx
+                .execute(
+                    "INSERT INTO _operator_upgrades (set_key, state, at) VALUES (?1, ?2, ?3) ON CONFLICT (set_key) DO NOTHING",
+                    params![key, SetState::Attempting.as_str(), now_ms],
+                )
+                .map_err(write_storage)?;
+            trim_on(tx, now_ms)?;
+            Ok(added > 0)
+        })?;
+        Ok(claimed)
+    }
+
     /// Deletes the row `key` of a set that ended for a transient cause (ruling 34). True when a row was deleted.
     ///
     /// # Errors

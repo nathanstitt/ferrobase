@@ -67,6 +67,17 @@ fn a_set_row_keeps_its_state_and_run() {
 }
 
 #[test]
+fn a_row_is_claimed_one_time() {
+    let fx = open();
+    let window = window_key(NOW);
+    assert!(fx.db.upgrade_claim(&window).unwrap());
+    assert_eq!(fx.db.upgrade_set(&window).unwrap(), Some((SetState::Attempting, None)));
+    fx.db.upgrade_put(&window, SetState::Done, Some("run1")).unwrap();
+    assert!(!fx.db.upgrade_claim(&window).unwrap());
+    assert_eq!(fx.db.upgrade_set(&window).unwrap(), Some((SetState::Done, Some("run1".to_string()))), "the row is unchanged");
+}
+
+#[test]
 fn the_set_key_is_sorted() {
     let packages = [("b".to_string(), "2.0.0".to_string()), ("a".to_string(), "1.1.0".to_string())];
     assert_eq!(set_key(&packages), "a@1.1.0,b@2.0.0");

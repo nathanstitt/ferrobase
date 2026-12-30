@@ -289,15 +289,29 @@ async fn a_refused_plan_marks_the_set_refused() {
 }
 
 #[tokio::test]
-async fn a_refused_dry_run_of_one_package_applies_nothing() {
+async fn a_refused_dry_run_of_one_package_leaves_it_out() {
+    for code in ["peer_conflict", "data_loss_needs_permission"] {
+        let scene = scene().await;
+        let ops = FakeOps::upgrades(&[("crm", "1.0.0", "1.1.0"), ("gone", "1.0.0", "1.1.0")]);
+        ops.script().dry_upgrade.insert("gone".to_string(), VecDeque::from([Err(error(code))]));
+        let outcome = scene.run(&ops).await;
+        assert_eq!(state(&outcome), (RunState::Done, None), "{code}");
+        assert_eq!(outcome.event, ok());
+        assert_eq!(result(&outcome)["packages"], moved());
+        assert_eq!(result(&outcome)["leftOut"], json!([{"name": "gone", "from": "1.0.0", "reason": code}]));
+        assert_eq!(scene.set(&[("crm", "1.1.0")]), Some(SetState::Done));
+        assert!(ops.calls().contains(&"dry_set crm@=1.1.0".to_string()), "{:?}", ops.calls());
+    }
+}
+
+#[tokio::test]
+async fn two_attempts_of_one_window_run_one_time() {
     let scene = scene().await;
+    let window = scene.window();
     let ops = FakeOps::upgrades(ONE);
-    ops.script().dry_upgrade.insert("crm".to_string(), VecDeque::from([Err(error("peer_conflict"))]));
-    let outcome = scene.run(&ops).await;
-    assert_eq!(state(&outcome), (RunState::Failed, Some("peer_conflict")));
-    assert_eq!(outcome.event, failed("peer_conflict"));
-    assert_eq!(scene.set(&[("crm", "1.1.0")]), None);
-    assert_eq!((ops.count("dry_set"), ops.count("run_set")), (0, 0));
+    let (one, other) = tokio::join!(guarded(attempt(&scene.ctx, &ops, window)), guarded(attempt(&scene.ctx, &ops, window)));
+    assert_eq!([one.is_some(), other.is_some()].into_iter().filter(|ran| *ran).count(), 1, "{one:?} {other:?}");
+    assert_eq!((ops.count("candidates"), ops.count("run_set")), (1, 1));
 }
 
 #[tokio::test]

@@ -245,17 +245,13 @@ async fn blocking<T: Send + 'static>(ctx: &AttemptContext, work: impl FnOnce(&At
 /// Claims the window that starts at `start` and begins the run. `None` when the window has its row.
 fn begin(ctx: &AttemptContext, start: i64) -> Option<String> {
     let window = window_key(start);
-    match ctx.database.upgrade_set(&window) {
-        Ok(None) => {}
-        Ok(Some(_)) => return None,
+    match ctx.database.upgrade_claim(&window) {
+        Ok(true) => {}
+        Ok(false) => return None,
         Err(error) => {
-            tracing::error!(event = "auto_upgrade_read_failed", %error, "auto_upgrade_read_failed: no attempt runs");
+            write_failed("the window", &error);
             return None;
         }
-    }
-    if let Err(error) = ctx.database.upgrade_put(&window, SetState::Attempting, None) {
-        write_failed("the window", &error);
-        return None;
     }
     let new = NewRun {
         group: "packages".to_string(),
@@ -385,11 +381,12 @@ impl Steps<'_> {
                 Ok(Some(to)) => plan.left_out.push(json!({"name": name, "from": from, "to": to, "reason": "major"})),
                 Ok(None) => {}
                 Err(error) if error.code == "not_an_upgrade" => {}
-                Err(error) if matches!(error.code.as_str(), "npm_no_version" | "npm_not_found") => {
-                    plan.left_out.push(json!({"name": name, "from": from, "reason": error.code}));
+                // These say nothing about this package: no other package can be asked.
+                Err(error) if not_of_the_set(&error.code) || matches!(error.code.as_str(), "window_closed" | "server_error") => {
+                    return End::failed(&error.code).stop();
                 }
-                // No new version is known, so no set can be recorded: nothing is applied.
-                Err(error) => return End::failed(&error.code).stop(),
+                // A refusal of the plan of this package, or npm has no version of it: the others go on.
+                Err(error) => plan.left_out.push(json!({"name": name, "from": from, "reason": error.code})),
             }
         }
         plan.moves.sort_by(|one, other| one.name.cmp(&other.name));
