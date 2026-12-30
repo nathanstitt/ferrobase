@@ -154,10 +154,21 @@ function orderedStorage(store: TokenStorage, timeoutMs: number): TokenStorage {
  * sign-in wrote the key again (review of Task 20, item 2). Then the value of the latest write is written again, so a
  * late refresh token never stays after the removal of a sign-out. That write runs in `order`, as each other call of the
  * key.
+ *
+ * While the store does not have the value of the latest write (the write runs or failed, or an older one landed after
+ * it), `get` gives that value and not the old one of the store: the server permits one second use of a refresh token,
+ * and then ends the session (G153). The key leaves this memory when the store has the value.
  */
 function timedStorage(store: TokenStorage, timeoutMs: number, order: KeyOrder): TokenStorage {
-    // The latest write of each key, in the order of the calls.
-    const latest = new Map<string, { value: string | null }>()
+    // Each key whose latest value the store may not have. `latest` is a new object for each call of `set`, so that two
+    // writes of one value are not the same; `running` counts the writes that did not settle, each of which can still
+    // change the store.
+    interface Unsaved {
+        latest: { value: string | null }
+        running: number
+        stored: boolean
+    }
+    const unsaved = new Map<string, Unsaved>()
     const limited = <T>(work: Promise<T>, what: string): Promise<T> => {
         let timer: ReturnType<typeof setTimeout> | undefined
         const late = new Promise<never>((_resolve, reject) => {
@@ -166,32 +177,52 @@ function timedStorage(store: TokenStorage, timeoutMs: number, order: KeyOrder): 
         work.catch(() => undefined)
         return Promise.race([work, late]).finally(() => clearTimeout(timer))
     }
-    // Writes the value of `marker`. When it lands and the latest write of the key is another one, that value is written
-    // again. So a repair that lands late is repaired too; each new repair needs a newer write.
-    const put = (key: string, marker: { value: string | null }): Promise<void> => {
-        const work = store.set(key, marker.value)
+    // Writes the latest value of `entry`. When it lands and the latest write of the key is another one, that value is
+    // written again. So a repair that lands late is repaired too; each new repair needs a newer write.
+    const put = (key: string, entry: Unsaved): Promise<void> => {
+        const marker = entry.latest
+        entry.running += 1
+        const settled = () => {
+            entry.running -= 1
+            if (entry.stored && entry.running === 0) unsaved.delete(key)
+        }
+        let work: Promise<void>
+        try {
+            work = store.set(key, marker.value)
+        } catch (error) {
+            work = Promise.reject(error)
+        }
         work.then(
             () => {
-                if (latest.get(key) !== marker) rewrite(key)
+                entry.stored = entry.latest === marker
+                if (!entry.stored) rewrite(key)
+                settled()
             },
-            () => undefined
+            () => settled()
         )
         return work
     }
     const write = (key: string, value: string | null): Promise<void> => {
-        const mine = { value }
-        latest.set(key, mine)
-        return put(key, mine)
+        const latest = { value }
+        const entry = unsaved.get(key) ?? { latest, running: 0, stored: false }
+        entry.latest = latest
+        entry.stored = false
+        unsaved.set(key, entry)
+        return put(key, entry)
     }
-    // The value is read when the write starts: a write that was asked for before it is not undone.
+    // The value is read when the write starts: a write that was asked for before it is not undone. A key that is no
+    // longer in `unsaved` has its latest value in the store.
     const rewrite = (key: string) => {
         order(key, async () => {
-            const newest = latest.get(key)
-            if (newest !== undefined) await limited(put(key, newest), 'answer a write')
+            const entry = unsaved.get(key)
+            if (entry !== undefined) await limited(put(key, entry), 'answer a write')
         }).catch(() => undefined)
     }
     return {
-        get: (key) => limited(store.get(key), 'answer a read'),
+        get: (key) => {
+            const entry = unsaved.get(key)
+            return entry === undefined ? limited(store.get(key), 'answer a read') : Promise.resolve(entry.latest.value)
+        },
         set: (key, value) => limited(write(key, value), 'answer a write'),
     }
 }
@@ -447,22 +478,33 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // writes, after each write, and before the state: a sign-out or a sign-in that came while the store wrote takes the
     // answer back (the refresh token is removed again), so that it never signs a user in after a sign-out (review of
     // Task 18). An end of the answer's own session takes it back in the same way. False when the answer was dropped.
-    async function accept(answer: SessionAnswer, began: number): Promise<boolean> {
+    async function accept(answer: SessionAnswer, began: number, signIn = false): Promise<boolean> {
         const dropped = () => began !== generation || endedSessions.has(answer.session.id)
         const kept = await inOrder(async () => {
             if (dropped()) return false
-            if (answer.refreshToken !== undefined) {
-                await storage.set(keys.refresh, answer.refreshToken)
-                if (dropped()) {
-                    await storage.set(keys.refresh, null)
-                    return false
+            try {
+                if (answer.refreshToken !== undefined) {
+                    await storage.set(keys.refresh, answer.refreshToken)
+                    if (dropped()) {
+                        await storage.set(keys.refresh, null)
+                        return false
+                    }
+                    storedSession = answer.session.id
                 }
-                storedSession = answer.session.id
+                lastUserSet = true
+                await plainStorage.set(keys.user, answer.user.id)
+                await dropDeletedWrites()
+                return !dropped()
+            } catch (error) {
+                // A write failed and refuses the sign-in: no token stays, of the user before or of this one (G153). The
+                // removal makes a read give null, and the store gets it now, or after the write that still runs. A
+                // refresh keeps its token: it is the only one of the session that the server still takes.
+                if (signIn) {
+                    storedSession = null
+                    await storage.set(keys.refresh, null).catch(reportKept)
+                }
+                throw error
             }
-            lastUserSet = true
-            await plainStorage.set(keys.user, answer.user.id)
-            await dropDeletedWrites()
-            return !dropped()
         })
         if (!kept || dropped()) return false
         userLost = false
@@ -942,7 +984,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
             })
             if (mine !== generation) throw dropped()
             markedSignedOut = false
-            if (!(await accept(session, mine))) throw dropped()
+            if (!(await accept(session, mine, true))) throw dropped()
             return { session }
         } finally {
             if (signingIn === coming) signingIn = null
