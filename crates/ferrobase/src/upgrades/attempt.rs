@@ -173,9 +173,7 @@ impl End {
 
     /// A run that failed with `code`, with no change of the record of the set.
     fn failed(code: &str) -> End {
-        // The one fetch code of the server is "the registry does not answer" (ruling 20).
-        let code = if code == "npm_fetch_failed" { "npm_unreachable" } else { code };
-        End { state: RunState::Failed, code: Some(code.to_string()), ok: false, ..End::done() }
+        End { state: RunState::Failed, code: Some(run_code(code).to_string()), ok: false, ..End::done() }
     }
 
     fn with_set(self, state: SetState) -> End {
@@ -186,6 +184,12 @@ impl End {
     fn stop<T>(self) -> Result<T, Box<End>> {
         Err(Box::new(self))
     }
+}
+
+/// The code of an operation as a run holds it: the one fetch code of the server is "the registry does not answer"
+/// (ruling 20).
+fn run_code(code: &str) -> &str {
+    if code == "npm_fetch_failed" { "npm_unreachable" } else { code }
 }
 
 /// What the steps know of the packages: the result of the run and the key of the set.
@@ -571,9 +575,9 @@ impl Steps<'_> {
         };
         match ended {
             Ok((op, end)) if end.state == OpState::Done => Some(Ok(op)),
-            Ok((_, end)) => Some(Err(end.code.unwrap_or_else(|| end.state.as_str().to_string()))),
+            Ok((_, end)) => Some(Err(run_code(&end.code.unwrap_or_else(|| end.state.as_str().to_string())).to_string())),
             Err(error) if error.code == STOPPING => None,
-            Err(error) => Some(Err(error.code)),
+            Err(error) => Some(Err(run_code(&error.code).to_string())),
         }
     }
 

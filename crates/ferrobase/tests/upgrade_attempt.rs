@@ -516,6 +516,24 @@ async fn a_refused_downgrade_is_manual() {
     }
 }
 
+/// The one fetch code of a run is `npm_unreachable`, in the way back too.
+#[tokio::test]
+async fn a_downgrade_with_no_registry_is_manual_with_npm_unreachable() {
+    for step in 0..3 {
+        let scene = scene().await;
+        let ops = FakeOps::upgrades(ONE);
+        swap_failed(&ops);
+        match step {
+            0 => ops.script().dry_downgrade.push_back(Err(error("npm_fetch_failed"))),
+            1 => ops.script().run_downgrade.push_back(Err(error("npm_fetch_failed"))),
+            _ => ops.script().wait_end.push_back(ended(OpState::Failed, Some("npm_fetch_failed"))),
+        }
+        let outcome = scene.run(&ops).await;
+        let way_back = json!({"kind": "manual", "code": "npm_unreachable", "preMigrationSet": "set-1"});
+        assert_eq!(result(&outcome)["wayBack"], way_back, "step {step}");
+    }
+}
+
 #[tokio::test]
 async fn another_done_with_errors_runs_no_way_back() {
     let scene = scene().await;
