@@ -17,7 +17,7 @@ use ferrobase::upgrades::{self, Scheduler};
 use ferrobase_auth::test_support::TestAuth;
 use ferrobase_data::operator_upgrades::window_key;
 use ferrobase_packages::npm::fake::FakeVersion;
-use ferrobase_sync::test_support::{HANG_GUARD, TestClock};
+use ferrobase_sync::test_support::{HANG_GUARD, TestClock, test_id};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
@@ -25,8 +25,9 @@ use crate::common::npm_scene::{
     Fixture, OldCrm, Serving, back_to_1_0_0, crm_version, database, get, registry_env, stored, strings, system_op,
 };
 use crate::common::operator_scene::patch;
-use crate::common::{exit_output, ferrobase, token_for};
+use crate::common::{auth_json, exit_output, ferrobase, token_for};
 use crate::dev_server::{dev_command, dev_copy, start_dev_command};
+use crate::remote_support::request;
 
 const HOUR: i64 = 60 * 60 * 1000;
 const DAY: i64 = 24 * HOUR;
@@ -339,6 +340,33 @@ async fn the_result_job_gets_the_payload() {
 /// The lines of the warning that no scheduler runs.
 fn not_here(lines: &[String]) -> usize {
     lines.iter().filter(|line| line.contains("auto_upgrades_not_here")).count()
+}
+
+#[test]
+fn a_write_of_auto_on_with_no_scheduler_writes_the_warning() {
+    let fixture = Fixture::new();
+    let out = ferrobase_testlog::private_tempdir();
+    let mut build = ferrobase(&["build", "--app", fixture.app.to_str().unwrap(), "--out", out.path().to_str().unwrap()]);
+    let built = exit_output(build.stdin(Stdio::null()));
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let mut command = fixture.serve_command(&[]);
+    command.arg("--prebuilt").arg(out.path());
+    let serving = Serving::start(command);
+    let data = fixture.data();
+    // The first token makes the user; the token of a superuser is made after the change of the user.
+    token_for(data, "ann");
+    auth_json(data, &["set-superuser", "--user", &test_id("ann"), "--on"], "");
+    let token = token_for(data, "ann");
+    let path = "/api/ferrobase/v1/operator/settings/upgrades.auto";
+    for (value, status) in [("off", 200), ("on", 200)] {
+        let answer = request(&serving.server.url, "PUT", path, Some(&token), Some(&json!({"value": value})));
+        assert_eq!(answer.0, status, "{value}: {}", answer.1);
+    }
+    serving.signal(nix::sys::signal::Signal::SIGTERM);
+    let (status, lines) = serving.exit();
+    assert!(status.success(), "{}", lines.join("\n"));
+    assert_eq!(not_here(&lines), 1, "the write of `on` alone: {}", lines.join("\n"));
+    assert!(lines.iter().any(|line| line.contains("auto_upgrades_not_here") && line.contains("prebuilt")), "{}", lines.join("\n"));
 }
 
 #[test]

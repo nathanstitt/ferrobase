@@ -1822,7 +1822,7 @@ An app screen can call operator functions as a signed-in user. A script can call
 
 A run is the record of one long operator function. An automatic upgrade makes a run (see below). No route makes a run yet. A route that starts long work will answer `202` with `{run}` first. The id of that run is the handle that a screen keeps.
 
-An automatic upgrade (see "Automatic upgrades") is a run with `group` `packages`, `fn` `auto_upgrade` and `actor` `system`. Read it with `GET runs?group=packages`. Its `result` is `{packages: [{name, from, to}], operation, wayBack}`, its `error` is a code, and `links.packageOp` is the id of its package operation.
+An automatic upgrade (see "Automatic upgrades") is a run with `group` `packages`, `fn` `auto_upgrade` and `actor` `system`. Read it with `GET runs?group=packages`. Its `result` is `{packages: [{name, from, to}], operation, wayBack}`, with `leftOut` and `skipped` when they apply, its `error` is a code, and `links.packageOp` is the id of its package operation.
 
 - **The record.** A run is `{id, group, fn, actor, credential, state, step, rev, progress, result, error, links, createdAt, updatedAt, endedAt}`. `state` is `queued`, `running`, `done`, `done_with_errors`, `failed` or `interrupted`. `links` is `{packageOp, backupSet}`. Times are in milliseconds. `rev` is 1 at the start, and it is one more after each change.
 - **Who reads a run.** A superuser reads each run. Another user reads the runs that the user started, and the runs of a group that the user holds. Else the answer is 404 `not_found`, as for an unknown id. An API token needs the scopes `admin` and `read`.
@@ -2081,7 +2081,7 @@ An app package (origin `app`) gets each capability that its manifest asks for. I
 
 `serve` can upgrade the operator packages that come from npm. Set `upgrades.auto` to `on` (see "Configuration" for the four keys). A package of the app and a local package do not change.
 
-**Where it runs.** Only `serve` of an app source runs automatic upgrades. `dev`, `test-server`, `serve --prebuilt` and an org of a shard do not. A server of this kind with `upgrades.auto` `on` at its start writes one `warn` line (`auto_upgrades_not_here`).
+**Where it runs.** Only `serve` of an app source runs automatic upgrades. `dev`, `test-server`, `serve --prebuilt` and an org of a shard do not. A server of this kind with `upgrades.auto` `on` at its start writes one `warn` line (`auto_upgrades_not_here`). It accepts a write of an `upgrades.*` value. When `upgrades.auto` is `on` after the write, it writes that line again.
 
 **When it runs.** The server makes one attempt in each window. A server that starts inside a window runs the attempt of that window, if no attempt took it. A change of an `upgrades.*` value by an operator applies at once. To set `upgrades.auto` `off` and `on` again in one window does not repeat the attempt. An attempt that runs goes on when an operator sets `upgrades.auto` `off`.
 
@@ -2089,7 +2089,7 @@ An app package (origin `app`) gets each capability that its manifest asks for. I
 
 1. For each package, a dry run finds the newest version in the stored npm range. A package is left out when the move changes the major version (for `0.x`, the minor version; for `0.0.x`, the patch), when the new version is a pre-release, or when the dry run of that package refuses. `result.leftOut` names each one with its `reason`.
 2. The set of new versions is compared with the record. A set that failed or was refused is not tried again.
-3. A dry run of the whole set finds a refusal, such as data loss or a missing grant. Then nothing changes. Do that upgrade with `ferrobase package upgrade`.
+3. A dry run of the whole set finds a refusal, such as data loss or a missing grant. Then nothing changes. A refusal of the set itself marks the set as refused. Do that upgrade with `ferrobase package upgrade`.
 4. The server records the set, then runs one upgrade operation with the actor `system`. The stored npm range of each package stays.
 
 While another operation or a seed run has the server, the attempt tries again every 5 minutes until the window ends.
@@ -2100,7 +2100,8 @@ While another operation or a seed run has the server, the attempt tries again ev
 |---|---|---|---|
 | No new version | `done` | not recorded | `null` |
 | The set failed before | `done`, with `result.skipped` `set_failed_before` | no change | `null` |
-| The plan of the set is refused | `failed`, the code of the refusal | refused | `null` |
+| The dry run of the set refuses the set itself (data loss, a grant, a peer, a version, a manifest, a migration file) | `failed`, the code of the refusal | refused | `null` |
+| The dry run or the start of the upgrade fails for another reason, such as too little memory | `failed`, the code | not recorded; the next window tries again | `null` |
 | The npm registry does not answer | `failed` `npm_unreachable` | not recorded; the next window tries again | `null` |
 | The server is busy until the window ends | `failed` `window_closed` | not recorded | `null` |
 | An installed version changed during the attempt | `failed` `set_changed` | not recorded | `null` |

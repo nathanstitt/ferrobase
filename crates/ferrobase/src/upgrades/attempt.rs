@@ -215,11 +215,65 @@ fn busy(code: &str) -> bool {
     matches!(code, "operation_running" | "seed_running")
 }
 
-/// An error that says nothing about the set: the set can be tried again. A step that did not end (`server_error`) is
-/// not one: it can be the set that stops it.
+/// An error of the dry run of one package that says nothing about the package, so no other package can be asked.
 fn not_of_the_set(code: &str) -> bool {
     busy(code) || matches!(code, "npm_fetch_failed" | "set_changed" | "unavailable_here" | "storage")
 }
+
+/// The refusals of the plan that judge the set itself. Only one of these, from the dry run of the set, marks it
+/// `refused`. Each other error can pass with no change of the set (memory, paths, the server's settings, a step that did
+/// not end), so the next window tries the set again.
+static PLAN_CODES: &[&str] = &[
+    // The changes against the installed packages.
+    "invalid_version",
+    "not_an_upgrade",
+    "package_installed",
+    "package_not_installed",
+    "package_origin_app",
+    "package_required_by",
+    "package_twice",
+    "rust_version_fixed",
+    // The set of packages and their peers.
+    "dependency_cycle",
+    "no_solution",
+    "package_name_reserved_by_binary",
+    "package_name_taken",
+    "peer_conflict",
+    "peer_missing",
+    // The npm packages.
+    "npm_case_conflict",
+    "npm_dependency_is_package",
+    "npm_metadata",
+    "npm_name_mismatch",
+    "npm_no_version",
+    "npm_not_found",
+    "npm_peer_conflict",
+    "npm_platform",
+    "npm_too_large",
+    // The manifests.
+    "manifest_field",
+    "manifest_invalid",
+    "manifest_name",
+    "manifest_peer_sources",
+    "manifest_peers",
+    // The permissions of the owner.
+    "data_loss_needs_permission",
+    "grant_missing",
+    "grant_not_asked",
+    "manifest_capability",
+    // The migration files.
+    "app_file_refused",
+    "applied_missing",
+    "bad_name",
+    "changed_checksum",
+    "duplicate",
+    "gap",
+    "irreversible_migration",
+    "needs_data_step",
+    "not_utf8",
+    "out_of_order",
+    "parse",
+];
 
 /// The server stops: nothing more is written, and the next start ends the attempt.
 const STOPPING: &str = "unavailable_here";
@@ -413,7 +467,7 @@ impl Steps<'_> {
         plan.key = Some(key);
         self.patient(|| self.ops.dry_set(specs)).await.map_err(|error| {
             let end = End::failed(&error.code);
-            Box::new(if not_of_the_set(&error.code) || error.code == "window_closed" { end } else { end.with_set(SetState::Refused) })
+            Box::new(if PLAN_CODES.contains(&error.code.as_str()) { end.with_set(SetState::Refused) } else { end })
         })
     }
 
@@ -448,10 +502,9 @@ impl Steps<'_> {
                         return End::failed("window_closed").stop();
                     }
                 }
-                Err(error) if not_of_the_set(&error.code) => {
-                    return End { set: Some(SetWrite::Remove), ..End::failed(&error.code) }.stop();
-                }
-                Err(error) => return End::failed(&error.code).with_set(SetState::Refused).stop(),
+                // Only the dry run of the set judges it. A refusal here can be of the moment, such as a short memory; the
+                // dry run of the next window finds one that is of the set.
+                Err(error) => return End { set: Some(SetWrite::Remove), ..End::failed(&error.code) }.stop(),
             }
         }
     }

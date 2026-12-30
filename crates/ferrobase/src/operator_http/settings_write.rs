@@ -500,6 +500,7 @@ pub(super) async fn setting(
     let (OperatorCaller { auth, caller, actor, source, place, .. }, _) = gated.step_up(&parts.headers, need_of_step_up, request_id).await?;
     let write = SettingWrite { key: key.clone(), change: change.clone(), need, call_group, sensitive, kind };
     let upgrades = service.upgrades.clone();
+    let no_scheduler = service.no_scheduler;
     let sets_step_up = key == TOKEN_STEP_UP;
     // The live values change on the thread of the write: a client that goes away cannot stop it between the two.
     let (outcome, removed) = run_held(place, move || {
@@ -518,6 +519,9 @@ pub(super) async fn setting(
         let outcome = judge.outcome(rows, secrets, start.as_ref())?;
         if sets_step_up {
             auth.set_token_step_up(written.order, outcome.step_up);
+        }
+        if let (Some(value), Some(reason)) = (&outcome.upgrades, no_scheduler) {
+            crate::upgrades::warn_not_here(value, reason);
         }
         if let (Some(cell), Some(value)) = (upgrades, outcome.upgrades.clone()) {
             send_upgrades(&cell, written.order, value);

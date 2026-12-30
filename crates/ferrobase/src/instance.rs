@@ -415,14 +415,15 @@ impl Instance {
             Embedding::Standalone { .. } if from_prebuilt => Some("serve --prebuilt"),
             Embedding::Standalone { .. } => None,
         };
-        let scheduler = match (&operations, not_here) {
+        let (scheduler, no_scheduler) = match (&operations, not_here) {
             (Some(operations), None) => {
                 let ops = Arc::new(OperationsOps::new(operations.clone(), database.clone()));
-                Some(crate::upgrades::start(attempts, ops, upgrades.subscribe()))
+                (Some(crate::upgrades::start(attempts, ops, upgrades.subscribe())), None)
             }
             (_, reason) => {
-                crate::upgrades::warn_not_here(&upgrades.borrow().1, reason.unwrap_or("no package operations"));
-                None
+                let reason = reason.unwrap_or("no package operations");
+                crate::upgrades::warn_not_here(&upgrades.borrow().1, reason);
+                (None, Some(reason))
             }
         };
         let mail = auth.clone();
@@ -639,6 +640,7 @@ impl Instance {
             .with_data_dir(data.to_path_buf())
             .with_config(config)
             .with_upgrades(upgrades)
+            .with_no_scheduler(no_scheduler)
             .with_supervised(supervised);
         let operator = match &operations {
             Some(operations) => operator.with_operations(Arc::downgrade(operations)),

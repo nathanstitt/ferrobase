@@ -288,6 +288,44 @@ async fn a_refused_plan_marks_the_set_refused() {
     assert_eq!(ops.count("run_set"), 0);
 }
 
+/// An attempt of the set `crm@1.1.0` in a later window; it must upgrade.
+async fn upgrades_in_a_later_window(scene: &Scene, step: &str) {
+    scene.clock.advance(Duration::from_millis(u64::try_from(2 * HOUR).expect("positive")));
+    let ops = FakeOps::upgrades(ONE);
+    let end = guarded(attempt(&scene.ctx, &ops, scene.window())).await.expect("an attempt");
+    assert_eq!((end.state, ops.count("run_set")), (RunState::Done, 1), "{step}");
+}
+
+#[tokio::test]
+async fn a_dry_run_error_that_is_not_of_the_plan_is_transient() {
+    for code in ["server_error", "operation_unknown", "app_invalid", "plan_internal_error"] {
+        let scene = scene().await;
+        let ops = FakeOps::upgrades(ONE);
+        ops.script().dry_set.push_back(Err(error(code)));
+        let outcome = scene.run(&ops).await;
+        assert_eq!(state(&outcome), (RunState::Failed, Some(code)));
+        assert_eq!(outcome.event, failed(code));
+        assert_eq!(scene.set(&[("crm", "1.1.0")]), None, "{code}");
+        assert_eq!(ops.count("run_set"), 0, "{code}");
+        upgrades_in_a_later_window(&scene, code).await;
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_of_the_real_operation_is_transient() {
+    for code in ["not_enough_memory", "path_conflict", "app_invalid", "package_setting_invalid", "server_error", "peer_missing"] {
+        let scene = scene().await;
+        let ops = FakeOps::upgrades(ONE);
+        ops.script().run_set.push_back(Err(error(code)));
+        let outcome = scene.run(&ops).await;
+        assert_eq!(state(&outcome), (RunState::Failed, Some(code)));
+        assert_eq!(outcome.event, failed(code));
+        assert_eq!(result(&outcome)["wayBack"], Value::Null, "{code}");
+        assert_eq!(scene.set(&[("crm", "1.1.0")]), None, "{code}");
+        upgrades_in_a_later_window(&scene, code).await;
+    }
+}
+
 #[tokio::test]
 async fn a_refused_dry_run_of_one_package_leaves_it_out() {
     for code in ["peer_conflict", "data_loss_needs_permission"] {

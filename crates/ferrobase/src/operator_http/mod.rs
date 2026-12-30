@@ -70,6 +70,8 @@ pub struct OperatorService {
     config: Option<Arc<ConfigSnapshot>>,
     /// The live values of `upgrades.*`; `None` in `dev`.
     upgrades: Option<Arc<UpgradeWatch>>,
+    /// Why no scheduler of the automatic upgrades runs; `None` when one runs, and in `dev`, which takes no write.
+    no_scheduler: Option<&'static str>,
     /// True in an org of a shard, whose supervisor owns the settings.
     supervised: bool,
     /// The package operations of `serve`; `None` in `dev` and in the test server.
@@ -91,6 +93,7 @@ impl OperatorService {
             data: None,
             config: None,
             upgrades: None,
+            no_scheduler: None,
             supervised: false,
             operations: None,
             #[cfg(feature = "test-support")]
@@ -124,6 +127,14 @@ impl OperatorService {
     #[must_use]
     pub(crate) fn with_upgrades(mut self, upgrades: Arc<UpgradeWatch>) -> OperatorService {
         self.upgrades = Some(upgrades);
+        self
+    }
+
+    /// The service of a server on which no scheduler of the automatic upgrades runs, for `reason` when it is `Some`: a
+    /// write that leaves `upgrades.auto` `on` warns.
+    #[must_use]
+    pub(crate) fn with_no_scheduler(mut self, reason: Option<&'static str>) -> OperatorService {
+        self.no_scheduler = reason;
         self
     }
 
