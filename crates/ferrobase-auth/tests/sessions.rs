@@ -627,6 +627,31 @@ async fn a_session_end_deletes_its_dead_pairs() {
     assert_eq!(left, [live.session]);
 }
 
+/// G114 spec 4.3: the secrets reset of a stopped server ends each session, so no dead pair stays.
+#[tokio::test]
+async fn a_secrets_reset_deletes_the_dead_pairs() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let session = auth.sign_in(&user).await.session;
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("INSERT INTO _session_dead_pairs (session, low, high, until) VALUES (?1, 1, 1, 1)", [session])?;
+            Ok::<(), WriteError>(())
+        })
+        .expect("the dead pair");
+    let stopped = auth.stop().await;
+    // Another key in place of the old one: the key is lost. The write keeps the mode of the file.
+    std::fs::write(stopped.data_dir().join("secret.key"), [3_u8; 32]).expect("the key file");
+    let (db, clock) = stopped.open_database();
+    ferrobase_auth::ops::reset_secrets(stopped.data_dir(), &db, &clock, &[]).expect("the reset");
+    let left: Vec<String> = db
+        .auth_read(|conn| {
+            conn.prepare("SELECT session FROM _session_dead_pairs")?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .expect("read");
+    assert_eq!(left, Vec::<String>::new());
+}
+
 /// Spec 9.4 and spec 28 `ended_set_after_restart` (the HTTP part): a session ends, the server restarts, and the
 /// session's access token is refused before its `exp`. A session that did not end still works.
 #[tokio::test]

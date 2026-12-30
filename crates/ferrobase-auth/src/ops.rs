@@ -2160,6 +2160,8 @@ pub fn reset_secrets(data: &Path, db: &Database, clock: &dyn Clock, packages: &[
         tx.execute("UPDATE _sessions SET grace_pair = NULL, family_key = NULL WHERE grace_pair IS NOT NULL OR family_key IS NOT NULL", [])?;
         // The devices of the ended sessions go. A device of an API token stays: the reset does not revoke the token.
         tx.execute("DELETE FROM _push_devices WHERE session IN (SELECT id FROM _sessions WHERE ended_at IS NOT NULL)", [])?;
+        // And their dead pairs, as at each session end (G114 spec 4.3).
+        tx.execute("DELETE FROM _session_dead_pairs WHERE session IN (SELECT id FROM _sessions WHERE ended_at IS NOT NULL)", [])?;
         tx.execute("DELETE FROM _meta WHERE key = 'auth_key_check'", [])?;
         sealed_by.binding().write(tx).map_err(|error| WriteError::Storage(error.to_string()))?;
         note(tx, "secrets.reset", None, &actor, now, json!({"kid": kid, "sessionsEnded": ended, "secretsDeleted": keys}))?;
