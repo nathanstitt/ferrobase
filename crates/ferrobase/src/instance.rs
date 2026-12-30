@@ -300,6 +300,9 @@ impl Instance {
         // the current one for the life of the process.
         let apns_topic = settings.push.apns_topic().map(str::to_owned);
         let tls_settings = settings.tls.clone();
+        // The live `upgrades.*`: a write of the operator sets them, with the order of the write.
+        let upgrades = Arc::new(tokio::sync::watch::Sender::new((0, settings.upgrades.clone())));
+        let supervised = matches!(embedding, Embedding::Supervised { .. });
         let AuthServe { timer: auth_timer, api, opened } = auth;
         #[cfg(feature = "test-support")]
         let (kill_writer, hold_job_ends, hold_after_guards) =
@@ -600,7 +603,9 @@ impl Instance {
                     crate::operator_http::OperatorService::new(operator_auth)
                         .with_board(run_board)
                         .with_data_dir(data.to_path_buf())
-                        .with_config(config),
+                        .with_config(config)
+                        .with_upgrades(upgrades)
+                        .with_supervised(supervised),
                 )),
         ));
         let routes = routes.merge(file_routes).merge(push_routes).merge(help_routes).merge(data_routes);

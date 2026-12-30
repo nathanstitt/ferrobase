@@ -78,7 +78,7 @@ fn write_of(key: &str, change: SettingChange) -> SettingWrite {
 
 /// A check that passes and says that `old` was in use.
 fn in_use(old: Option<Value>) -> SettingCheck {
-    Box::new(move |_| Ok(old))
+    Box::new(move |_, _| Ok(old))
 }
 
 fn run(auth: &TestAuth, who: &Who, write: SettingWrite, check: SettingCheck) -> AuthResult<SettingWritten> {
@@ -142,23 +142,24 @@ async fn a_write_stores_the_row_and_its_event() {
     assert_eq!(event.detail, detail);
 }
 
-/// The check sees each stored config row as it is after the change, and no org setting.
+/// The check sees each stored config row as it is after the change, the row of the key before, and no org setting.
 #[tokio::test]
 async fn the_check_gets_the_rows_after_the_change() {
     let auth = TestAuth::start(patch()).await;
     let owner = owner(&auth).await;
     run(&auth, &owner, write_of("backup.schedule", SettingChange::Set(json!("a"))), in_use(None)).expect("the first row");
     test_write(&auth, "INSERT INTO _settings (key, value, updated_at, updated_by) VALUES (?1, 'true', 0, NULL)", "requireMfa");
-    let seen = |expected: Value| -> SettingCheck {
-        Box::new(move |rows| {
+    let seen = |expected: Value, before: Option<Value>| -> SettingCheck {
+        Box::new(move |rows, previous| {
             assert_eq!(serde_json::to_value(rows).expect("json"), expected);
+            assert_eq!(previous, before.as_ref());
             Ok(None)
         })
     };
     let set = write_of("backup.keep", SettingChange::Set(json!(3)));
-    run(&auth, &owner, set, seen(json!({"backup.schedule": "a", "backup.keep": 3}))).expect("a set");
+    run(&auth, &owner, set, seen(json!({"backup.schedule": "a", "backup.keep": 3}), None)).expect("a set");
     let remove = write_of("backup.schedule", SettingChange::Remove);
-    run(&auth, &owner, remove, seen(json!({"backup.keep": 3}))).expect("a remove");
+    run(&auth, &owner, remove, seen(json!({"backup.keep": 3}), Some(json!("a")))).expect("a remove");
     assert_eq!(rows(&auth).into_keys().collect::<Vec<_>>(), ["backup.keep"]);
 }
 
@@ -196,7 +197,7 @@ async fn a_lost_group_in_the_transaction_is_forbidden() {
     auth.patch_user(&root.actor, &owner.user.id, &json!({"role": "member"})).await.expect("the new role");
     // The actor still says `owner`.
     let write = write_of("backup.keep", SettingChange::Set(json!(1)));
-    assert_eq!(code(run(&auth, &owner, write, Box::new(|_| panic!("the check must not run")))), ("forbidden", 403));
+    assert_eq!(code(run(&auth, &owner, write, Box::new(|_, _| panic!("the check must not run")))), ("forbidden", 403));
     assert!(rows(&auth).is_empty());
     let event = only_event(&auth);
     assert_eq!(event.event, SET);
@@ -209,7 +210,7 @@ async fn a_forbidden_of_the_check_writes_the_refusal_event() {
     let auth = TestAuth::start(patch()).await;
     let owner = owner(&auth).await;
     let write = write_of("backup.keep", SettingChange::Set(json!(1)));
-    let check: SettingCheck = Box::new(|_| Err(AuthError::new("forbidden", 403, "no")));
+    let check: SettingCheck = Box::new(|_, _| Err(AuthError::new("forbidden", 403, "no")));
     assert_eq!(code(run(&auth, &owner, write, check)), ("forbidden", 403));
     assert!(rows(&auth).is_empty());
     assert_eq!(only_event(&auth).detail["outcome"], "forbidden");
@@ -231,7 +232,7 @@ async fn a_refused_check_writes_nothing() {
     let auth = TestAuth::start(patch()).await;
     let owner = owner(&auth).await;
     let write = write_of("backup.keep", SettingChange::Set(json!(-1)));
-    let check: SettingCheck = Box::new(|_| Err(AuthError::new("invalid_value", 400, "backup.keep is not a count")));
+    let check: SettingCheck = Box::new(|_, _| Err(AuthError::new("invalid_value", 400, "backup.keep is not a count")));
     assert_eq!(code(run(&auth, &owner, write, check)), ("invalid_value", 400));
     assert!(rows(&auth).is_empty());
     assert!(events(&auth).is_empty());

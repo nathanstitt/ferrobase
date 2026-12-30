@@ -1,19 +1,398 @@
 //! The operator writes of settings (plan G16 PR 3). Each write runs on the change gate (`gate`): the group, the body,
 //! the check of the value, then the dry run or the step-up check and the write.
+//!
+//! The check of a value (`Judge`) runs two times. It runs before the step-up, on the rows as they are, so that a refusal
+//! and a dry run need no step-up. It runs again inside the write transaction, on the rows of the transaction, so that
+//! two writes cannot together make a set of rows that stops the next start.
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, OnceLock};
+
 use axum::body::Body;
 use axum::http::request::Parts;
 use axum::response::Response;
-use ferrobase_auth::operator::OperatorGroup;
+use ferrobase_auth::operator::{OperatorGroup, TokenStepUp};
 use ferrobase_auth::operator_grants::StepUpNeed;
-use ferrobase_auth::operator_settings::WriteNeed;
+use ferrobase_auth::operator_settings::{MAX_SETTING_JSON, SettingChange, SettingCheck, SettingWrite, WriteNeed};
 use ferrobase_auth::ops::{operator_mfa_check, operator_mfa_set};
+use ferrobase_auth::{Auth, AuthError};
+use ferrobase_config::{Layers, Place, Source};
+use percent_encoding::percent_decode_str;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
+use tokio::sync::watch;
 
 use super::gate::{self, GateGroup};
-use super::{Logged, OpRoute, OperatorCaller, auth_refusal, stopped};
+use super::reads::unavailable;
+use super::{Logged, OpRoute, OperatorCaller, OperatorService, auth_refusal, invalid, query_of, stopped};
+use crate::config_command::{Entry, entries_of};
+use crate::config_view::{ConfigSnapshot, SourceKind};
 use crate::data_http::errors::ApiError;
 use crate::data_http::{DataApi, Refusal, json_answer, run_held};
+use crate::stored_settings::{
+    AllowEntry, Applies, CheckContext, CheckSection, TOKEN_STEP_UP, allow_entry, check_section, raw_of, token_step_up_of,
+};
+use crate::upgrade_settings::UpgradeSettings;
+
+/// The most bytes of the key of a path.
+const MAX_KEY_BYTES: usize = 256;
+
+/// The live values of `upgrades.*` with the order of the write that set them. The scheduler subscribes to it.
+pub(crate) type UpgradeWatch = watch::Sender<(u64, UpgradeSettings)>;
+
+/// Sets the live upgrade settings, as [`Auth::set_token_step_up`] does for its value: a value whose order is not newer
+/// than that of the live value is dropped, so two writes that end at the same time leave the value of the later commit.
+fn send_upgrades(cell: &UpgradeWatch, order: u64, value: UpgradeSettings) {
+    cell.send_if_modified(|live| {
+        let newer = order > live.0;
+        if newer {
+            *live = (order, value);
+        }
+        newer
+    });
+}
+
+/// Who may write `key` (plan G16 PR 3, ruling 9).
+pub(crate) fn needs(key: &str, entry: &AllowEntry) -> WriteNeed {
+    let section = entry.section.name();
+    // A name that is no group leaves the list short of it: an empty list is held by nobody.
+    let groups = |names: &[String]| -> Vec<OperatorGroup> {
+        names.iter().map(|name| OperatorGroup::parse(name)).collect::<Option<Vec<_>>>().unwrap_or_default()
+    };
+    let settings = format!("settings:{section}");
+    let secrets = format!("secrets:{section}");
+    if key == TOKEN_STEP_UP {
+        WriteNeed::SuperuserSession
+    } else if entry.section == CheckSection::Upgrades {
+        WriteNeed::Groups(groups(&[settings, "packages".to_string()]))
+    } else if entry.endpoint {
+        WriteNeed::SuperuserOr(groups(&[settings, secrets]))
+    } else if entry.secret {
+        WriteNeed::Groups(groups(&[secrets]))
+    } else {
+        WriteNeed::Groups(groups(&[settings]))
+    }
+}
+
+/// The layers of the start with the stored rows `rows` in place of those of the start. A row off the allowlist is in no
+/// layer.
+fn layers_with(snapshot: &ConfigSnapshot, rows: &BTreeMap<String, Value>) -> Layers {
+    let mut layers = snapshot.layers.clone();
+    layers.stored = rows
+        .iter()
+        .filter(|(key, _)| allow_entry(key, &snapshot.registry).is_some_and(|entry| !entry.secret))
+        .map(|(key, value)| (key.clone(), raw_of(value)))
+        .collect();
+    layers
+}
+
+fn public_host(snapshot: &ConfigSnapshot) -> &str {
+    snapshot.auth.public_url.host_str().unwrap_or("localhost")
+}
+
+fn check(snapshot: &ConfigSnapshot, section: &CheckSection, layers: &Layers) -> anyhow::Result<()> {
+    let ctx =
+        CheckContext { data: &snapshot.data, env: &layers.env, public_host: Some(public_host(snapshot)), packages: &snapshot.packages };
+    check_section(section, layers, &snapshot.registry, &ctx)
+}
+
+/// The value of `key` that `layers` give, and its source.
+fn value_in(snapshot: &ConfigSnapshot, layers: &Layers, key: &str) -> anyhow::Result<(Value, SourceKind)> {
+    let entries = entries_of(layers, &snapshot.registry, &snapshot.data, snapshot.auth.clone(), &snapshot.packages)?;
+    entries
+        .into_iter()
+        .find_map(|entry| match entry {
+            Entry::Value { key: name, value, source, .. } if name == key => Some((value, SourceKind::of(&source))),
+            Entry::Value { .. } | Entry::Secret { .. } => None,
+        })
+        .ok_or_else(|| anyhow::anyhow!("the key {key} has no value entry"))
+}
+
+/// The value of `key` that a start with the stored rows `rows` would use, and its source: as at a start, the rows of a
+/// section that does not pass its check are not in use, and a bad `api.tokenStepUp` is `required`.
+///
+/// # Errors
+/// A value of another layer that does not fit its key.
+pub(crate) fn effective(snapshot: &ConfigSnapshot, rows: &BTreeMap<String, Value>, key: &str) -> anyhow::Result<(Value, SourceKind)> {
+    let mut layers = layers_with(snapshot, rows);
+    if layers.stored.get(TOKEN_STEP_UP).is_some_and(|raw| token_step_up_of(raw).is_none()) {
+        layers.stored.insert(TOKEN_STEP_UP.to_string(), raw_of(&Value::from("required")));
+    }
+    let sections: BTreeSet<CheckSection> = layers
+        .stored
+        .keys()
+        .filter_map(|name| allow_entry(name, &snapshot.registry).map(|entry| entry.section))
+        .filter(|section| *section != CheckSection::Api)
+        .collect();
+    for section in sections {
+        if check(snapshot, &section, &layers).is_err() {
+            layers.stored.retain(|name, _| allow_entry(name, &snapshot.registry).is_none_or(|entry| entry.section != section));
+        }
+    }
+    value_in(snapshot, &layers, key)
+}
+
+/// What the check of a write found, for its answer and for the live values after the commit.
+struct Judged {
+    /// The value in use before the write.
+    old: Option<Value>,
+    /// The source in use after the write.
+    source: SourceKind,
+    /// A restart key whose value after the write is not the value of the start.
+    pending: bool,
+    /// `api.tokenStepUp` after the write.
+    step_up: TokenStepUp,
+    /// `upgrades.*` after the write, for a key of them.
+    upgrades: Option<UpgradeSettings>,
+}
+
+/// One write of a key, and the checks of its value.
+struct Judge {
+    config: Arc<ConfigSnapshot>,
+    key: String,
+    entry: AllowEntry,
+    change: SettingChange,
+}
+
+fn storage(cause: &anyhow::Error) -> AuthError {
+    // The text of the error can name a path of the server: it goes to the log only.
+    AuthError::storage("the settings cannot be read").with_cause(format!("{cause:#}"))
+}
+
+fn set_by_deployment(message: String) -> AuthError {
+    AuthError::new("set_by_deployment", 409, message)
+}
+
+/// The source in words with no name of a flag, a variable or a path.
+fn source_words(source: &Source) -> &'static str {
+    match SourceKind::of(source) {
+        SourceKind::Flag => "a flag of the command line",
+        SourceKind::Supervisor => "the supervisor",
+        SourceKind::Env => "the environment",
+        SourceKind::Dotenv => "the .env file",
+        SourceKind::File => "the configuration file",
+        SourceKind::PackageJson | SourceKind::Database | SourceKind::Default => "the deployment",
+    }
+}
+
+impl Judge {
+    /// The checks of the write on the stored rows `rows` as they are after it; `previous` is the value that the row of the
+    /// key held before.
+    fn run(&self, rows: &BTreeMap<String, Value>, previous: Option<&Value>) -> Result<Judged, AuthError> {
+        let Judge { config, key, entry, change } = self;
+        if matches!(change, SettingChange::Set(value) if value.to_string().len() > MAX_SETTING_JSON) {
+            let message = format!("the value of {key} has more than {MAX_SETTING_JSON} bytes of JSON");
+            return Err(AuthError::new("invalid_value", 400, message));
+        }
+        let layers = layers_with(config, rows);
+        self.check_deployment(&layers)?;
+        check(config, &entry.section, &layers)
+            .map_err(|_| AuthError::new("invalid_value", 400, format!("the setting {key} does not pass its check")))?;
+
+        let mut before = rows.clone();
+        match previous {
+            Some(value) => before.insert(key.clone(), value.clone()),
+            None => before.remove(key),
+        };
+        let (old, _) = effective(config, &before, key).map_err(|error| storage(&error))?;
+        let (value, source) = effective(config, rows, key).map_err(|error| storage(&error))?;
+        let pending = match entry.applies {
+            Applies::Now => false,
+            Applies::Restart => value != value_in(config, &config.layers, key).map_err(|error| storage(&error))?.0,
+        };
+        let step_up = layers.raw(&config.registry, TOKEN_STEP_UP).and_then(|(raw, _)| token_step_up_of(&raw));
+        let upgrades = match entry.section {
+            CheckSection::Upgrades => Some(UpgradeSettings::resolve(&layers, &config.registry).map_err(|error| storage(&error))?),
+            CheckSection::Api | CheckSection::Backup | CheckSection::Mail | CheckSection::Package(_) => None,
+        };
+        Ok(Judged {
+            old: Some(old).filter(|old| !old.is_null()),
+            source,
+            pending,
+            step_up: step_up.unwrap_or(TokenStepUp::Required),
+            upgrades,
+        })
+    }
+
+    /// Refuses a key that a source above the stored values sets, and an endpoint key while such a source sets a secret of
+    /// its section (C1): else a write could send that secret to a host of the writer.
+    fn check_deployment(&self, layers: &Layers) -> Result<(), AuthError> {
+        let Judge { config, key, entry, .. } = self;
+        let mut bare = layers.clone();
+        bare.stored.clear();
+        if let Some((_, source)) = bare.raw(&config.registry, key)
+            && source != Source::Package
+        {
+            return Err(set_by_deployment(format!("the setting {key} is set by {}", source_words(&source))));
+        }
+        if !entry.endpoint {
+            return Ok(());
+        }
+        let prefix = format!("{}.", entry.section.name());
+        let secret = config
+            .registry
+            .keys()
+            .filter(|spec| spec.place == Place::Secret && spec.key.starts_with(&prefix))
+            .find_map(|spec| layers.secret_source(&config.registry, spec.key).map(|source| (spec.key.to_string(), source)));
+        match secret {
+            Some((secret, source)) => {
+                Err(set_by_deployment(format!("the setting {key} can send the secret {secret}, which is set by {}", source_words(&source))))
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+/// The body of `PUT settings/{key}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Put {
+    value: Value,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// The key of the path `.../settings/{key}`: one segment, decoded.
+fn key_of(path: &str) -> Result<String, Refusal> {
+    path.rsplit_once('/')
+        .and_then(|(_, segment)| percent_decode_str(segment).decode_utf8().ok())
+        .filter(|key| key.len() <= MAX_KEY_BYTES && !key.contains('/'))
+        .map(std::borrow::Cow::into_owned)
+        .ok_or_else(|| invalid("the key of the path is at most 256 bytes with no slash"))
+}
+
+fn refusal(status: u16, code: &'static str, message: &str) -> Refusal {
+    Box::new(ApiError::new(status, code, message).response())
+}
+
+/// `PUT operator/settings/{key} {value, dryRun?}` and `DELETE operator/settings/{key}?dryRun=true|false`.
+pub(super) async fn setting(
+    api: &DataApi,
+    service: &OperatorService,
+    checked: OperatorCaller,
+    route: OpRoute,
+    parts: &Parts,
+    body: &mut Option<Body>,
+    (request_id, logged): (&str, &mut Logged),
+) -> Result<Response, Refusal> {
+    // An org of a shard takes its settings from the supervisor only (I3).
+    if service.supervised {
+        return Err(refusal(409, "settings_supervised", "the supervisor of this server owns its settings"));
+    }
+    let Some(config) = service.config.clone() else { return Err(unavailable()) };
+    let key = key_of(parts.uri.path())?;
+    if config.registry.spec(&key).is_none() {
+        return Err(refusal(404, "unknown_setting", "the server has no setting of this key"));
+    }
+    let not_writable = || refusal(403, "setting_not_writable", "no write of this setting is possible");
+    let Some(entry) = allow_entry(&key, &config.registry) else { return Err(not_writable()) };
+
+    let removes = route == OpRoute::SettingsRemove;
+    let function = if removes { "remove" } else { "set" };
+    let kind = match (entry.secret, removes) {
+        (true, false) => "operator.secrets.set",
+        (true, true) => "operator.secrets.removed",
+        (false, true) => "operator.settings.removed",
+        (false, false) if key == TOKEN_STEP_UP => "operator.settings.api_token_step_up",
+        (false, false) => "operator.settings.set",
+    };
+    let family = if entry.secret { "secrets" } else { "settings" };
+    let Some(call_group) = OperatorGroup::parse(&format!("{family}:{}", entry.section.name())) else {
+        return Err(not_writable());
+    };
+    let need = needs(&key, &entry);
+    let group = GateGroup::Before { need: need.clone(), call_group: call_group.clone(), event: kind, function };
+    let gated = gate::open(api, checked, route, parts, body, group, logged).await?;
+    // The secrets have their own write.
+    if entry.secret {
+        return Err(not_writable());
+    }
+
+    let (change, dry_run) = if removes {
+        let [dry_run] = query_of(&parts.uri, ["dryRun"])?;
+        let dry_run = match dry_run.as_deref() {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(_) => return Err(invalid("dryRun is true or false")),
+        };
+        (SettingChange::Remove, dry_run)
+    } else {
+        let [] = query_of(&parts.uri, [])?;
+        let Put { value, dry_run } =
+            ferrobase_json::from_slice(&gated.bytes).map_err(|_| invalid("the body is {value, dryRun?} with no other key"))?;
+        (SettingChange::Set(value), dry_run)
+    };
+    let applies_at = match entry.applies {
+        Applies::Now => "now",
+        Applies::Restart => "restart",
+    };
+    let sensitive = entry.sensitive;
+    let judge = Arc::new(Judge { config, key: key.clone(), entry, change: change.clone() });
+
+    let (checking, auth) = (judge.clone(), gated.caller.auth.clone());
+    let (previous, judged) = ferrobase_log::spawn_blocking(move || check_now(&checking, &auth))
+        .await
+        .map_err(|error| stopped(&error, request_id))?
+        .map_err(|error| auth_refusal(&error, request_id))?;
+    if dry_run {
+        return Ok(answer(&key, &change, applies_at, &judged, previous.is_some(), true));
+    }
+
+    let need_of_step_up = if key == TOKEN_STEP_UP { StepUpNeed::SessionOnly } else { StepUpNeed::Grantable };
+    let (OperatorCaller { auth, caller, actor, source, place, .. }, _) = gated.step_up(&parts.headers, need_of_step_up, request_id).await?;
+    let write = SettingWrite { key: key.clone(), change: change.clone(), need, call_group, sensitive, kind };
+    let upgrades = service.upgrades.clone();
+    let sets_step_up = key == TOKEN_STEP_UP;
+    // The live values change on the thread of the write: a client that goes away cannot stop it between the two.
+    let (judged, removed) = run_held(place, move || {
+        let seen = Arc::new(OnceLock::new());
+        let found = seen.clone();
+        let check: SettingCheck = Box::new(move |rows, previous| {
+            let judged = judge.run(rows, previous)?;
+            let old = judged.old.clone();
+            // The check runs one time, so the cell is empty.
+            let _ = found.set(judged);
+            Ok(old)
+        });
+        let written = auth.operator_setting_write(&caller, &actor, write, check, &source)?;
+        let judged = Arc::into_inner(seen).and_then(OnceLock::into_inner).ok_or_else(|| AuthError::storage("the write ran no check"))?;
+        if sets_step_up {
+            auth.set_token_step_up(written.order, judged.step_up);
+        }
+        if let (Some(cell), Some(value)) = (upgrades, judged.upgrades.clone()) {
+            send_upgrades(&cell, written.order, value);
+        }
+        Ok((judged, written.removed))
+    })
+    .await
+    .map_err(|error| stopped(&error, request_id))?
+    .map_err(|error: AuthError| auth_refusal(&error, request_id))?;
+    Ok(answer(&key, &change, applies_at, &judged, removed, false))
+}
+
+/// The check of the write on the rows as they are now: the value that the row of the key has, and what the check found.
+fn check_now(judge: &Judge, auth: &Auth) -> Result<(Option<Value>, Judged), AuthError> {
+    let mut rows = auth.operator_setting_rows()?;
+    let previous = match &judge.change {
+        SettingChange::Set(value) => rows.insert(judge.key.clone(), value.clone()),
+        SettingChange::Remove => rows.remove(&judge.key),
+    };
+    let judged = judge.run(&rows, previous.as_ref())?;
+    Ok((previous, judged))
+}
+
+fn answer(key: &str, change: &SettingChange, applies_at: &str, judged: &Judged, removed: bool, dry_run: bool) -> Response {
+    let pending = judged.pending;
+    match change {
+        SettingChange::Set(value) => json_answer(&json!({
+            "key": key, "value": value, "source": SourceKind::Database, "appliesAt": applies_at, "pending": pending,
+            "dryRun": dry_run,
+        })),
+        SettingChange::Remove => json_answer(&json!({
+            "key": key, "removed": removed, "source": judged.source, "appliesAt": applies_at, "pending": pending,
+            "dryRun": dry_run,
+        })),
+    }
+}
 
 /// The body of `PUT mfa`.
 #[derive(Deserialize)]
@@ -54,4 +433,18 @@ pub(super) async fn mfa_set(
         .map_err(|error| stopped(&error, request_id))?
         .map_err(|error| auth_refusal(&error, request_id))?;
     Ok(json_answer(&answer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_live_upgrade_settings_keep_the_value_of_the_later_commit() {
+        let cell = UpgradeWatch::new((0, UpgradeSettings::default()));
+        let on = UpgradeSettings { auto: true, ..UpgradeSettings::default() };
+        send_upgrades(&cell, 2, on.clone());
+        send_upgrades(&cell, 1, UpgradeSettings::default());
+        assert_eq!(*cell.borrow(), (2, on));
+    }
 }

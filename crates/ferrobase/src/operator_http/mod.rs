@@ -33,7 +33,7 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::header::ALLOW;
 use axum::http::{HeaderMap, HeaderValue};
 use axum::response::Response;
-use axum::routing::{any, delete, get};
+use axum::routing::{any, delete, get, put};
 use ferrobase_auth::operator_grants::{GrantReason, OperatorRefusal, STEP_UP_HEADER};
 use ferrobase_auth::{Auth, AuthError};
 use zeroize::Zeroizing;
@@ -46,6 +46,7 @@ use crate::routes_http::refuse;
 pub(crate) use self::access::OperatorCaller;
 pub use self::runs::{MAX_WAITING_POLLS, POLL_WAIT, RunBoard, mark_at_start};
 use self::runs::{invalid, query_of, query_refusal};
+use self::settings_write::UpgradeWatch;
 
 /// The target of the log line of an operator request.
 const TARGET: &str = "ferrobase::operator_api";
@@ -64,13 +65,40 @@ pub struct OperatorService {
     data: Option<PathBuf>,
     /// What the start read of the settings; `None` in `dev`.
     config: Option<Arc<ConfigSnapshot>>,
+    /// The live values of `upgrades.*`; `None` in `dev`.
+    upgrades: Option<Arc<UpgradeWatch>>,
+    /// True in an org of a shard, whose supervisor owns the settings.
+    supervised: bool,
 }
 
 impl OperatorService {
     /// The service on the auth source `auth`.
     #[must_use]
     pub fn new(auth: AuthSource) -> OperatorService {
-        OperatorService { auth, board: RunBoard::new(), poll_wait: POLL_WAIT, max_waiting: MAX_WAITING_POLLS, data: None, config: None }
+        OperatorService {
+            auth,
+            board: RunBoard::new(),
+            poll_wait: POLL_WAIT,
+            max_waiting: MAX_WAITING_POLLS,
+            data: None,
+            config: None,
+            upgrades: None,
+            supervised: false,
+        }
+    }
+
+    /// The service of an org of a shard when `supervised`: it refuses each write of a setting.
+    #[must_use]
+    pub(crate) fn with_supervised(mut self, supervised: bool) -> OperatorService {
+        self.supervised = supervised;
+        self
+    }
+
+    /// The service with the live values of `upgrades.*`, which a write of them sets.
+    #[must_use]
+    pub(crate) fn with_upgrades(mut self, upgrades: Arc<UpgradeWatch>) -> OperatorService {
+        self.upgrades = Some(upgrades);
+        self
     }
 
     /// The service with the settings that the start of the server read.
@@ -132,6 +160,7 @@ pub(crate) fn routes() -> Router<Arc<DataApi>> {
         .route(&at("backups"), get(backups_list).fallback(other_method_get))
         .route(&at("mfa"), get(mfa_read).put(mfa_set).fallback(other_method_mfa))
         .route(&at("settings"), get(settings).fallback(other_method_get))
+        .route(&at("settings/{key}"), put(settings_set).delete(settings_remove).fallback(other_method_setting))
         .route(&at("{*rest}"), any(unknown));
     #[cfg(feature = "test-support")]
     let router = router.merge(test_routes::routes());
@@ -167,6 +196,10 @@ pub(crate) enum OpRoute {
     MfaSet,
     /// `GET settings`.
     SettingsRead,
+    /// `PUT settings/{key}`.
+    SettingsSet,
+    /// `DELETE settings/{key}`.
+    SettingsRemove,
     /// `POST _test/runs` and `POST _test/runs/{id}` (only with `test-support`).
     #[cfg(feature = "test-support")]
     TestRuns,
@@ -222,6 +255,8 @@ impl OpRoute {
             OpRoute::MfaRead => "mfa.read",
             OpRoute::MfaSet => "mfa.set",
             OpRoute::SettingsRead => "settings.read",
+            OpRoute::SettingsSet => "settings.set",
+            OpRoute::SettingsRemove => "settings.remove",
             #[cfg(feature = "test-support")]
             OpRoute::TestRuns => "test.runs",
             #[cfg(feature = "test-support")]
@@ -252,6 +287,8 @@ impl OpRoute {
             #[cfg(feature = "test-support")]
             OpRoute::TestSessionChange => need(false, GroupNeed::Any, None),
             OpRoute::MfaSet => need(false, GroupNeed::Any, Some("operator.mfa.set")),
+            OpRoute::SettingsSet => need(false, GroupNeed::Any, Some("operator.settings.set")),
+            OpRoute::SettingsRemove => need(false, GroupNeed::Any, Some("operator.settings.removed")),
             OpRoute::Unknown | OpRoute::Method(_) => None,
         }
     }
@@ -316,6 +353,18 @@ async fn mfa_set(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo
 
 async fn settings(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
     serve(&api, OpRoute::SettingsRead, peer, request).await
+}
+
+async fn settings_set(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::SettingsSet, peer, request).await
+}
+
+async fn settings_remove(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::SettingsRemove, peer, request).await
+}
+
+async fn other_method_setting(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::Method("PUT, DELETE"), peer, request).await
 }
 
 async fn unknown(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
@@ -384,6 +433,9 @@ async fn answer(
         OpRoute::MfaRead => reads::mfa(checked, request_id).await,
         OpRoute::MfaSet => settings_write::mfa_set(api, checked, parts, body, request_id, logged).await,
         OpRoute::SettingsRead => settings_read::settings(service, checked, request_id).await,
+        OpRoute::SettingsSet | OpRoute::SettingsRemove => {
+            settings_write::setting(api, service, checked, route, parts, body, (request_id, logged)).await
+        }
         #[cfg(feature = "test-support")]
         OpRoute::TestRuns => test_routes::runs(api, service, checked, parts, body, request_id).await,
         #[cfg(feature = "test-support")]

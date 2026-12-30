@@ -48,7 +48,7 @@ pub enum SourceKind {
 }
 
 impl SourceKind {
-    fn of(source: &Source) -> SourceKind {
+    pub(crate) fn of(source: &Source) -> SourceKind {
         match source {
             Source::Flag(_) => SourceKind::Flag,
             Source::Supervisor(_) | Source::Env(_, EnvSource::Supervisor) => SourceKind::Supervisor,

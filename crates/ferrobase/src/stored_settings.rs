@@ -24,7 +24,7 @@ use crate::{
 
 /// The key of the step-up of API tokens. An ignored stored value of it gives [`TokenStepUp::Required`], never a lower
 /// layer.
-const TOKEN_STEP_UP: &str = "api.tokenStepUp";
+pub(crate) const TOKEN_STEP_UP: &str = "api.tokenStepUp";
 
 /// When a written value is in use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +51,8 @@ pub enum CheckSection {
 }
 
 impl CheckSection {
-    fn name(&self) -> String {
+    /// The name of the section, as the operator groups have it.
+    pub(crate) fn name(&self) -> String {
         match self {
             CheckSection::Api => "api".into(),
             CheckSection::Upgrades => "upgrades".into(),
@@ -202,7 +203,7 @@ pub fn raw_of(value: &Value) -> Raw {
     }
 }
 
-fn token_step_up_of(raw: &Raw) -> Option<TokenStepUp> {
+pub(crate) fn token_step_up_of(raw: &Raw) -> Option<TokenStepUp> {
     match raw {
         Raw::Texts(texts) if texts.len() == 1 => TokenStepUp::parse(&texts[0]),
         Raw::Json(Value::String(text)) => TokenStepUp::parse(text),

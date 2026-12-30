@@ -4,9 +4,8 @@
 //! value: it gives them as a [`SettingCheck`], which runs inside the write transaction.
 use std::{collections::BTreeMap, sync::atomic::Ordering};
 
-use ferrobase_data::WriteError;
 use ferrobase_sync::auth::SessionKind;
-use rusqlite::{Transaction, params};
+use rusqlite::{Connection, params};
 use serde_json::Value;
 
 use crate::{
@@ -100,9 +99,10 @@ pub struct SettingWrite {
     pub kind: &'static str,
 }
 
-/// The checks of the binary. It takes the stored config rows as they are after the change, and gives the value that was
-/// in use before the write, or a refusal. It runs inside the write transaction, so it reads no database.
-pub type SettingCheck = Box<dyn FnOnce(&BTreeMap<String, Value>) -> Result<Option<Value>, AuthError> + Send>;
+/// The checks of the binary. It takes the stored config rows as they are after the change and the value that the row of
+/// the key held before (`None` for no row), and gives the value that was in use before the write, or a refusal. It runs
+/// inside the write transaction, so it reads no database.
+pub type SettingCheck = Box<dyn FnOnce(&BTreeMap<String, Value>, Option<&Value>) -> Result<Option<Value>, AuthError> + Send>;
 
 /// What a write did.
 #[derive(Debug, Clone, PartialEq)]
@@ -173,11 +173,11 @@ impl Auth {
             require(&write.need, &actor, caller_kind, &groups_of(&settings.operator_permissions, &actor))
                 .map_err(|error| kept.refuse(error))?;
             let mut rows = config_rows(tx)?;
-            match &write.change {
+            let previous = match &write.change {
                 SettingChange::Set(value) => rows.insert(write.key.clone(), value.clone()),
                 SettingChange::Remove => rows.remove(&write.key),
             };
-            let old = check(&rows).map_err(|error| kept.refuse(error))?;
+            let old = check(&rows, previous.as_ref()).map_err(|error| kept.refuse(error))?;
             let removed = match &write.change {
                 SettingChange::Set(value) => {
                     let user = match &actor {
@@ -218,6 +218,15 @@ impl Auth {
                 Err(error)
             }
         }
+    }
+
+    /// The stored config rows as they are now: the check of a change before its write, such as a dry run.
+    ///
+    /// # Errors
+    ///
+    /// `storage`.
+    pub fn operator_setting_rows(&self) -> AuthResult<BTreeMap<String, Value>> {
+        self.db.auth_read(config_rows).map_err(|error| AuthError::storage(format!("the stored settings cannot be read: {error}")))
     }
 
     /// The live value of `api.tokenStepUp`: the step-up check of each operator change reads it.
@@ -269,8 +278,8 @@ impl Auth {
 
 /// The stored config rows: the rows of `_settings` whose key has a `.`. A row whose text is not JSON is left out, as at
 /// the start, so that it cannot stop the write that replaces or removes it.
-fn config_rows(tx: &Transaction<'_>) -> Result<BTreeMap<String, Value>, WriteError> {
-    let mut statement = tx.prepare("SELECT key, value FROM _settings WHERE instr(key, '.') > 0")?;
+fn config_rows(conn: &Connection) -> rusqlite::Result<BTreeMap<String, Value>> {
+    let mut statement = conn.prepare("SELECT key, value FROM _settings WHERE instr(key, '.') > 0")?;
     let mut read = statement.query([])?;
     let mut rows = BTreeMap::new();
     while let Some(row) = read.next()? {

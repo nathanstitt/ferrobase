@@ -3,6 +3,9 @@
 //!
 //! Test rules: no sleep, no poll, no time bound, no fixed port. `HANG_GUARD` is a failure path only.
 use std::collections::BTreeSet;
+use std::io::{BufRead as _, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
 use std::time::Duration;
 
 use ferrobase::{AuthServe, Embedding, Instance, InstanceSpec, Settings};
@@ -11,10 +14,11 @@ use ferrobase_js::EngineCounts;
 use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
 
-use crate::common;
 use crate::common::in_process::{backup_in, convert_service, org_layers, prebuilt_of};
 use crate::common::operator_scene::{OperatorScene, code, refusal};
 use crate::common::shard::example_copy_with_no_js_listener;
+use crate::common::{self, serve_command, start_command};
+use crate::remote_support::{RemoteApp, email_of, remote_app_copy, request, scoped_token_on};
 
 /// `owner` holds `mfa`; `member` holds `backups` only.
 const PERMISSIONS: &str = r#"{"owner": ["mfa"], "member": ["backups"]}"#;
@@ -126,8 +130,9 @@ async fn a_change_of_a_superuser_session_is_session_only_for_a_token() {
     assert_eq!((answer.0, &answer.2), (200, &json!({"proof": "session"})));
 }
 
-/// `PUT mfa` in an org of a shard whose supervisor env file is `env`: the answers of a dry run and of the write.
-async fn shard_put_mfa(env: &str) -> [(u16, Value); 2] {
+/// Each of `requests` (method, path below `operator/`, body) of a superuser in an org of a shard whose supervisor env
+/// file is `env`.
+async fn shard_requests(env: &str, requests: &[(&str, &str, Option<Value>)]) -> Vec<(u16, Value)> {
     let app = example_copy_with_no_js_listener();
     let prebuilt = prebuilt_of(app.path());
     let (data, supervisor) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
@@ -152,13 +157,14 @@ async fn shard_put_mfa(env: &str) -> [(u16, Value); 2] {
     common::auth_json(data.path(), &["set-superuser", "--user", "shardroot@example.test", "--on"], "");
 
     let mut answers = Vec::new();
-    for body in [json!({"requireMfa": false, "dryRun": true}), json!({"requireMfa": false})] {
+    for (method, path, body) in requests {
+        let body = body.as_ref().map_or_else(axum::body::Body::empty, |body| axum::body::Body::from(body.to_string()));
         let mut request = axum::http::Request::builder()
-            .method("PUT")
-            .uri("/api/ferrobase/v1/operator/mfa")
+            .method(*method)
+            .uri(format!("/api/ferrobase/v1/operator/{path}"))
             .header("authorization", format!("Bearer {access}"))
             .header("content-type", "application/json")
-            .body(axum::body::Body::from(body.to_string()))
+            .body(body)
             .expect("a request");
         let peer: std::net::SocketAddr = "127.0.0.1:5000".parse().expect("an address");
         request.extensions_mut().insert(axum::extract::ConnectInfo(peer));
@@ -172,7 +178,14 @@ async fn shard_put_mfa(env: &str) -> [(u16, Value); 2] {
     }
     let closed = tokio::time::timeout(HANG_GUARD, instance.close(1001)).await.expect("the close ends");
     assert!(closed.is_ok(), "{closed:?}");
-    answers.try_into().expect("two answers")
+    answers
+}
+
+/// `PUT mfa` in an org of a shard: the answers of a dry run and of the write.
+async fn shard_put_mfa(env: &str) -> [(u16, Value); 2] {
+    let dry = ("PUT", "mfa", Some(json!({"requireMfa": false, "dryRun": true})));
+    let write = ("PUT", "mfa", Some(json!({"requireMfa": false})));
+    shard_requests(env, &[dry, write]).await.try_into().expect("two answers")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -183,4 +196,425 @@ async fn the_mfa_write_of_a_shard_org_keeps_its_rule() {
     let [dry, written] = shard_put_mfa("").await;
     assert_eq!(dry, (200, json!({"requireMfa": false, "dryRun": true})));
     assert_eq!(written, (200, json!({"requireMfa": false, "dryRun": false})));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_org_of_a_shard_refuses_each_settings_write() {
+    let value = |value: Value| Some(json!({ "value": value }));
+    let requests = [
+        ("PUT", "settings/backup.keep", value(json!(9))),
+        ("PUT", "settings/upgrades.auto", value(json!("on"))),
+        ("PUT", "settings/api.tokenStepUp", Some(json!({"value": "off", "dryRun": true}))),
+        ("DELETE", "settings/backup.keep", None),
+        ("DELETE", "settings/upgrades.auto?dryRun=true", None),
+        ("PUT", "settings/nope.key", value(json!(1))),
+    ];
+    for ((method, path, _), (status, body)) in requests.iter().zip(shard_requests("", &requests).await) {
+        assert_eq!((status, code(&body)), (409, "settings_supervised"), "{method} {path}: {body}");
+    }
+}
+
+// The writes of the stored settings, on a real `serve`.
+
+/// The roles of the settings scene: each holds the groups of its name below.
+const ROLES: &str = "auth.roles=owner,member,viewer,mailer,mailadmin,upgrader,packer,pkgread,pkgsecret,apirole";
+const SETTING_PERMISSIONS: &str = concat!(
+    r#"operator.permissions={"member":["settings:backup"],"viewer":["backups"],"mailer":["settings:mail"],"#,
+    r#""mailadmin":["settings:mail","secrets:mail"],"upgrader":["settings:upgrades"],"#,
+    r#""packer":["settings:upgrades","packages"],"pkgread":["settings:pkg.withkeys"],"#,
+    r#""pkgsecret":["settings:pkg.withkeys","secrets:pkg.withkeys"],"apirole":["settings:api"]}"#
+);
+
+/// What a settings scene sets on its `serve`, beside the roles and the permissions.
+#[derive(Default, Clone)]
+struct Scene<'a> {
+    args: &'a [&'a str],
+    env: &'a [(&'a str, &'a str)],
+    dotenv: Option<&'a str>,
+    file: Option<&'a str>,
+}
+
+fn private_file(path: &Path, text: &str) {
+    std::fs::write(path, text).expect("a write");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("the mode");
+}
+
+fn start_server(app: &Path, data: &Path, scene: &Scene<'_>) -> common::Server {
+    let mut command = serve_command(app, data);
+    command.args(["--set", ROLES, "--set", SETTING_PERMISSIONS]).args(scene.args);
+    command.envs(scene.env.iter().copied());
+    start_command(&mut command)
+}
+
+fn serve_scene(scene: Scene<'_>) -> RemoteApp {
+    let app = remote_app_copy();
+    let data = ferrobase_testlog::private_tempdir();
+    if let Some(text) = scene.dotenv {
+        private_file(&data.path().join(".env"), text);
+    }
+    if let Some(text) = scene.file {
+        private_file(&data.path().join("ferrobase.toml"), text);
+    }
+    let withkeys = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ops/withkeys");
+    common::copy_dir(&withkeys, &app.path().join("packages/withkeys"));
+    let server = start_server(app.path(), data.path(), &scene);
+    RemoteApp { app, data, server }
+}
+
+/// The session token of a new user of `role`.
+fn of_role(app: &RemoteApp, role: &str) -> String {
+    let name = format!("set{role}");
+    app.user(&name);
+    common::auth_json(app.data.path(), &["set-role", "--user", &email_of(&name), "--role", role], "");
+    app.sign_in(&name).access
+}
+
+fn root(app: &RemoteApp) -> String {
+    let email = app.user("setroot");
+    common::auth_json(app.data.path(), &["set-superuser", "--user", &email, "--on"], "");
+    app.sign_in("setroot").access
+}
+
+fn database(data: &Path) -> rusqlite::Connection {
+    ferrobase_data::connection::open_with_flags(data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .expect("the database")
+}
+
+/// Makes the step-up proof of each session old.
+fn stale(app: &RemoteApp) {
+    database(app.data.path()).execute("UPDATE _sessions SET proved_at = 0", []).expect("the old proof");
+}
+
+/// The stored value text of `key`.
+fn stored(app: &RemoteApp, key: &str) -> Option<String> {
+    database(app.data.path())
+        .prepare("SELECT value FROM _settings WHERE key = ?1")
+        .expect("a statement")
+        .query_map([key], |row| row.get::<_, String>(0))
+        .expect("the row")
+        .next()
+        .map(|value| value.expect("a text"))
+}
+
+/// The operator events of `kind_prefix`, in their order: the kind and the detail.
+fn operator_events(app: &RemoteApp, kind_prefix: &str) -> Vec<(String, Value)> {
+    let conn = database(app.data.path());
+    let mut statement = conn.prepare("SELECT event, detail FROM _auth_events ORDER BY id").expect("a statement");
+    let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).expect("the events");
+    rows.map(|row| row.expect("a row"))
+        .filter(|(event, _)| event.starts_with(kind_prefix))
+        .map(|(event, detail)| (event, serde_json::from_str(&detail).expect("JSON")))
+        .collect()
+}
+
+fn send(app: &RemoteApp, method: &str, path: &str, bearer: &str, body: Option<&Value>) -> (u16, Value) {
+    request(app.url(), method, &format!("/api/ferrobase/v1/operator/{path}"), Some(bearer), body)
+}
+
+fn put(app: &RemoteApp, bearer: &str, key: &str, value: Value) -> (u16, Value) {
+    send(app, "PUT", &format!("settings/{key}"), bearer, Some(&json!({ "value": value })))
+}
+
+fn delete(app: &RemoteApp, bearer: &str, key: &str) -> (u16, Value) {
+    send(app, "DELETE", &format!("settings/{key}"), bearer, None)
+}
+
+fn answer_code(answer: &(u16, Value)) -> (u16, &str) {
+    (answer.0, code(&answer.1))
+}
+
+/// `PUT` with a grant of the step-up header.
+fn put_with_grant(app: &RemoteApp, bearer: &str, grant: &str, key: &str, value: Value) -> (u16, Value) {
+    let url = format!("{}/api/ferrobase/v1/operator/settings/{key}", app.url());
+    let sent = ureq::put(&url)
+        .set("Authorization", &format!("Bearer {bearer}"))
+        .set("x-ferrobase-step-up", grant)
+        .set("Content-Type", "application/json")
+        .send_string(&json!({ "value": value }).to_string());
+    let response = match sent {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+        Err(error) => panic!("PUT {key}: {error}"),
+    };
+    let status = response.status();
+    let body = serde_json::from_str(&response.into_string().expect("a body")).expect("JSON");
+    (status, body)
+}
+
+fn grant(app: &RemoteApp, session: &str, group: &str, function: &str) -> String {
+    let body = json!({"group": group, "fn": function});
+    let (status, answer) = send(app, "POST", "grants", session, Some(&body));
+    assert_eq!(status, 201, "{answer}");
+    answer["grant"].as_str().expect("a grant").to_string()
+}
+
+#[test]
+fn a_superuser_session_writes_and_removes_a_restart_key() {
+    let app = serve_scene(Scene::default());
+    let root = root(&app);
+    let written = json!({"key": "backup.keep", "value": 9, "source": "database", "appliesAt": "restart", "pending": true,
+        "dryRun": false});
+    assert_eq!(put(&app, &root, "backup.keep", json!(9)), (200, written));
+    assert_eq!(stored(&app, "backup.keep").as_deref(), Some("9"));
+    let removed = json!({"key": "backup.keep", "removed": true, "source": "default", "appliesAt": "restart",
+        "pending": false, "dryRun": false});
+    assert_eq!(delete(&app, &root, "backup.keep"), (200, removed));
+    assert_eq!(stored(&app, "backup.keep"), None);
+    let events = operator_events(&app, "operator.settings.");
+    let set = json!({"group": "settings:backup", "fn": "set", "outcome": "ok", "key": "backup.keep", "value": 9, "old": 7});
+    let remove = json!({"group": "settings:backup", "fn": "remove", "outcome": "ok", "key": "backup.keep", "old": 9});
+    assert_eq!(events, [("operator.settings.set".to_string(), set), ("operator.settings.removed".to_string(), remove)]);
+}
+
+#[test]
+fn a_dry_run_writes_nothing_and_needs_no_step_up() {
+    let app = serve_scene(Scene::default());
+    let root = root(&app);
+    assert_eq!(put(&app, &root, "backup.keep", json!(4)).0, 200);
+    stale(&app);
+    let body = json!({"value": 9, "dryRun": true});
+    let dry = json!({"key": "backup.keep", "value": 9, "source": "database", "appliesAt": "restart", "pending": true,
+        "dryRun": true});
+    assert_eq!(send(&app, "PUT", "settings/backup.keep", &root, Some(&body)), (200, dry));
+    let dry = json!({"key": "backup.keep", "removed": true, "source": "default", "appliesAt": "restart", "pending": false,
+        "dryRun": true});
+    assert_eq!(send(&app, "DELETE", "settings/backup.keep?dryRun=true", &root, None), (200, dry));
+    assert_eq!(stored(&app, "backup.keep").as_deref(), Some("4"));
+    assert_eq!(operator_events(&app, "operator.settings.").len(), 1, "a dry run writes no event");
+}
+
+#[test]
+fn a_write_needs_step_up() {
+    let app = serve_scene(Scene::default());
+    let root = root(&app);
+    stale(&app);
+    for answer in [put(&app, &root, "backup.keep", json!(9)), delete(&app, &root, "backup.keep")] {
+        assert_eq!(answer_code(&answer), (403, "reauth_required"), "{}", answer.1);
+        assert_eq!(answer.1["error"]["reason"], Value::Null, "{}", answer.1);
+    }
+    assert_eq!(stored(&app, "backup.keep"), None);
+}
+
+#[test]
+fn a_deployment_value_refuses_and_the_twin_writes() {
+    let sources = [
+        (Scene { args: &["--set", "backup.keep=3"], ..Scene::default() }, "a flag"),
+        (Scene { env: &[("FERROBASE_BACKUP_KEEP", "3")], ..Scene::default() }, "the environment"),
+        (Scene { dotenv: Some("FERROBASE_BACKUP_KEEP=3\n"), ..Scene::default() }, "the .env file"),
+        (Scene { file: Some("[backup]\nkeep = 3\n"), ..Scene::default() }, "the configuration file"),
+    ];
+    for (scene, kind) in sources {
+        let app = serve_scene(scene);
+        let root = root(&app);
+        for answer in [put(&app, &root, "backup.keep", json!(9)), delete(&app, &root, "backup.keep")] {
+            assert_eq!(answer_code(&answer), (409, "set_by_deployment"), "{kind}: {}", answer.1);
+            let message = answer.1["error"]["message"].as_str().expect("a message");
+            assert!(message.contains("backup.keep") && message.contains(kind) && !message.contains('3'), "{message}");
+        }
+        assert_eq!(stored(&app, "backup.keep"), None);
+    }
+    let app = serve_scene(Scene::default());
+    let root = root(&app);
+    assert_eq!(put(&app, &root, "backup.keep", json!(9)).0, 200);
+    assert_eq!(delete(&app, &root, "backup.keep").0, 200);
+}
+
+#[test]
+fn the_token_step_up_is_a_superuser_session_write() {
+    let app = serve_scene(Scene::default());
+    let root = root(&app);
+    let token = scoped_token_on(app.url(), app.data.path(), "setroot", &["read", "admin"]);
+    let before = put(&app, &token, "backup.keep", json!(8));
+    assert_eq!((answer_code(&before), &before.1["error"]["reason"]), ((403, "reauth_required"), &json!("grant_missing")));
+
+    let granted = grant(&app, &root, "settings:api", "set");
+    for answer in
+        [put(&app, &token, "api.tokenStepUp", json!("off")), put_with_grant(&app, &token, &granted, "api.tokenStepUp", json!("off"))]
+    {
+        assert_eq!((answer_code(&answer), &answer.1["error"]["reason"]), ((403, "reauth_required"), &json!("session_only")));
+    }
+    let answer = put(&app, &of_role(&app, "apirole"), "api.tokenStepUp", json!("off"));
+    assert_eq!(answer_code(&answer), (403, "forbidden"), "{}", answer.1);
+
+    let written = json!({"key": "api.tokenStepUp", "value": "off", "source": "database", "appliesAt": "now",
+        "pending": false, "dryRun": false});
+    assert_eq!(put(&app, &root, "api.tokenStepUp", json!("off")), (200, written));
+    let ok: Vec<(String, Value)> =
+        operator_events(&app, "operator.settings.api_token_step_up").into_iter().filter(|(_, detail)| detail["outcome"] == "ok").collect();
+    let detail = json!({"group": "settings:api", "fn": "set", "outcome": "ok", "key": "api.tokenStepUp", "old": "required",
+        "new": "off"});
+    assert_eq!(ok, [("operator.settings.api_token_step_up".to_string(), detail)]);
+    // Live: the token needs no grant now, and still cannot change the setting of the step-up.
+    assert_eq!(put(&app, &token, "backup.keep", json!(8)).0, 200);
+    let answer = put(&app, &token, "api.tokenStepUp", json!("required"));
+    assert_eq!((answer_code(&answer), &answer.1["error"]["reason"]), ((403, "reauth_required"), &json!("session_only")));
+
+    let removed = json!({"key": "api.tokenStepUp", "removed": true, "source": "default", "appliesAt": "now",
+        "pending": false, "dryRun": false});
+    assert_eq!(delete(&app, &root, "api.tokenStepUp"), (200, removed));
+    let answer = put(&app, &token, "backup.keep", json!(6));
+    assert_eq!(answer_code(&answer), (403, "reauth_required"), "the removal is live: {}", answer.1);
+}
+
+#[test]
+fn an_endpoint_key_needs_the_secret_group_and_no_env_secret() {
+    let env: &[(&str, &str)] = &[("FERROBASE_MAIL_SMTP_PASSWORD", "from-env"), ("FERROBASE_PKG_WITHKEYS_API_KEY", "from-env")];
+    let app = serve_scene(Scene { env, ..Scene::default() });
+    let (mailer, root) = (of_role(&app, "mailer"), root(&app));
+    let answer = put(&app, &mailer, "mail.smtp.host", json!("localhost"));
+    assert_eq!(answer_code(&answer), (403, "forbidden"), "{}", answer.1);
+    assert_eq!(put(&app, &mailer, "mail.from", json!("app@example.test")).0, 200);
+    for answer in [
+        put(&app, &root, "mail.smtp.host", json!("localhost")),
+        delete(&app, &root, "mail.smtp.host"),
+        put(&app, &root, "pkg.withkeys.color", json!("red")),
+    ] {
+        assert_eq!(answer_code(&answer), (409, "set_by_deployment"), "{}", answer.1);
+        assert!(!answer.1.to_string().contains("from-env"), "{}", answer.1);
+    }
+
+    let app = serve_scene(Scene::default());
+    let answer = put(&app, &of_role(&app, "mailer"), "mail.smtp.host", json!("localhost"));
+    assert_eq!(answer_code(&answer), (403, "forbidden"), "{}", answer.1);
+    assert_eq!(put(&app, &of_role(&app, "mailadmin"), "mail.smtp.host", json!("localhost")).0, 200);
+    let answer = put(&app, &of_role(&app, "pkgread"), "pkg.withkeys.color", json!("red"));
+    assert_eq!(answer_code(&answer), (403, "forbidden"), "{}", answer.1);
+    let answer = put(&app, &of_role(&app, "pkgsecret"), "pkg.withkeys.color", json!("red"));
+    assert_eq!((answer.0, &answer.1["appliesAt"]), (200, &json!("restart")), "{}", answer.1);
+}
+
+#[test]
+fn an_upgrades_key_needs_the_packages_group_and_applies_now() {
+    let app = serve_scene(Scene::default());
+    let answer = put(&app, &of_role(&app, "upgrader"), "upgrades.window", json!("01:00-02:00"));
+    assert_eq!(answer_code(&answer), (403, "forbidden"), "{}", answer.1);
+    let written = json!({"key": "upgrades.window", "value": "01:00-02:00", "source": "database", "appliesAt": "now",
+        "pending": false, "dryRun": false});
+    assert_eq!(put(&app, &of_role(&app, "packer"), "upgrades.window", json!("01:00-02:00")), (200, written));
+}
+
+#[test]
+fn the_refusals_come_in_their_order() {
+    let app = serve_scene(Scene::default());
+    let root = root(&app);
+    let answer = put(&app, &root, "nope.key", json!(1));
+    assert_eq!(answer_code(&answer), (404, "unknown_setting"), "{}", answer.1);
+    for key in ["operator.permissions", "upgrades.resultJob", "packages.npmTokens", "backup.dir"] {
+        for answer in [put(&app, &root, key, json!("x")), delete(&app, &root, key)] {
+            assert_eq!(answer_code(&answer), (403, "setting_not_writable"), "{key}: {}", answer.1);
+        }
+    }
+    for key in [format!("pkg.{}", "a".repeat(300)), "a%2Fb".to_string()] {
+        let answer = put(&app, &root, &key, json!(1));
+        assert_eq!(answer_code(&answer), (400, "invalid_request"), "{}", answer.1);
+    }
+
+    // The group is checked before the body: this body never ends.
+    let viewer = of_role(&app, "viewer");
+    let address = app.url().strip_prefix("http://").expect("a plain url");
+    let mut stream = std::net::TcpStream::connect(address).expect("a connection");
+    stream.set_read_timeout(Some(HANG_GUARD)).expect("the guard");
+    let head = format!(
+        "PUT /api/ferrobase/v1/operator/settings/backup.keep HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {viewer}\r\n\
+         Content-Type: application/json\r\nContent-Length: 100\r\n\r\n{{"
+    );
+    stream.write_all(head.as_bytes()).expect("the head");
+    let mut line = String::new();
+    std::io::BufReader::new(stream).read_line(&mut line).expect("a status line before the guard");
+    assert!(line.starts_with("HTTP/1.1 403 "), "{line}");
+}
+
+#[test]
+fn a_value_that_fails_its_check_is_invalid_value() {
+    let app = serve_scene(Scene::default());
+    let root = root(&app);
+    assert_eq!(put(&app, &root, "backup.schedule", json!("0 3 * * *")).0, 200);
+    for (key, value) in [
+        ("backup.keep", json!("x")),
+        ("mail.smtp.port", json!(0)),
+        ("upgrades.window", json!("03:00-03:00")),
+        ("backup.target", json!("s3")),
+        ("backup.s3.prefix", json!("x".repeat(17 * 1024))),
+    ] {
+        for dry in [true, false] {
+            let body = json!({"value": value, "dryRun": dry});
+            let answer = send(&app, "PUT", &format!("settings/{key}"), &root, Some(&body));
+            assert_eq!(answer_code(&answer), (400, "invalid_value"), "{key} {dry}: {}", answer.1);
+            assert!(answer.1["error"]["message"].as_str().is_some_and(|message| message.contains(key)), "{}", answer.1);
+        }
+        assert_eq!(stored(&app, key), None, "{key}");
+    }
+    let fixed = "the body is {value, dryRun?} with no other key";
+    for body in [Some(json!({"value": 1, "extra": 1})), Some(json!({})), None] {
+        let answer = send(&app, "PUT", "settings/backup.keep", &root, body.as_ref());
+        assert_eq!(answer_code(&answer), (400, "invalid_request"), "{}", answer.1);
+        assert_eq!(answer.1["error"]["message"], fixed, "{}", answer.1);
+    }
+    for (method, path) in [("PUT", "settings/backup.keep?x=1"), ("DELETE", "settings/backup.keep?x=1")] {
+        let answer = send(&app, method, path, &root, Some(&json!({"value": 1})));
+        assert_eq!(answer_code(&answer), (400, "invalid_request"), "{method}: {}", answer.1);
+    }
+    let answer = send(&app, "DELETE", "settings/backup.keep?dryRun=yes", &root, None);
+    assert_eq!(answer_code(&answer), (400, "invalid_request"), "{}", answer.1);
+}
+
+#[test]
+fn two_writes_of_one_key_serialize() {
+    let app = serve_scene(Scene::default());
+    let root = root(&app);
+    let (first, second) = ("01:00-02:00", "03:00-04:00");
+    std::thread::scope(|scope| {
+        let writes = [first, second].map(|window| {
+            let (app, root) = (&app, &root);
+            ferrobase_log::spawn_scoped(scope, move || put(app, root, "upgrades.window", json!(window)))
+        });
+        for write in writes {
+            let answer = write.join().expect("a write");
+            assert_eq!(answer.0, 200, "{}", answer.1);
+        }
+    });
+    let events = operator_events(&app, "operator.settings.set");
+    assert_eq!(events.len(), 2, "{events:?}");
+    let (earlier, later) = (&events[0].1, &events[1].1);
+    assert_eq!(earlier["old"], json!("03:00-05:00"), "{events:?}");
+    assert_eq!(later["old"], earlier["value"], "{events:?}");
+    assert_eq!(stored(&app, "upgrades.window"), Some(later["value"].to_string()));
+}
+
+#[test]
+fn a_written_value_never_stops_the_next_start() {
+    let app = serve_scene(Scene::default());
+    let session = root(&app);
+    let answer = put(&app, &session, "mail.transport", json!("smtp"));
+    assert_eq!(answer_code(&answer), (400, "invalid_value"), "no host yet: {}", answer.1);
+    for (key, value) in [("mail.from", "app@example.test"), ("mail.smtp.host", "localhost"), ("mail.transport", "smtp")] {
+        let answer = put(&app, &session, key, json!(value));
+        assert_eq!(answer.0, 200, "{key}: {}", answer.1);
+    }
+    let answer = delete(&app, &session, "mail.smtp.host");
+    assert_eq!(answer_code(&answer), (400, "invalid_value"), "a remove is checked too: {}", answer.1);
+
+    let RemoteApp { app: dir, data, server } = app;
+    drop(server);
+    let server = start_server(dir.path(), data.path(), &Scene::default());
+    let app = RemoteApp { app: dir, data, server };
+    let (status, body) = send(&app, "GET", "settings", &root(&app), None);
+    assert_eq!(status, 200, "{body}");
+    let keys = body["keys"].as_array().expect("keys");
+    for key in ["mail.from", "mail.smtp.host", "mail.transport"] {
+        let row = keys.iter().find(|row| row["key"] == key).expect("the key");
+        assert_eq!(row["source"], "database", "{row}");
+    }
+}
+
+#[test]
+fn a_token_with_a_grant_writes_a_key() {
+    let app = serve_scene(Scene::default());
+    let session = root(&app);
+    let token = scoped_token_on(app.url(), app.data.path(), "setroot", &["read", "admin"]);
+    let other = grant(&app, &session, "settings:backup", "remove");
+    let answer = put_with_grant(&app, &token, &other, "backup.keep", json!(9));
+    assert_eq!((answer_code(&answer), &answer.1["error"]["reason"]), ((403, "reauth_required"), &json!("grant_other_scope")));
+    let set = grant(&app, &session, "settings:backup", "set");
+    let answer = put_with_grant(&app, &token, &set, "backup.keep", json!(9));
+    assert_eq!(answer.0, 200, "{}", answer.1);
 }
