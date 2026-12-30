@@ -20,6 +20,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 use crate::{
     AuthError, AuthResult,
     events::{EventFields, Source, record_in},
+    generations::{self, Anchor, Generations, LateSlot, Step, Windows},
     http::address::{limit_key, stored},
     mfa, names, package_sessions,
     password::{QueueKeys, Verified},
@@ -48,7 +49,7 @@ pub enum Channel {
 }
 
 impl Channel {
-    /// The replays of the previous token that the grace time allows for this channel. One more is reuse.
+    /// The replays of the previous token that each window allows for this channel. One more makes a new pair (G114).
     #[must_use]
     pub const fn grace_replays(self) -> i64 {
         match self {
@@ -394,6 +395,10 @@ fn invalid_refresh() -> AuthError {
     AuthError::new("invalid_refresh", 401, "the refresh token is unknown, reused, or of an ended session")
 }
 
+fn refresh_superseded() -> AuthError {
+    AuthError::new("refresh_superseded", 409, "a newer refresh token replaced this one: use the stored token")
+}
+
 pub(crate) fn invalid_credentials() -> AuthError {
     AuthError::new("invalid_credentials", 401, "the name or the password is wrong")
 }
@@ -534,7 +539,8 @@ fn named_in(token: &str) -> Option<(&str, i64, &str)> {
 /// The table of the sessions: the associated data of a sealed grace pair, with the session id.
 const SESSIONS: &str = "_sessions";
 
-/// The pair of tokens of the last rotation of a session, kept sealed for the grace time (review 9, item 2).
+/// The pair of tokens of the latest rotation or reissue of a session, kept sealed for the grace time (review 9,
+/// item 2).
 #[derive(Serialize, Deserialize)]
 struct GracePair {
     #[serde(rename = "r")]
@@ -557,7 +563,103 @@ enum Refreshed {
     /// The session answer.
     Live(Box<SessionAnswer>),
     /// The token is refused; the sessions that the refusal ended.
-    Refused { error: AuthError, ended: Ended },
+    Refused { refused: RefreshRefused, ended: Ended },
+}
+
+/// A refused refresh, and what the route does with it.
+#[derive(Debug)]
+pub struct RefreshRefused {
+    /// The error of the answer.
+    pub error: AuthError,
+    /// The route keeps the refresh cookie: it names an ended session, and the jar can hold the cookie of a newer
+    /// sign-in (G114 R18).
+    pub keep_cookie: bool,
+    /// The refusal counts in the throttle class T (G114 M3).
+    pub counts: bool,
+}
+
+/// A refusal with no special case: the cookie is cleared for `invalid_refresh`, and `invalid_refresh` counts.
+impl From<AuthError> for RefreshRefused {
+    fn from(error: AuthError) -> Self {
+        let counts = error.code == "invalid_refresh";
+        Self { error, keep_cookie: false, counts }
+    }
+}
+
+/// The columns of a session row that a refresh reads.
+struct RefreshRow {
+    user: String,
+    kind: String,
+    mfa: bool,
+    proved_at: i64,
+    last_used_at: i64,
+    expires_at: i64,
+    ended: bool,
+    /// The token is the current one, by its hash.
+    current: bool,
+    /// The token is the anchor, by its hash.
+    previous: bool,
+    family_key: Option<Vec<u8>>,
+    package: Option<String>,
+    reason: Option<String>,
+    generations: Generations,
+}
+
+fn refresh_row(tx: &Transaction<'_>, id: &str, hash: &[u8; 32]) -> Result<Option<RefreshRow>, WriteError> {
+    let sql = "SELECT user, kind, mfa_at IS NOT NULL AS mfa, proved_at, last_used_at, expires_at, ended_at IS NOT NULL AS ended, \
+               refresh_hash IS ?2 AS current, prev_hash IS ?2 AS previous, family_key, package, reason, generation, \
+               high_generation, anchor_generation, anchor_low, rotated_at, prev_until, grace_pair, grace_replays, reissues, \
+               late1_generation, late1_until, late1_seen, late2_generation, late2_until, late2_seen \
+               FROM _sessions WHERE id = ?1";
+    type Columns = (RefreshRow, Option<i64>, Option<i64>, Option<i64>);
+    let found: Option<Columns> = tx
+        .query_row(sql, params![id, hash.as_slice()], |row| {
+            let late = |generation, until, seen| -> rusqlite::Result<LateSlot> {
+                Ok(LateSlot { generation: row.get(generation)?, until: row.get(until)?, seen: row.get(seen)? })
+            };
+            let generations = Generations {
+                current: row.get("generation")?,
+                high: row.get("high_generation")?,
+                anchor: None,
+                prev_until: row.get("prev_until")?,
+                grace_pair: row.get("grace_pair")?,
+                grace_replays: row.get("grace_replays")?,
+                reissues: row.get("reissues")?,
+                late: [late("late1_generation", "late1_until", "late1_seen")?, late("late2_generation", "late2_until", "late2_seen")?],
+            };
+            let found = RefreshRow {
+                user: row.get("user")?,
+                kind: row.get("kind")?,
+                mfa: row.get("mfa")?,
+                proved_at: row.get("proved_at")?,
+                last_used_at: row.get("last_used_at")?,
+                expires_at: row.get("expires_at")?,
+                ended: row.get("ended")?,
+                current: row.get("current")?,
+                previous: row.get("previous")?,
+                family_key: row.get("family_key")?,
+                package: row.get("package")?,
+                reason: row.get("reason")?,
+                generations,
+            };
+            Ok((found, row.get("anchor_generation")?, row.get("anchor_low")?, row.get("rotated_at")?))
+        })
+        .optional()?;
+    let Some((mut found, generation, low, rotated_at)) = found else { return Ok(None) };
+    found.generations.anchor = match (generation, low, rotated_at) {
+        (None, _, _) => None,
+        (Some(generation), Some(low), Some(rotated_at)) => Some(Anchor { generation, low, rotated_at }),
+        _ => return Err(WriteError::Storage("the open anchor of a session is not complete".into())),
+    };
+    Ok(Some(found))
+}
+
+/// A new pair of a rotation or a reissue.
+struct Minted {
+    pair: GracePair,
+    hash: [u8; 32],
+    /// The pair, sealed for the grace time; none with no grace time.
+    sealed: Option<Vec<u8>>,
 }
 
 impl Auth {
@@ -938,106 +1040,64 @@ impl Auth {
         })
     }
 
-    /// R3: a new access token for the session of `refresh_token` (spec 8). The current token rotates, and the new pair
-    /// is kept, sealed, for the grace time. The previous token before `prev_until` can replay up to the limit of its
-    /// `channel` ([`Channel::grace_replays`]): each replay gets back exactly that pair (a lost answer, or tabs that race
-    /// on one cookie). Each other token whose secret verifies against the session's family key (the previous token
-    /// after its grace time or past its replays, an older generation) is reuse: the session ends, with the event
-    /// `session.reuse`. A token that does not verify changes nothing. A session past its idle or absolute limit ends
-    /// with the event `session.expired`; a session of a disabled or deleted user ends.
+    /// R3: a new access token for the session of `refresh_token` (spec 8, and the G114 design).
+    ///
+    /// The current token rotates: it becomes the anchor, and the new pair is a candidate, kept sealed for the grace
+    /// time. Until a candidate is used, the anchor gets the latest candidate again inside its window, up to the replay
+    /// limit of its `channel` ([`Channel::grace_replays`]), and after that a new candidate (a reissue, at most 3, inside
+    /// the cap). The first candidate that is used wins: the others are dead, and it rotates. A late copy of the anchor
+    /// inside the late window is refused with `refresh_superseded`, and the session lives. Each other token whose
+    /// secret verifies against the session's family key is reuse: the session ends, with the event `session.reuse` and
+    /// its cause. A token that does not verify changes nothing. A session past its idle or absolute limit ends with the
+    /// event `session.expired`; a session of a disabled or deleted user ends.
     ///
     /// # Errors
     ///
-    /// `invalid_refresh`, `user_disabled`, `storage`.
-    pub fn refresh(&self, refresh_token: &str, channel: Channel, request: &Request<'_>) -> AuthResult<SessionAnswer> {
+    /// `invalid_refresh`, `refresh_superseded`, `user_disabled`, `storage`.
+    pub fn refresh(&self, refresh_token: &str, channel: Channel, request: &Request<'_>) -> Result<SessionAnswer, RefreshRefused> {
         if !refresh_token.starts_with(REFRESH_PREFIX) || refresh_token.len() > REFRESH_TOKEN_BYTES {
-            return Err(invalid_refresh());
+            return Err(invalid_refresh().into());
         }
         let auth = self.arc()?;
         let hash = random::sha256(refresh_token);
         // The text names the session, the generation and its secret; a token of another form is unknown.
-        let Some((session, presented, secret)) = named_in(refresh_token) else { return Err(invalid_refresh()) };
+        let Some((session, presented, secret)) = named_in(refresh_token) else { return Err(invalid_refresh().into()) };
         let (id, secret) = (session.to_string(), Zeroizing::new(secret.to_string()));
         let now = self.timer.now_ms();
         let source = source_of(request);
         let day_ms: i64 = 24 * 60 * 60 * 1000;
         let idle_ms = i64::from(self.settings.session_idle_days) * day_ms;
         let grace_ms = i64::from(self.settings.refresh_grace_seconds) * 1000;
+        let windows = Windows { grace_ms, previous_max_ms: i64::from(self.settings.refresh_previous_max_seconds) * 1000 };
         let (_, outcome) = self
             .db
             .system_write(Vec::new(), move |tx| -> Result<Refreshed, WriteError> {
-                let refused = |error| Ok(Refreshed::Refused { error, ended: Vec::new() });
+                let refused = |error: AuthError| Ok(Refreshed::Refused { refused: error.into(), ended: Vec::new() });
                 let sealing = |error: AuthError| WriteError::Storage(error.message);
                 // Read on the writer, where a master key rotation swaps it (spec 10).
                 let master = auth.master();
                 // A grace pair past its time is no longer kept (review 9, item 2).
                 tx.execute("UPDATE _sessions SET grace_pair = NULL WHERE grace_pair IS NOT NULL AND prev_until <= ?1", [now])?;
-                type Row = (
-                    String,
-                    String,
-                    bool,
-                    i64,
-                    i64,
-                    i64,
-                    Option<i64>,
-                    Option<i64>,
-                    bool,
-                    bool,
-                    Option<Vec<u8>>,
-                    i64,
-                    i64,
-                    Option<Vec<u8>>,
-                    (Option<String>, Option<String>),
-                );
-                let found: Option<Row> = tx
-                    .query_row(
-                        "SELECT user, kind, mfa_at IS NOT NULL, proved_at, last_used_at, expires_at, ended_at, prev_until, \
-                         refresh_hash IS ?2, prev_hash IS ?2, grace_pair, grace_replays, generation, family_key, package, reason \
-                         FROM _sessions WHERE id = ?1",
-                        params![id, hash.as_slice()],
-                        |row| {
-                            Ok((
-                                row.get(0)?,
-                                row.get(1)?,
-                                row.get(2)?,
-                                row.get(3)?,
-                                row.get(4)?,
-                                row.get(5)?,
-                                row.get(6)?,
-                                row.get(7)?,
-                                row.get(8)?,
-                                row.get(9)?,
-                                row.get(10)?,
-                                row.get(11)?,
-                                row.get(12)?,
-                                row.get(13)?,
-                                (row.get(14)?, row.get(15)?),
-                            ))
-                        },
-                    )
-                    .optional()?;
-                let Some((
-                    user_id,
+                let Some(row) = refresh_row(tx, &id, &hash)? else { return refused(invalid_refresh()) };
+                let RefreshRow {
+                    user: user_id,
                     kind,
                     mfa,
                     proved_at,
                     last_used_at,
-                    expires_at,
-                    ended_at,
-                    prev_until,
+                    expires_at: session_end,
+                    ended,
                     current,
                     previous,
-                    grace_pair,
-                    grace_replays,
-                    generation,
                     family_key,
-                    (package, reason),
-                )) = found
-                else {
-                    return refused(invalid_refresh());
-                };
-                if ended_at.is_some() {
-                    return refused(invalid_refresh());
+                    package,
+                    reason,
+                    generations: mut state,
+                } = row;
+                // R18, before any check of the secret: an ended row has no family key.
+                if ended {
+                    let refused = RefreshRefused { keep_cookie: true, ..invalid_refresh().into() };
+                    return Ok(Refreshed::Refused { refused, ended: Vec::new() });
                 }
                 // The secret of each generation comes from the session's family key, so a token of any generation is
                 // verified exactly (the ruling after Task 11). A master key rotation seals the family key again (the
@@ -1067,7 +1127,7 @@ impl Auth {
                         };
                         record_in(tx, event, fields)?;
                     }
-                    Ok(Refreshed::Refused { error, ended })
+                    Ok(Refreshed::Refused { refused: error.into(), ended })
                 };
                 // A verified token of a row whose kind is unknown, or the kind of an API token (whose row is not in
                 // `_sessions`), ends the row (fail closed): it is never a session of kind `user`.
@@ -1075,23 +1135,17 @@ impl Auth {
                     Some(kind @ (SessionKind::User | SessionKind::Impersonation | SessionKind::Package)) => kind,
                     Some(SessionKind::ApiToken) | None => return end("unknown_kind", None, invalid_refresh()),
                 };
-                let reuse = || end("reuse", Some(("session.reuse", json!({"session": id}))), invalid_refresh());
-                // A verified token that is not the current one, and not the previous one in its grace time with a replay
-                // left for its channel, is reuse: an older generation, or the previous one past its grace time.
-                // The grace time runs from the rotation to `prev_until`: a clock that went back after the rotation does
-                // not stretch it (review 10, item 4).
-                let in_grace = previous
-                    && prev_until.is_some_and(|until| now < until && now >= until.saturating_sub(grace_ms))
-                    && grace_replays < channel.grace_replays();
-                if !current && !in_grace {
-                    return reuse();
+                let step = generations::step(tx, &id, &mut state, presented, channel, now, windows)?;
+                if let Step::Reuse(cause) = step {
+                    let detail = json!({"session": id, "cause": cause});
+                    return end("reuse", Some(("session.reuse", detail)), invalid_refresh());
                 }
                 // A use of an access token that the timer did not write yet counts too.
                 let last_used_at = last_used_at.max(auth.pending_use_of(&id).unwrap_or(i64::MIN));
                 if now.saturating_sub(last_used_at) >= idle_ms {
                     return end("idle", Some(("session.expired", json!({"reason": "idle"}))), invalid_refresh());
                 }
-                if now >= expires_at {
+                if now >= session_end {
                     return end("absolute", Some(("session.expired", json!({"reason": "absolute"}))), invalid_refresh());
                 }
                 let Some((user, disabled)) = user_row(tx, &user_id)? else { return end("deleted", None, invalid_refresh()) };
@@ -1100,68 +1154,139 @@ impl Auth {
                 }
                 let session = SessionView { id: id.clone(), kind: kind.as_str(), mfa, proved_at, package, reason };
                 let wrap = master.wrap_key(WrapLabel::RefreshGrace);
-                if !current {
-                    // A replay of the grace time: the pair that was made for this token. The count is kept, so one more
-                    // replay than the channel allows is reuse.
-                    let Some(sealed) = grace_pair else { return reuse() };
-                    let opened = wrap.open(SESSIONS, id.as_bytes(), &sealed).map_err(sealing)?;
-                    let pair: GracePair = ferrobase_json::from_slice(&opened)
-                        .map_err(|_| WriteError::Storage("a stored grace pair does not parse".into()))?;
-                    tx.execute(
-                        "UPDATE _sessions SET grace_replays = grace_replays + 1, last_used_at = max(last_used_at, ?1) WHERE id = ?2",
-                        params![now, id],
-                    )?;
-                    let answer = SessionAnswer {
+                let answer = |pair: &GracePair, user: UserView, session: SessionView| {
+                    Ok(Refreshed::Live(Box::new(SessionAnswer {
                         access_token: pair.access_token.clone(),
                         expires_at: pair.expires_at,
                         refresh_token: Some(pair.refresh_token.clone()),
                         user_tag: user.tag.clone(),
                         user,
                         session,
+                    })))
+                };
+                // Each mint is above each earlier one (G114 R7a).
+                let next = state.high.saturating_add(1);
+                let mint = |user: &str| -> Result<Minted, WriteError> {
+                    let (token, hash) = new_refresh(&family, &id, next).map_err(sealing)?;
+                    let (access_token, expires_at) = auth.access_token_within(user, &id, kind, next, now, session_end);
+                    let pair = GracePair { refresh_token: token.to_string(), access_token, expires_at };
+                    let sealed = if grace_ms > 0 {
+                        let text = Zeroizing::new(
+                            serde_json::to_vec(&pair).map_err(|_| WriteError::Storage("a grace pair does not serialize".into()))?,
+                        );
+                        Some(wrap.seal(SESSIONS, id.as_bytes(), &text).map_err(sealing)?)
+                    } else {
+                        None
                     };
-                    return Ok(Refreshed::Live(Box::new(answer)));
+                    Ok(Minted { pair, hash, sealed })
+                };
+                let event = |name: &str, detail: Value| {
+                    let fields = EventFields {
+                        at: now,
+                        user: Some(&user_id),
+                        actor: None,
+                        session: Some(&id),
+                        api_token: None,
+                        source: &source,
+                        detail,
+                    };
+                    record_in(tx, name, fields)
+                };
+                match step {
+                    // Ended above.
+                    Step::Reuse(_) => Err(WriteError::Storage("a reused refresh token got past its end".into())),
+                    Step::Replay(sealed) => {
+                        let opened = wrap.open(SESSIONS, id.as_bytes(), &sealed).map_err(sealing)?;
+                        let pair: GracePair = ferrobase_json::from_slice(&opened)
+                            .map_err(|_| WriteError::Storage("a stored grace pair does not parse".into()))?;
+                        tx.execute(
+                            "UPDATE _sessions SET grace_replays = grace_replays + 1, last_used_at = max(last_used_at, ?1) WHERE id = ?2",
+                            params![now, id],
+                        )?;
+                        answer(&pair, user, session)
+                    }
+                    Step::Superseded { slot } => {
+                        let seen = state.late.get(slot).map_or(0, |late| late.seen);
+                        let sql = if slot == 0 {
+                            "UPDATE _sessions SET late1_seen = late1_seen + 1 WHERE id = ?1"
+                        } else {
+                            "UPDATE _sessions SET late2_seen = late2_seen + 1 WHERE id = ?1"
+                        };
+                        tx.execute(sql, [&id])?;
+                        // One event for each late window; the later copies count in the throttle instead (M3).
+                        if seen == 0 {
+                            event("session.late_refresh", json!({"session": id, "generation": presented}))?;
+                        }
+                        let refused = RefreshRefused { error: refresh_superseded(), keep_cookie: false, counts: seen > 0 };
+                        Ok(Refreshed::Refused { refused, ended: Vec::new() })
+                    }
+                    Step::Reissue(cause) => {
+                        let minted = mint(&user.id)?;
+                        // `rotated_at` and `anchor_low` stay; `last_used_at` and `tokens_until` never go back.
+                        tx.execute(
+                            "UPDATE _sessions SET prev_until = ?1, refresh_hash = ?2, grace_pair = ?3, grace_replays = 0, \
+                             reissues = reissues + 1, generation = ?7, high_generation = ?7, last_used_at = max(last_used_at, ?4), \
+                             tokens_until = max(tokens_until, ?5) WHERE id = ?6",
+                            params![
+                                now.saturating_add(grace_ms),
+                                minted.hash.as_slice(),
+                                minted.sealed,
+                                now,
+                                minted.pair.expires_at,
+                                id,
+                                next
+                            ],
+                        )?;
+                        let reissues = state.reissues.saturating_add(1);
+                        event("session.reissue", json!({"session": id, "generation": next, "reissues": reissues, "cause": cause}))?;
+                        answer(&minted.pair, user, session)
+                    }
+                    Step::Rotate | Step::ConfirmAndRotate => {
+                        if matches!(step, Step::ConfirmAndRotate) {
+                            let (_, hash) = new_refresh(&family, &id, presented).map_err(sealing)?;
+                            let Some(confirmed) = auth.confirm_in(tx, &id, presented, &hash, now, &source)? else {
+                                return Err(WriteError::Storage("a candidate of the session was not confirmed".into()));
+                            };
+                            if !confirmed.ended.is_empty() {
+                                return Ok(Refreshed::Refused { refused: invalid_refresh().into(), ended: confirmed.ended });
+                            }
+                        }
+                        let minted = mint(&user.id)?;
+                        // The current token becomes the anchor. The late slots stay (G114 M1). `last_used_at` and
+                        // `tokens_until` never go back, also when the clock does.
+                        tx.execute(
+                            "UPDATE _sessions SET prev_hash = refresh_hash, anchor_generation = generation, anchor_low = ?7, \
+                             rotated_at = ?4, prev_until = ?1, refresh_hash = ?2, grace_pair = ?3, grace_replays = 0, reissues = 0, \
+                             generation = ?7, high_generation = ?7, last_used_at = max(last_used_at, ?4), \
+                             tokens_until = max(tokens_until, ?5) WHERE id = ?6",
+                            params![
+                                now.saturating_add(grace_ms),
+                                minted.hash.as_slice(),
+                                minted.sealed,
+                                now,
+                                minted.pair.expires_at,
+                                id,
+                                next
+                            ],
+                        )?;
+                        answer(&minted.pair, user, session)
+                    }
                 }
-                let generation = generation.saturating_add(1);
-                let (token, new_hash) = new_refresh(&family, &id, generation).map_err(sealing)?;
-                let (access_token, expires_at) = auth.access_token_within(&user.id, &id, kind, generation, now, expires_at);
-                let pair = GracePair { refresh_token: token.to_string(), access_token: access_token.clone(), expires_at };
-                let sealed = if grace_ms > 0 {
-                    let text = Zeroizing::new(
-                        serde_json::to_vec(&pair).map_err(|_| WriteError::Storage("a grace pair does not serialize".into()))?,
-                    );
-                    Some(wrap.seal(SESSIONS, id.as_bytes(), &text).map_err(sealing)?)
-                } else {
-                    None
-                };
-                // `last_used_at` and `tokens_until` never go back, also when the clock does.
-                tx.execute(
-                    "UPDATE _sessions SET prev_hash = refresh_hash, prev_until = ?1, refresh_hash = ?2, grace_pair = ?3, \
-                     grace_replays = 0, generation = ?7, last_used_at = max(last_used_at, ?4), tokens_until = max(tokens_until, ?5) \
-                     WHERE id = ?6",
-                    params![now.saturating_add(grace_ms), new_hash.as_slice(), sealed, now, expires_at, id, generation],
-                )?;
-                let answer = SessionAnswer {
-                    access_token,
-                    expires_at,
-                    refresh_token: Some(token.to_string()),
-                    user_tag: user.tag.clone(),
-                    user,
-                    session,
-                };
-                Ok(Refreshed::Live(Box::new(answer)))
             })
             .map_err(storage)?;
         match outcome {
-            Refreshed::Refused { error, ended } => {
+            Refreshed::Refused { refused, ended } => {
                 self.after_end(ended);
-                Err(error)
+                Err(refused)
             }
             Refreshed::Live(answer) => Ok(*answer),
         }
     }
 
     /// R4 with a refresh token: ends its session and each session that it started, as the session's own user, and
-    /// returns true. An unknown token, or one of an ended session, does nothing and returns false.
+    /// returns true. Each token whose secret verifies against the session's family key ends it, also an anchor, a
+    /// candidate or a dead one (G114, fail closed). An unknown token, or one of an ended session, does nothing and
+    /// returns false.
     ///
     /// # Errors
     ///
@@ -1170,19 +1295,27 @@ impl Auth {
         if !refresh_token.starts_with(REFRESH_PREFIX) || refresh_token.len() > REFRESH_TOKEN_BYTES {
             return Ok(false);
         }
-        let hash = random::sha256(refresh_token);
-        let session: Option<String> = self
+        let Some((session, presented, secret)) = named_in(refresh_token) else { return Ok(false) };
+        let (session, secret) = (session.to_string(), Zeroizing::new(secret.to_string()));
+        let (auth, id) = (self.arc()?, session.clone());
+        // On the writer, where a master key rotation swaps the key that opens the family key (spec 10).
+        let (_, verified) = self
             .db
-            .auth_read(move |conn| {
-                conn.query_row(
-                    "SELECT id FROM _sessions WHERE (refresh_hash = ?1 OR prev_hash = ?1) AND ended_at IS NULL LIMIT 1",
-                    [hash.as_slice()],
-                    |row| row.get(0),
-                )
-                .optional()
+            .system_write(Vec::new(), move |tx| {
+                let family_key: Option<Option<Vec<u8>>> = tx
+                    .query_row("SELECT family_key FROM _sessions WHERE id = ?1 AND ended_at IS NULL", [&id], |row| row.get(0))
+                    .optional()?;
+                let Some(family_key) = family_key.flatten() else { return Ok(false) };
+                let sealing = |error: AuthError| WriteError::Storage(error.message);
+                let family =
+                    auth.master().wrap_key(WrapLabel::RefreshFamily).open(SESSIONS, id.as_bytes(), &family_key).map_err(sealing)?;
+                let expected = generation_secret(&family, presented).map_err(sealing)?;
+                Ok::<bool, WriteError>(bool::from(expected.as_bytes().ct_eq(secret.as_bytes())))
             })
             .map_err(storage)?;
-        let Some(session) = session else { return Ok(false) };
+        if !verified {
+            return Ok(false);
+        }
         let actor = self.actor_of(&session)?.unwrap_or(Actor::System);
         self.sign_out_session(&session, &actor, request)?;
         Ok(true)

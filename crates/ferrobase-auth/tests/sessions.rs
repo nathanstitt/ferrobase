@@ -11,9 +11,11 @@ use std::{
 use data_encoding::BASE64URL_NOPAD;
 use ferrobase_auth::{
     AuthAuthenticator,
+    http::address::limit_key,
     keys::SigningKeys,
     mail::{CaptureMailer, Mail, MailKind, Mailer},
     test_support::{Reply, SettingsPatch, TEST_PUBLIC_URL, TestAuth},
+    throttle::{LimitClass, ThrottleKey},
     token::{AccessClaims, sign_access},
 };
 use ferrobase_data::{Clock as _, SessionKindValue, SessionValues, WriteError, replace_database_id};
@@ -60,7 +62,9 @@ async fn refresh_rotates() {
     assert_eq!(body["user"]["id"], user.id.as_str());
     let access = body["accessToken"].as_str().expect("accessToken");
     assert_eq!(whoami(&auth, access).await.status, 200, "the new access token works");
-    auth.clock().advance(Duration::from_secs(31));
+    // B is used, so B is confirmed; then A is past its late window.
+    refresh_token_of(&refresh(&auth, &second).await);
+    auth.clock().advance(Duration::from_secs(61));
     let old = refresh(&auth, &first.refresh_token).await;
     assert_eq!((old.status, code(&old).as_str()), (401, "invalid_refresh"), "{old:?}");
     // A token that matches no row is `invalid_refresh` too.
@@ -68,8 +72,8 @@ async fn refresh_rotates() {
     assert_eq!((unknown.status, code(&unknown).as_str()), (401, "invalid_refresh"));
 }
 
-/// Spec 8 and spec 28 `refresh_reuse_ends_session` (the HTTP part): after the grace time, a request with A ends the
-/// session; then B is refused too, and the session's access token is `session_ended`.
+/// Spec 8 and spec 28 `refresh_reuse_ends_session` (the HTTP part): B is confirmed by its use; after the late window,
+/// a request with A ends the session; then C is refused too, and the session's access token is `session_ended`.
 #[tokio::test]
 async fn refresh_reuse_ends_session() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
@@ -83,9 +87,9 @@ async fn refresh_reuse_ends_session() {
     // The socket part (plan Task 15): an open socket of the session.
     let (mut socket, ready) = auth.socket(&access).await;
     assert_eq!(ready["t"], "ready", "{ready}");
-    auth.clock().advance(Duration::from_secs(31));
-    // B is now the previous token, after its grace time: reuse.
-    let reuse = refresh(&auth, &second).await;
+    auth.clock().advance(Duration::from_secs(61));
+    // A is the anchor that the use of B closed, after its late window: reuse.
+    let reuse = refresh(&auth, &first.refresh_token).await;
     assert_eq!((reuse.status, code(&reuse).as_str()), (401, "invalid_refresh"));
     assert_eq!(socket.close_before_pong().await, Some(4003), "the open socket of the session closes");
     let current = refresh(&auth, &third).await;
@@ -103,7 +107,7 @@ async fn refresh_reuse_ends_session() {
     assert_eq!(whoami(&auth, &other.access_token).await.status, 200);
 }
 
-/// Spec 8 and spec 28 `refresh_grace` (review 9, item 2): A again inside 30 s is one replay. It gets back exactly the
+/// Spec 8 and spec 28 `refresh_grace` (review 9, item 2): A again inside 60 s is one replay. It gets back exactly the
 /// pair that was made for A (a lost answer), with no event; the cookie case sets the same cookie again. A second use of
 /// A is reuse.
 #[tokio::test]
@@ -144,8 +148,8 @@ async fn refresh_grace() {
     assert_eq!(current.status, 200, "{current:?}");
 }
 
-/// Review 9, item 1 (probe `r1`): a thief rotates two times with a stolen token; the owner's use of the old token is
-/// reuse of the family, and the session ends, so the thief's newest token is refused.
+/// Review 9, item 1 (probe `r1`): a thief rotates two times with a stolen token; the owner's use of the old token
+/// after its late window is reuse of the family, and the session ends, so the thief's newest token is refused.
 #[tokio::test]
 async fn reuse_after_two_rotations_ends_the_session() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
@@ -155,24 +159,30 @@ async fn reuse_after_two_rotations_ends_the_session() {
     let thief_reply = refresh(&auth, &stolen_b).await;
     let thief_c = refresh_token_of(&thief_reply);
     let thief_access = thief_reply.json()["accessToken"].as_str().expect("accessToken").to_string();
-    auth.clock().advance(Duration::from_secs(31));
+    auth.clock().advance(Duration::from_secs(61));
     let owner = refresh(&auth, &signed.refresh_token).await;
     assert_eq!((owner.status, code(&owner).as_str()), (401, "invalid_refresh"));
     let thief = refresh(&auth, &thief_c).await;
     assert_eq!((thief.status, code(&thief).as_str()), (401, "invalid_refresh"), "the session ended: {thief:?}");
     let used = whoami(&auth, &thief_access).await;
     assert_eq!((used.status, code(&used).as_str()), (401, "session_ended"));
-    // Also inside the grace time of the newest rotation, a token two rotations old is reuse.
+    // Inside the late window a token two rotations old is a late copy: refused, and the session lives. After the
+    // window it is reuse.
     let signed = auth.sign_in(&user).await;
     let b = refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
     let c = refresh_token_of(&refresh(&auth, &b).await);
+    let late = refresh(&auth, &signed.refresh_token).await;
+    assert_eq!((late.status, code(&late).as_str()), (409, "refresh_superseded"), "{late:?}");
+    let d = refresh_token_of(&refresh(&auth, &c).await);
+    auth.clock().advance(Duration::from_secs(61));
     let old = refresh(&auth, &signed.refresh_token).await;
     assert_eq!(code(&old), "invalid_refresh");
-    assert_eq!(code(&refresh(&auth, &c).await), "invalid_refresh", "the session ended");
+    assert_eq!(code(&refresh(&auth, &d).await), "invalid_refresh", "the session ended");
 }
 
-/// Review 9, item 2 (probe `r2`): in the grace time a thief with the previous token gets one replay, the pair that the
-/// owner has already; the thief's second use ends the session.
+/// Review 9, item 2 (probe `r2`), with G114: in the grace time a thief with the previous token gets one replay, the pair
+/// that the owner has already; the next use makes a new candidate. The owner's use of B confirms B, so the thief's
+/// candidate is dead, and its use ends the session.
 #[tokio::test]
 async fn grace_allows_one_replay() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
@@ -182,17 +192,17 @@ async fn grace_allows_one_replay() {
     let owner_b = refresh_token_of(&owner);
     let first = refresh(&auth, &signed.refresh_token).await;
     assert_eq!(refresh_token_of(&first), owner_b, "the replay gives no new token");
-    let second = refresh(&auth, &signed.refresh_token).await;
-    assert_eq!((second.status, code(&second).as_str()), (401, "invalid_refresh"), "the second post is reuse");
-    let after = refresh(&auth, &owner_b).await;
-    assert_eq!((after.status, code(&after).as_str()), (401, "invalid_refresh"), "the session ended");
-    let reuses: Vec<_> = auth.events().into_iter().filter(|event| event.event == "session.reuse").collect();
-    assert_eq!(reuses.len(), 1, "one event, for the second post: {reuses:?}");
+    let thief_c = refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
+    assert_ne!(thief_c, owner_b, "the second post is a reissue");
+    refresh_token_of(&refresh(&auth, &owner_b).await);
+    let thief = refresh(&auth, &thief_c).await;
+    assert_eq!((thief.status, code(&thief).as_str()), (401, "invalid_refresh"), "{thief:?}");
+    assert_eq!(reuse_causes(&auth), [(signed.session.clone(), "dead_pair".to_string())], "one event, for the dead token");
 }
 
 /// The ruling after Task 10 (spec 8): the replay limit of the grace time is per channel. Browser tabs race on the same
 /// cookie, so the cookie may replay 5 times; a body token replays one time. Each replay gets the same pair, and one more
-/// replay than the channel allows is reuse.
+/// replay than the channel allows makes a new pair (G114).
 #[tokio::test]
 async fn grace_replays_per_channel() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
@@ -213,24 +223,20 @@ async fn grace_replays_per_channel() {
         assert_eq!(tab.json()["accessToken"], tab_1.json()["accessToken"]);
         assert_eq!(whoami(&auth, tab.json()["accessToken"].as_str().expect("accessToken")).await.status, 200);
     }
-    // Replays 3 to 5 of the cookie work too; the sixth is reuse and ends the session.
+    // Replays 3 to 5 of the cookie work too; the sixth gets a new pair.
     for _ in 3..=5 {
         let replay = with_cookie(&cookie_a).post(REFRESH, &json!({})).await;
         assert_eq!(cookie_value(&replay).as_deref(), Some(cookie_b.as_str()), "{replay:?}");
     }
     let sixth = with_cookie(&cookie_a).post(REFRESH, &json!({})).await;
-    assert_eq!((sixth.status, code(&sixth).as_str()), (401, "invalid_refresh"), "{sixth:?}");
-    let after = with_cookie(&cookie_b).post(REFRESH, &json!({})).await;
-    assert_eq!((after.status, code(&after).as_str()), (401, "invalid_refresh"), "the session ended: {after:?}");
-    // The positive control of the body channel: one replay works; the second replay ends the session.
+    assert_eq!(sixth.status, 200, "{sixth:?}");
+    assert_ne!(cookie_value(&sixth).expect("a cookie"), cookie_b, "a new pair");
+    // The body channel: one replay works; the second makes a new pair.
     let native = auth.sign_in(&user).await;
     let b = refresh_token_of(&refresh(&auth, &native.refresh_token).await);
     assert_eq!(refresh_token_of(&refresh(&auth, &native.refresh_token).await), b, "the one replay");
-    let second = refresh(&auth, &native.refresh_token).await;
-    assert_eq!((second.status, code(&second).as_str()), (401, "invalid_refresh"), "{second:?}");
-    assert_eq!(code(&refresh(&auth, &b).await), "invalid_refresh", "the session ended");
-    let reuses = auth.events().into_iter().filter(|event| event.event == "session.reuse").count();
-    assert_eq!(reuses, 2, "one event for each end");
+    assert_ne!(refresh_token_of(&refresh(&auth, &native.refresh_token).await), b, "a new pair");
+    assert_eq!(reuse_causes(&auth), []);
 }
 
 /// A count of a private table: `sql` is a constant of the test with one bound value.
@@ -254,7 +260,7 @@ async fn the_family_keeps_no_row_per_rotation_and_knows_older_tokens() {
     let tables = count(&auth, "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = ?1", "_refresh_tokens");
     assert_eq!(tables, 0, "no table of per-generation rows");
     assert_eq!(count(&auth, "SELECT count(*) FROM _sessions WHERE id = ?1", &signed.session), 1, "one row for the session");
-    auth.clock().advance(Duration::from_secs(31));
+    auth.clock().advance(Duration::from_secs(61));
     // The first token is older than the kept rows.
     let oldest = refresh(&auth, &tokens[0]).await;
     assert_eq!((oldest.status, code(&oldest).as_str()), (401, "invalid_refresh"), "{oldest:?}");
@@ -279,7 +285,7 @@ async fn an_old_generation_is_reuse_only_when_its_secret_verifies() {
         let next = refresh_token_of(&refresh(&auth, tokens.last().expect("a token")).await);
         tokens.push(next);
     }
-    auth.clock().advance(Duration::from_secs(31));
+    auth.clock().advance(Duration::from_secs(61));
     let reuses = |auth: &TestAuth| auth.events().into_iter().filter(|event| event.event == "session.reuse").count();
     // Made-up tokens: generations 0 and 5 (older than 50 rotations), 30, 59 (the previous one), 60 (the current one)
     // and 61 (a generation that the session never gave).
@@ -295,7 +301,7 @@ async fn an_old_generation_is_reuse_only_when_its_secret_verifies() {
     assert_eq!(family_keys(&auth), 1, "the live session has its sealed family key");
     // The session goes on: the current token rotates.
     let current = refresh_token_of(&refresh(&auth, tokens.last().expect("a token")).await);
-    auth.clock().advance(Duration::from_secs(31));
+    auth.clock().advance(Duration::from_secs(61));
     // A real token of an old generation verifies: reuse, and the session ends.
     let old = refresh(&auth, &tokens[3]).await;
     assert_eq!((old.status, code(&old).as_str()), (401, "invalid_refresh"), "{old:?}");
@@ -338,7 +344,7 @@ async fn a_grace_pair_ends_with_its_grace_time() {
     refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
     let pairs = |auth: &TestAuth| count(auth, "SELECT count(*) FROM _sessions WHERE id = ?1 AND grace_pair IS NOT NULL", &signed.session);
     assert_eq!(pairs(&auth), 1, "the pair of the rotation");
-    auth.clock().advance(Duration::from_secs(31));
+    auth.clock().advance(Duration::from_secs(61));
     auth.auth().trim().expect("the trim");
     assert_eq!(pairs(&auth), 0, "the trim erased the pair");
     // A clock that goes back after a rotation does not stretch the grace time.
@@ -347,9 +353,10 @@ async fn a_grace_pair_ends_with_its_grace_time() {
     let now = auth.clock().now_ms();
     auth.clock().set(now - 60 * 60 * 1000);
     auth.clock().advance(Duration::from_secs(40));
-    let replay = refresh(&auth, &signed.refresh_token).await;
-    assert_eq!((replay.status, code(&replay).as_str()), (401, "invalid_refresh"), "{replay:?}");
-    assert_eq!(code(&refresh(&auth, &b).await), "invalid_refresh", "the late replay is reuse");
+    let late = refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
+    assert_ne!(late, b, "not the sealed pair: a new candidate");
+    let causes: Vec<Value> = events_of(&auth, "session.reissue").into_iter().map(|detail| detail["cause"].clone()).collect();
+    assert_eq!(causes, [json!("anchor_after_window")]);
 }
 
 /// Review 9, item 6: R4 ends each session whose credential it gets: the bearer's session and the session of a refresh
@@ -923,4 +930,442 @@ fn capture_mailer() {
     file.flush().expect("flush");
     drop(CaptureMailer::new(dir.path()).expect("a mailer"));
     assert_eq!(std::fs::metadata(&path).expect("the file").permissions().mode() & 0o777, 0o600);
+}
+
+/// The detail of each event `name`, in the order of the rows.
+fn events_of(auth: &TestAuth, name: &str) -> Vec<Value> {
+    auth.events().into_iter().filter(|event| event.event == name).map(|event| event.detail).collect()
+}
+
+/// The session and the cause of each `session.reuse`.
+fn reuse_causes(auth: &TestAuth) -> Vec<(String, String)> {
+    events_of(auth, "session.reuse")
+        .into_iter()
+        .map(|detail| (detail["session"].as_str().expect("session").to_string(), detail["cause"].as_str().unwrap_or("none").to_string()))
+        .collect()
+}
+
+/// The generation that the text of a refresh token names.
+fn refresh_generation(token: &str) -> i64 {
+    token.split('.').nth(1).and_then(|text| text.parse().ok()).unwrap_or_else(|| panic!("no generation: {token}"))
+}
+
+fn access_of(reply: &Reply) -> String {
+    reply.json()["accessToken"].as_str().unwrap_or_else(|| panic!("no accessToken: {reply:?}")).to_string()
+}
+
+/// The state of a session row: `generation`, `high_generation`, `anchor_low`.
+fn generations_of_row(auth: &TestAuth, session: &str) -> (i64, i64, Option<i64>) {
+    let session = session.to_string();
+    auth.database()
+        .auth_read(move |conn| {
+            conn.query_row("SELECT generation, high_generation, anchor_low FROM _sessions WHERE id = ?1", [session], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+        })
+        .expect("the session row")
+}
+
+fn assert_reuse(reply: &Reply) {
+    assert_eq!((reply.status, code(reply).as_str()), (401, "invalid_refresh"), "{reply:?}");
+}
+
+fn assert_superseded(reply: &Reply) {
+    assert_eq!((reply.status, code(reply).as_str()), (409, "refresh_superseded"), "{reply:?}");
+}
+
+async fn after(auth: &TestAuth, seconds: u64, token: &str) -> Reply {
+    auth.clock().advance(Duration::from_secs(seconds));
+    refresh(auth, token).await
+}
+
+/// A signed-in member on a server with `patch`.
+async fn started(patch: SettingsPatch) -> (TestAuth, ferrobase_auth::test_support::TestUser, ferrobase_auth::test_support::Signed) {
+    let auth = TestAuth::start(patch).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    (auth, user, signed)
+}
+
+/// G114 test 1: the answer of the rotation is lost, and the client comes back after the grace time: a new candidate.
+#[tokio::test]
+async fn lost_answer_after_grace_reissues() {
+    let (auth, _, signed) = started(SettingsPatch::default()).await;
+    let lost = refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
+    let again = refresh_token_of(&after(&auth, 61, &signed.refresh_token).await);
+    assert_ne!(again, lost);
+    assert_eq!(
+        events_of(&auth, "session.reissue"),
+        [json!({"session": signed.session, "generation": 2, "reissues": 1, "cause": "anchor_after_window"})]
+    );
+}
+
+/// G114 test 2: two stops 10 s apart, a third request 20 s after the first.
+#[tokio::test]
+async fn two_stops_then_third_use() {
+    let (auth, _, signed) = started(SettingsPatch::default()).await;
+    let b = refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
+    assert_eq!(refresh_token_of(&after(&auth, 10, &signed.refresh_token).await), b, "the replay");
+    let c = refresh_token_of(&after(&auth, 10, &signed.refresh_token).await);
+    assert_ne!(c, b);
+}
+
+/// G114 test 3: the client's retry after its request timeout is inside the window.
+#[tokio::test]
+async fn retry_after_client_timeout_replays() {
+    let (auth, _, signed) = started(SettingsPatch::default()).await;
+    let first = refresh(&auth, &signed.refresh_token).await;
+    let retry = after(&auth, 25, &signed.refresh_token).await;
+    assert_eq!(refresh_token_of(&retry), refresh_token_of(&first));
+    assert_eq!(access_of(&retry), access_of(&first));
+}
+
+/// G114 test 5 (N1): a late copy of A after the window does not kill the candidate that the client holds.
+#[tokio::test]
+async fn reissue_keeps_held_candidate() {
+    let (auth, _, signed) = started(SettingsPatch::default()).await;
+    let b = refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
+    let c = refresh_token_of(&after(&auth, 61, &signed.refresh_token).await);
+    let d_reply = refresh(&auth, &b).await;
+    let d = refresh_token_of(&d_reply);
+    let d_generation = generation_of(&access_of(&d_reply)).expect("gen");
+    assert!(d_generation > refresh_generation(&c), "{d_generation}");
+    let session = signed.session.clone();
+    let row: (i64, Vec<u8>) = auth
+        .database()
+        .auth_read(move |conn| {
+            conn.query_row("SELECT generation, refresh_hash FROM _sessions WHERE id = ?1", [session], |row| Ok((row.get(0)?, row.get(1)?)))
+        })
+        .expect("the session row");
+    assert_eq!(row, (d_generation, <Sha256 as sha2::Digest>::digest(d.as_bytes()).to_vec()));
+    assert_reuse(&refresh(&auth, &c).await);
+    assert_eq!(reuse_causes(&auth), [(signed.session, "dead_pair".to_string())]);
+}
+
+/// G114 test 5a (N1, P1): each mint is above each earlier one, and a dead candidate never comes back.
+#[tokio::test]
+async fn generation_never_minted_twice() {
+    let (auth, _, signed) = started(SettingsPatch::default()).await;
+    let b = refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
+    assert_eq!(generations_of_row(&auth, &signed.session), (1, 1, Some(1)));
+    let c = refresh_token_of(&after(&auth, 61, &signed.refresh_token).await);
+    assert_eq!(generations_of_row(&auth, &signed.session), (2, 2, Some(1)));
+    // B is confirmed, C dies, and D is the candidate of the anchor B.
+    let d = refresh_token_of(&refresh(&auth, &b).await);
+    assert_eq!(refresh_generation(&d), 3);
+    assert_eq!(generations_of_row(&auth, &signed.session), (3, 3, Some(3)), "anchor_low is D: C is no candidate");
+    let e = refresh_token_of(&after(&auth, 61, &b).await);
+    assert_eq!(refresh_generation(&e), 4);
+    assert_eq!(generations_of_row(&auth, &signed.session), (4, 4, Some(3)));
+    assert_reuse(&refresh(&auth, &c).await);
+    assert_eq!(reuse_causes(&auth), [(signed.session, "dead_pair".to_string())]);
+}
+
+/// G114 test 8: a refresh token of a candidate confirms it; then A inside the late window is a late copy.
+#[tokio::test]
+async fn refresh_confirms() {
+    let (auth, _, signed) = started(SettingsPatch::default()).await;
+    let b = refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
+    let c = refresh_token_of(&refresh(&auth, &b).await);
+    assert_superseded(&refresh(&auth, &signed.refresh_token).await);
+    assert_eq!(reuse_causes(&auth), []);
+    refresh_token_of(&refresh(&auth, &c).await);
+}
+
+/// G114 test 9 (M1): a rotation keeps the late window, two slots hold two anchors, and a third confirmation takes the
+/// slot with the earlier end.
+#[tokio::test]
+async fn rotation_keeps_late_window() {
+    let (auth, _, signed) = started(SettingsPatch::default()).await;
+    let a = signed.refresh_token.clone();
+    let b = refresh_token_of(&refresh(&auth, &a).await);
+    let c = refresh_token_of(&refresh(&auth, &b).await);
+    assert_superseded(&refresh(&auth, &a).await);
+    let d = refresh_token_of(&after(&auth, 1, &c).await);
+    assert_superseded(&refresh(&auth, &a).await);
+    assert_superseded(&refresh(&auth, &b).await);
+    let e = refresh_token_of(&after(&auth, 1, &d).await);
+    assert_superseded(&refresh(&auth, &b).await);
+    assert_superseded(&refresh(&auth, &c).await);
+    // The positive control of the slot choice: the slot of A, the earlier end, was taken.
+    assert_reuse(&refresh(&auth, &a).await);
+    assert_reuse(&refresh(&auth, &e).await);
+    assert_eq!(reuse_causes(&auth), [(signed.session, "old".to_string())]);
+}
+
+/// G114 R15: a use of the old anchor after its late window is reuse.
+#[tokio::test]
+async fn late_anchor_after_its_window_is_reuse() {
+    let (auth, _, signed) = started(SettingsPatch::default()).await;
+    let b = refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
+    refresh_token_of(&refresh(&auth, &b).await);
+    assert_reuse(&after(&auth, 60, &signed.refresh_token).await);
+    assert_eq!(reuse_causes(&auth), [(signed.session, "after_confirm".to_string())]);
+}
+
+fn cap_of(seconds: &str) -> SettingsPatch {
+    SettingsPatch::default().set("auth.refreshPreviousMaxSeconds", seconds)
+}
+
+/// G114 test 11 (M4, M5): the edges of the cap.
+#[tokio::test]
+async fn cap_edges() {
+    let (auth, user, signed) = started(cap_of("90")).await;
+    refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
+    refresh_token_of(&after(&auth, 89, &signed.refresh_token).await);
+    // The window of that candidate crosses the end of the cap: no replay after the cap.
+    assert_reuse(&after(&auth, 1, &signed.refresh_token).await);
+    let second = auth.sign_in(&user).await;
+    refresh_token_of(&refresh(&auth, &second.refresh_token).await);
+    assert_reuse(&after(&auth, 90, &second.refresh_token).await);
+    assert_eq!(reuse_causes(&auth), [(signed.session, "after_cap".to_string()), (second.session, "after_cap".to_string())]);
+
+    // A cap below the grace time acts as the grace time.
+    let (auth, user, signed) = started(cap_of("30")).await;
+    let b = refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
+    assert_eq!(refresh_token_of(&after(&auth, 59, &signed.refresh_token).await), b, "a replay");
+    let second = auth.sign_in(&user).await;
+    refresh_token_of(&refresh(&auth, &second.refresh_token).await);
+    assert_reuse(&after(&auth, 60, &second.refresh_token).await);
+
+    // Cap 0: the window and its replays only.
+    let (auth, _, signed) = started(cap_of("0")).await;
+    let b = refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
+    assert_eq!(refresh_token_of(&refresh(&auth, &signed.refresh_token).await), b, "the one replay");
+    assert_reuse(&refresh(&auth, &signed.refresh_token).await);
+    assert_eq!(reuse_causes(&auth), [(signed.session, "after_cap".to_string())]);
+
+    // Grace 0: strict rotation, also when the clock went back.
+    let (auth, user, signed) = started(SettingsPatch::default().set("auth.refreshGraceSeconds", "0")).await;
+    refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
+    let pairs = count(&auth, "SELECT count(*) FROM _sessions WHERE id = ?1 AND grace_pair IS NOT NULL", &signed.session);
+    assert_eq!(pairs, 0, "no sealed pair");
+    assert_reuse(&refresh(&auth, &signed.refresh_token).await);
+    let second = auth.sign_in(&user).await;
+    refresh_token_of(&refresh(&auth, &second.refresh_token).await);
+    auth.clock().set(auth.clock().now_ms() - 1000);
+    assert_reuse(&refresh(&auth, &second.refresh_token).await);
+    assert_eq!(reuse_causes(&auth), [(signed.session, "after_cap".to_string()), (second.session, "after_cap".to_string())]);
+}
+
+/// G114 test 12: a lower cap applies at once to an open anchor.
+#[tokio::test]
+async fn cap_lowered_applies_at_once() {
+    let (auth, _, signed) = started(SettingsPatch::default()).await;
+    refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
+    let auth = auth.stop().await.with_settings(cap_of("90")).start().await.unwrap_or_else(|(message, _)| panic!("{message}"));
+    assert_reuse(&after(&auth, 100, &signed.refresh_token).await);
+    assert_eq!(reuse_causes(&auth), [(signed.session, "after_cap".to_string())]);
+}
+
+/// G114 test 13: three reissues, then the next need is reuse.
+#[tokio::test]
+async fn reissue_limit() {
+    let (auth, _, signed) = started(SettingsPatch::default()).await;
+    refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
+    for _ in 0..3 {
+        refresh_token_of(&after(&auth, 61, &signed.refresh_token).await);
+    }
+    let reissues: Vec<Value> = events_of(&auth, "session.reissue").into_iter().map(|detail| detail["reissues"].clone()).collect();
+    assert_eq!(reissues, [json!(1), json!(2), json!(3)]);
+    assert_reuse(&after(&auth, 61, &signed.refresh_token).await);
+    assert_eq!(reuse_causes(&auth), [(signed.session, "reissue_limit".to_string())]);
+}
+
+/// G114 test 14 (section 10): the ninth live dead row ends the session.
+#[tokio::test]
+async fn dead_rows_limit() {
+    let (auth, _, signed) = started(SettingsPatch::default().set("auth.accessTokenSeconds", "3600")).await;
+    let rows = |auth: &TestAuth| count(auth, "SELECT count(*) FROM _session_dead_pairs WHERE session = ?1", &signed.session);
+    let mut anchor = signed.refresh_token.clone();
+    refresh_token_of(&refresh(&auth, &anchor).await);
+    for cycle in 1..=5 {
+        let middle = refresh_token_of(&after(&auth, 61, &anchor).await);
+        refresh_token_of(&after(&auth, 61, &anchor).await);
+        let used = refresh(&auth, &middle).await;
+        if cycle < 5 {
+            refresh_token_of(&used);
+            assert_eq!(rows(&auth), 2 * cycle);
+        } else {
+            assert_reuse(&used);
+        }
+        anchor = middle;
+    }
+    assert_eq!(reuse_causes(&auth), [(signed.session.clone(), "dead_rows_limit".to_string())]);
+    assert_eq!(rows(&auth), 0, "the end of the session deletes its rows");
+    let reason = count(&auth, "SELECT count(*) FROM _sessions WHERE id = ?1 AND ended_reason = 'reuse'", &signed.session);
+    assert_eq!(reason, 1);
+}
+
+/// The browser of a signed-in member: the client and the cookie of the sign-in.
+async fn signed_browser(auth: &TestAuth) -> (ferrobase_auth::test_support::HttpClient, String, String) {
+    let user = auth.make_user("member").await;
+    let browser = auth.http().with_origin(TEST_PUBLIC_URL);
+    let signed = browser.post("/api/auth/sign-in", &json!({"name": user.email, "password": user.password})).await;
+    assert_eq!(signed.status, 200, "{signed:?}");
+    (browser, cookie_value(&signed).expect("a cookie"), access_of(&signed))
+}
+
+async fn cookie_refresh(browser: &ferrobase_auth::test_support::HttpClient, cookie: &str) -> Reply {
+    browser.clone().with_cookie(&format!("__Host-fb_refresh={cookie}")).post(REFRESH, &json!({})).await
+}
+
+/// G114 test 15: the sixth cookie replay of a window is a reissue with a new cookie.
+#[tokio::test]
+async fn cookie_replays_then_reissue() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let (browser, a, _) = signed_browser(&auth).await;
+    let b = cookie_value(&cookie_refresh(&browser, &a).await).expect("a cookie");
+    for _ in 0..5 {
+        assert_eq!(cookie_value(&cookie_refresh(&browser, &a).await).as_deref(), Some(b.as_str()));
+    }
+    let sixth = cookie_refresh(&browser, &a).await;
+    assert_eq!(sixth.status, 200, "{sixth:?}");
+    assert_ne!(cookie_value(&sixth).expect("a cookie"), b);
+    assert_eq!(reuse_causes(&auth), []);
+}
+
+/// G114 test 16 (R14): `refresh_superseded` does not clear the cookie.
+#[tokio::test]
+async fn superseded_keeps_cookie() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let (browser, a, _) = signed_browser(&auth).await;
+    let b = cookie_value(&cookie_refresh(&browser, &a).await).expect("a cookie");
+    assert_eq!(cookie_refresh(&browser, &b).await.status, 200);
+    let late = cookie_refresh(&browser, &a).await;
+    assert_superseded(&late);
+    assert_eq!(late.header("set-cookie"), None, "{late:?}");
+}
+
+/// G114 test 16 (R18): a cookie that names an ended session is not cleared, and writes no event.
+#[tokio::test]
+async fn ended_session_cookie_not_cleared() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let (browser, a, access) = signed_browser(&auth).await;
+    let out = auth.http().with_bearer(&access).post("/api/auth/sign-out", &json!({})).await;
+    assert_eq!(out.status, 204, "{out:?}");
+    let events = auth.events().len();
+    let refused = cookie_refresh(&browser, &a).await;
+    assert_reuse(&refused);
+    assert_eq!(refused.header("set-cookie"), None, "{refused:?}");
+    assert_eq!(auth.events().len(), events);
+}
+
+/// G114 test 16: a cookie whose secret does not verify, and a cookie of a session that this request ends, are cleared.
+#[tokio::test]
+async fn invalid_cookie_cleared() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let (browser, a, _) = signed_browser(&auth).await;
+    let session = a.strip_prefix("fb_rt_").and_then(|rest| rest.split('.').next()).expect("a session").to_string();
+    let cleared = |reply: &Reply| {
+        assert_reuse(reply);
+        assert!(reply.header("set-cookie").is_some_and(|line| line.contains("Max-Age=0")), "{reply:?}");
+    };
+    cleared(&cookie_refresh(&browser, &format!("fb_rt_{session}.0.{}", "A".repeat(43))).await);
+    let b = cookie_value(&cookie_refresh(&browser, &a).await).expect("a cookie");
+    assert_eq!(cookie_refresh(&browser, &b).await.status, 200);
+    auth.clock().advance(Duration::from_secs(61));
+    cleared(&cookie_refresh(&browser, &a).await);
+}
+
+/// The master key rotation of the control socket.
+async fn rotate_master(auth: &TestAuth) {
+    let rotated = auth.control(&json!({"v": 1, "op": "key.rotate_master"})).await;
+    assert_eq!(rotated["ok"], true, "{rotated}");
+}
+
+/// G114 test 22 (R10): a master key rotation erased the sealed pair: a reissue with its own cause.
+#[tokio::test]
+async fn master_rotation_then_anchor_reissues() {
+    let (auth, _, signed) = started(SettingsPatch::default()).await;
+    let b = refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
+    rotate_master(&auth).await;
+    assert_ne!(refresh_token_of(&refresh(&auth, &signed.refresh_token).await), b);
+    assert_eq!(
+        events_of(&auth, "session.reissue"),
+        [json!({"session": signed.session, "generation": 2, "reissues": 1, "cause": "master_rotation"})]
+    );
+}
+
+/// G114 test 16a (N3): the causes of a reissue.
+#[tokio::test]
+async fn reissue_cause() {
+    let (auth, user, signed) = started(SettingsPatch::default()).await;
+    refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
+    refresh_token_of(&after(&auth, 61, &signed.refresh_token).await);
+    let second = auth.sign_in(&user).await;
+    refresh_token_of(&refresh(&auth, &second.refresh_token).await);
+    rotate_master(&auth).await;
+    refresh_token_of(&refresh(&auth, &second.refresh_token).await);
+    let causes: std::collections::BTreeSet<String> =
+        events_of(&auth, "session.reissue").into_iter().map(|detail| detail["cause"].as_str().expect("a cause").to_string()).collect();
+    assert_eq!(causes, ["anchor_after_window".to_string(), "master_rotation".to_string()].into());
+}
+
+/// G114 test 17 (M3): one event for each late window; the first late copy is free in class T, the next ones count.
+#[tokio::test]
+async fn late_refresh_event_once() {
+    let (auth, _, signed) = started(SettingsPatch::default()).await;
+    let b = refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
+    refresh_token_of(&refresh(&auth, &b).await);
+    let address = ThrottleKey::Address(limit_key(std::net::IpAddr::from([127, 0, 0, 1])));
+    let counted = || auth.auth().throttle().count_for_tests(LimitClass::T, &address);
+    let before = counted();
+    assert_superseded(&refresh(&auth, &signed.refresh_token).await);
+    assert_eq!(counted(), before, "the first late copy does not count");
+    assert_superseded(&refresh(&auth, &signed.refresh_token).await);
+    assert_eq!(counted(), before + 1);
+    assert_eq!(events_of(&auth, "session.late_refresh"), [json!({"session": signed.session, "generation": 0})]);
+}
+
+/// G114 test 21: two uses of the anchor at once after the window make one candidate.
+#[tokio::test]
+async fn parallel_anchor_uses_one_reissue() {
+    let (auth, _, signed) = started(SettingsPatch::default()).await;
+    refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
+    auth.clock().advance(Duration::from_secs(61));
+    let (one, two) = tokio::join!(refresh(&auth, &signed.refresh_token), refresh(&auth, &signed.refresh_token));
+    assert_eq!(refresh_token_of(&one), refresh_token_of(&two));
+    assert_eq!(events_of(&auth, "session.reissue").len(), 1);
+}
+
+/// G114 test 29: a sign-out with the refresh token of any candidate, live or dead, or of the anchor ends the session.
+#[tokio::test]
+async fn sign_out_with_a_candidate_token_ends_the_session() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    // Which token signs out: A (the anchor), B (the earlier candidate), C (the latest), C dead after B is confirmed.
+    for which in ["a", "b", "c", "dead"] {
+        let signed = auth.sign_in(&user).await;
+        let first = refresh(&auth, &signed.refresh_token).await;
+        let b = refresh_token_of(&first);
+        let second = after(&auth, 61, &signed.refresh_token).await;
+        let c = refresh_token_of(&second);
+        let mut tokens = vec![signed.refresh_token.clone(), b.clone(), c.clone()];
+        let mut accesses = vec![signed.access_token.clone(), access_of(&first), access_of(&second)];
+        if which == "dead" {
+            let third = refresh(&auth, &b).await;
+            tokens.push(refresh_token_of(&third));
+            accesses.push(access_of(&third));
+        }
+        let token = match which {
+            "a" => &signed.refresh_token,
+            "b" => &b,
+            _ => &c,
+        };
+        // A made-up token of the session ends nothing.
+        let made_up = format!("fb_rt_{}.1.{}", signed.session, "A".repeat(43));
+        let out = auth.http().post("/api/auth/sign-out", &json!({"refreshToken": made_up})).await;
+        assert_eq!(out.status, 204, "{out:?}");
+        assert_eq!(whoami(&auth, &signed.access_token).await.status, 200, "{which}");
+        let out = auth.http().post("/api/auth/sign-out", &json!({"refreshToken": token})).await;
+        assert_eq!(out.status, 204, "{out:?}");
+        for access in &accesses {
+            assert_eq!(code(&whoami(&auth, access).await), "session_ended", "{which}");
+        }
+        for token in &tokens {
+            assert_reuse(&refresh(&auth, token).await);
+        }
+    }
+    assert_eq!(reuse_causes(&auth), []);
 }

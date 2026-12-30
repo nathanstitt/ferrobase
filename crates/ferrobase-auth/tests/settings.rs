@@ -188,7 +188,7 @@ fn settings_defaults() {
         (15, "auth.urls.oauthReturn", ""),
         (16, "auth.urls.oauthReturnNative", ""),
         (17, "auth.accessTokenSeconds", "600"),
-        (18, "auth.refreshGraceSeconds", "30"),
+        (18, "auth.refreshGraceSeconds", "60"),
         (54, "auth.refreshPreviousMaxSeconds", "604800"),
         (19, "auth.sessionIdleDays", "30"),
         (20, "auth.sessionMaxDays", "180"),
@@ -249,7 +249,7 @@ fn settings_defaults() {
     );
     assert_eq!(
         [s.access_token_seconds, s.refresh_grace_seconds, s.session_idle_days, s.session_max_days, s.session_keep_days, s.event_keep_days],
-        [600, 30, 30, 180, 30, 365]
+        [600, 60, 30, 180, 30, 365]
     );
     assert_eq!(s.refresh_previous_max_seconds, 604800);
     assert_eq!([s.password_min_length, s.argon2_memory_kib, s.argon2_iterations, s.argon2_lanes, s.hash_concurrency], [12, 19456, 2, 1, 2]);

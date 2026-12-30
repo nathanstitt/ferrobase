@@ -14,6 +14,9 @@ pub const EVENTS: &[&str] = &[
     "sign_out",
     "sign_out.all",
     "session.reuse",
+    // The refresh of a lost answer (G114): a new candidate, and a late copy of an anchor.
+    "session.reissue",
+    "session.late_refresh",
     "session.expired",
     "password.changed",
     "password.reset",

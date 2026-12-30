@@ -103,9 +103,9 @@ fn spec_route_ids() -> BTreeSet<String> {
 const LATER_ROUTES: [(&str, &str, &str); 3] =
     [("R54", "POST", "/app-passwords"), ("R55", "GET", "/tokens/current"), ("R56", "DELETE", "/tokens/current")];
 
-/// The events that the DAV spec adds to the names of spec 23 (the spec of the DAV package, section 8.1). They are
-/// events of a spec after part 1c, not events that are built later.
-const LATER_EVENTS: [&str; 3] = ["app_password.created", "app_password.revoked", "basic_signin"];
+/// The events that later specs add to the names of spec 23 (the spec of the DAV package, section 8.1; the G114 refresh
+/// design). They are events of a spec after part 1c, not events that are built later.
+const LATER_EVENTS: [&str; 5] = ["app_password.created", "app_password.revoked", "basic_signin", "session.reissue", "session.late_refresh"];
 
 /// The control ops that later specs add to the 22 of spec 26.2 (plan dav-1a, ruling 13; the remote CLI spec, the
 /// command `ferrobase auth api-token`; plan 9-2, ruling 30 and owner answer Q1; the package-sessions plan, Task 5).
@@ -525,7 +525,18 @@ async fn scripted_run() -> (TestAuth, Seen) {
     let rotated = seen.post(&http, "/api/auth/refresh", json!({"refreshToken": first_refresh})).await;
     assert_eq!(rotated.status, 200, "{rotated:?}");
     seen.session(&rotated.json());
-    auth.clock().advance(Duration::from_secs(31));
+    // session.reissue: the anchor after its window. session.late_refresh: the anchor after the use of B.
+    auth.clock().advance(Duration::from_secs(61));
+    let again = seen.post(&http, "/api/auth/refresh", json!({"refreshToken": first_refresh})).await;
+    assert_eq!(again.status, 200, "{again:?}");
+    seen.session(&again.json());
+    let held = rotated.json()["refreshToken"].clone();
+    let confirmed = seen.post(&http, "/api/auth/refresh", json!({"refreshToken": held})).await;
+    assert_eq!(confirmed.status, 200, "{confirmed:?}");
+    seen.session(&confirmed.json());
+    let late = seen.post(&http, "/api/auth/refresh", json!({"refreshToken": first_refresh})).await;
+    assert_eq!(late.status, 409, "{late:?}");
+    auth.clock().advance(Duration::from_secs(61));
     let reuse = seen.post(&http, "/api/auth/refresh", json!({"refreshToken": first_refresh})).await;
     assert_eq!(reuse.status, 401, "{reuse:?}");
 

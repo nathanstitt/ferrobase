@@ -64,7 +64,9 @@ async fn each_event_of_this_task() {
     let token_a = reused["refreshToken"].as_str().expect("refreshToken");
     let rotated = client.post("/api/auth/refresh", &json!({"refreshToken": token_a})).await;
     assert_eq!(rotated.status, 200, "{rotated:?}");
-    auth.clock().advance(Duration::from_secs(31));
+    let token_b = rotated.json()["refreshToken"].as_str().expect("refreshToken").to_string();
+    assert_eq!(client.post("/api/auth/refresh", &json!({"refreshToken": token_b})).await.status, 200);
+    auth.clock().advance(Duration::from_secs(61));
     let reuse = client.post("/api/auth/refresh", &json!({"refreshToken": token_a})).await;
     assert_eq!(code(&reuse), "invalid_refresh");
     // A session that the trim ends at its idle limit.
@@ -170,7 +172,7 @@ async fn events_have_no_secret() {
     let other = auth.sign_in(&user).await;
     keep(&bearer.send("DELETE", &format!("/api/auth/sessions/{}", other.session), Some("application/json"), Vec::new()).await);
     keep(&client.post("/api/auth/sign-out", &json!({"refreshToken": refresh_b})).await);
-    auth.clock().advance(Duration::from_secs(31));
+    auth.clock().advance(Duration::from_secs(61));
     keep(&client.post("/api/auth/refresh", &json!({"refreshToken": signed.refresh_token})).await);
     let last = auth.sign_in(&user).await;
     keep(&client.clone().with_bearer(&last.access_token).post("/api/auth/sign-out-all", &json!({})).await);

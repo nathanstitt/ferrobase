@@ -463,7 +463,9 @@ const DESIGN_TABLE: &[(&str, &[&str])] = &[
     ("sign_in.failed_suppressed", &["method", "purpose", "protocol", "reason", "count"]),
     ("sign_out", &[]),
     ("sign_out.all", &["apiTokens"]),
-    ("session.reuse", &["session"]),
+    ("session.reuse", &["session", "cause"]),
+    ("session.reissue", &["session", "generation", "reissues", "cause"]),
+    ("session.late_refresh", &["session", "generation"]),
     ("session.expired", &["reason"]),
     ("password.changed", &[]),
     ("password.reset", &[]),
@@ -917,8 +919,18 @@ async fn manager_payloads_hold_no_secret() {
     assert_eq!(failed.status, 401, "{failed:?}");
     let rotated = auth.http().post("/api/auth/refresh", &json!({"refreshToken": signed.refresh_token})).await;
     ok(&rotated, "the refresh");
-    secrets.reply(&rotated);
-    auth.clock().advance(Duration::from_secs(31));
+    let held = secrets.reply(&rotated)["refreshToken"].clone();
+    // session.reissue (the anchor after its window), session.late_refresh (the anchor after the use of B).
+    auth.clock().advance(Duration::from_secs(61));
+    let again = auth.http().post("/api/auth/refresh", &json!({"refreshToken": signed.refresh_token})).await;
+    ok(&again, "the reissue");
+    secrets.reply(&again);
+    let confirmed = auth.http().post("/api/auth/refresh", &json!({"refreshToken": held})).await;
+    ok(&confirmed, "the use of B");
+    secrets.reply(&confirmed);
+    let late = auth.http().post("/api/auth/refresh", &json!({"refreshToken": signed.refresh_token})).await;
+    assert_eq!(late.status, 409, "{late:?}");
+    auth.clock().advance(Duration::from_secs(61));
     let reused = auth.http().post("/api/auth/refresh", &json!({"refreshToken": signed.refresh_token})).await;
     assert_eq!(reused.status, 401, "{reused:?}");
 

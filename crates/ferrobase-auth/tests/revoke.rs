@@ -193,7 +193,9 @@ async fn revoke_refresh_reuse() {
     let first = scene.a1.signed.refresh_token.clone();
     let rotated = scene.auth.http().post("/api/auth/refresh", &json!({"refreshToken": first})).await;
     assert_eq!(rotated.status, 200, "{rotated:?}");
-    scene.auth.clock().advance(Duration::from_secs(31));
+    let second = rotated.json()["refreshToken"].clone();
+    assert_eq!(scene.auth.http().post("/api/auth/refresh", &json!({"refreshToken": second})).await.status, 200);
+    scene.auth.clock().advance(Duration::from_secs(61));
     let reuse = scene.auth.http().post("/api/auth/refresh", &json!({"refreshToken": first})).await;
     assert_eq!(code(&reuse), "invalid_refresh");
     assert_revoked(&mut scene, a1, 4003, true).await;

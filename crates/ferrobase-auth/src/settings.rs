@@ -130,7 +130,8 @@ pub struct AuthSettings {
     pub urls: AuthUrls,
     /// `auth.accessTokenSeconds`.
     pub access_token_seconds: u32,
-    /// `auth.refreshGraceSeconds`.
+    /// `auth.refreshGraceSeconds`: the window of each refresh candidate, and the late window after its confirmation
+    /// (G114).
     pub refresh_grace_seconds: u32,
     /// `auth.refreshPreviousMaxSeconds`: the cap of an open anchor, from its rotation (G114).
     pub refresh_previous_max_seconds: u32,
@@ -282,7 +283,7 @@ impl AuthSettings {
         key("auth.urls.oauthReturn", SettingKind::Template, ""),
         key("auth.urls.oauthReturnNative", SettingKind::NativeTemplate, ""),
         int("auth.accessTokenSeconds", "600", 60, 3600),
-        int("auth.refreshGraceSeconds", "30", 0, 120),
+        int("auth.refreshGraceSeconds", "60", 0, 120),
         int("auth.refreshPreviousMaxSeconds", "604800", 0, 2_592_000),
         int("auth.sessionIdleDays", "30", 1, 3650),
         int("auth.sessionMaxDays", "180", 1, 3650),
