@@ -2,7 +2,7 @@
 //!
 //! The auth crate owns the table `_settings`, the re-read of the actor and the events. The binary owns the checks of the
 //! value: it gives them as a [`SettingCheck`], which runs inside the write transaction.
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::atomic::Ordering};
 
 use ferrobase_data::WriteError;
 use ferrobase_sync::auth::SessionKind;
@@ -85,6 +85,9 @@ pub struct SettingWritten {
     pub removed: bool,
     /// The value that was in use before the write.
     pub old: Option<Value>,
+    /// The place of the write among the setting writes of this start: a later commit has a larger number. A live value
+    /// takes it, so that an earlier write cannot replace a later one.
+    pub order: u64,
 }
 
 impl Auth {
@@ -138,7 +141,7 @@ impl Auth {
         let (kind, call_group) = (write.kind, write.call_group.clone());
         let refusal = Refusal::default();
         let kept = refusal.clone();
-        let (settings, timer) = (self.settings.clone(), self.timer.clone());
+        let (settings, timer, orders) = (self.settings.clone(), self.timer.clone(), self.setting_orders.clone());
         let (caller_kind, acting, from) = (caller.kind, actor.clone(), source.clone());
         let written = self.db.system_write_as(actor.audit_kind(), Vec::new(), move |tx| {
             let now = timer.now_ms();
@@ -178,7 +181,9 @@ impl Auth {
                 extra: event_detail(&write, old.as_ref()),
             };
             record_operator_in(tx, write.kind, event)?;
-            Ok(SettingWritten { removed, old })
+            // The one writer thread runs this closure and commits it before the next one: this is the commit order.
+            let order = orders.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(SettingWritten { removed, old, order })
         });
         match written {
             Ok((_, written)) => Ok(written),
@@ -195,12 +200,20 @@ impl Auth {
     /// The live value of `api.tokenStepUp`: the step-up check of each operator change reads it.
     #[must_use]
     pub fn token_step_up(&self) -> TokenStepUp {
-        *self.token_step_up.borrow()
+        self.token_step_up.borrow().1
     }
 
-    /// Sets the live value of `api.tokenStepUp`. Call it after the commit of the change.
-    pub fn set_token_step_up(&self, value: TokenStepUp) {
-        self.token_step_up.send_replace(value);
+    /// Sets the live value of `api.tokenStepUp`. Call it after the commit of the change, with the `order` of its
+    /// [`SettingWritten`]. A value whose order is not newer than that of the live value is dropped, so two writes that
+    /// end at the same time leave the value of the later commit.
+    pub fn set_token_step_up(&self, order: u64, value: TokenStepUp) {
+        self.token_step_up.send_if_modified(|live| {
+            let newer = order > live.0;
+            if newer {
+                *live = (order, value);
+            }
+            newer
+        });
     }
 
     /// Writes the operator event `kind` in its own write: an event of a change that the server makes with no request,

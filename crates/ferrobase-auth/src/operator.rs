@@ -263,7 +263,7 @@ pub const OPERATOR_EVENTS: &[(&str, &[&str])] = &[
     // key for a value.
     ("operator.settings.set", &["group", "fn", "outcome", "key", "value", "old", "changed", "truncated", "count"]),
     ("operator.settings.removed", &["group", "fn", "outcome", "key", "old", "changed", "truncated", "count"]),
-    ("operator.settings.api_token_step_up", &["group", "fn", "outcome", "key", "old", "new", "truncated", "count"]),
+    ("operator.settings.api_token_step_up", &["group", "fn", "outcome", "key", "old", "new", "changed", "truncated", "count"]),
     ("operator.secrets.set", &["group", "fn", "outcome", "key", "count"]),
     ("operator.secrets.removed", &["group", "fn", "outcome", "key", "count"]),
     ("operator.mfa.set", &["group", "fn", "outcome", "value", "count"]),

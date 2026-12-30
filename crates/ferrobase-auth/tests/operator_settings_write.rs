@@ -130,7 +130,7 @@ async fn a_write_stores_the_row_and_its_event() {
     let owner = owner(&auth).await;
     let write = write_of("backup.schedule", SettingChange::Set(json!("0 3 * * *")));
     let written = run(&auth, &owner, write, in_use(Some(json!("0 2 * * *")))).expect("the write");
-    assert_eq!(written, SettingWritten { removed: false, old: Some(json!("0 2 * * *")) });
+    assert_eq!(written, SettingWritten { removed: false, old: Some(json!("0 2 * * *")), order: 1 });
     let stored = ("\"0 3 * * *\"".to_string(), Some(owner.user.id.clone()));
     assert_eq!(rows(&auth), BTreeMap::from([("backup.schedule".to_string(), stored)]));
     let event = only_event(&auth);
@@ -179,9 +179,9 @@ async fn a_remove_deletes_the_row_and_says_if_one_went() {
     run(&auth, &owner, write_of("backup.keep", SettingChange::Set(json!(5))), in_use(None)).expect("a set");
     let remove = || write_of("backup.keep", SettingChange::Remove);
     let first = run(&auth, &owner, remove(), in_use(Some(json!(5)))).expect("a remove");
-    assert_eq!(first, SettingWritten { removed: true, old: Some(json!(5)) });
+    assert_eq!(first, SettingWritten { removed: true, old: Some(json!(5)), order: 2 });
     let second = run(&auth, &owner, remove(), in_use(Some(json!(7)))).expect("a remove of no row");
-    assert_eq!(second, SettingWritten { removed: false, old: Some(json!(7)) });
+    assert_eq!(second, SettingWritten { removed: false, old: Some(json!(7)), order: 3 });
     assert!(rows(&auth).is_empty());
     let removes: Vec<Value> = events(&auth).into_iter().filter(|event| event.event == REMOVED).map(|event| event.detail).collect();
     let detail = |old: u32| json!({"group": "settings:backup", "fn": "remove", "outcome": "ok", "key": "backup.keep", "old": old});
@@ -307,6 +307,43 @@ async fn the_step_up_write_has_old_and_new() {
     assert_eq!(event.detail, detail);
 }
 
+/// Two writes commit `off`, then `required`. Their callers set the live value in the other order: the value of the
+/// later commit stays.
+#[tokio::test]
+async fn an_earlier_write_applied_late_does_not_replace_a_later_one() {
+    let auth = TestAuth::start(patch()).await;
+    let root = superuser(&auth).await;
+    let write = |value: &str| {
+        let write = SettingWrite {
+            need: WriteNeed::SuperuserSession,
+            call_group: group("settings:api"),
+            kind: STEP_UP,
+            ..write_of("api.tokenStepUp", SettingChange::Set(json!(value)))
+        };
+        run(&auth, &root, write, in_use(None)).expect("the write").order
+    };
+    let (off, required) = (write("off"), write("required"));
+    assert!(required > off, "the order of the commits: {off}, {required}");
+    auth.auth().set_token_step_up(required, TokenStepUp::Required);
+    auth.auth().set_token_step_up(off, TokenStepUp::Off);
+    assert_eq!(auth.auth().token_step_up(), TokenStepUp::Required);
+}
+
+/// A sensitive key has no value in its event, also when the event is the one of `api.tokenStepUp`.
+#[tokio::test]
+async fn a_sensitive_step_up_write_is_written() {
+    let auth = TestAuth::start(patch()).await;
+    let root = superuser(&auth).await;
+    let write = SettingWrite {
+        need: WriteNeed::SuperuserSession,
+        kind: STEP_UP,
+        sensitive: true,
+        ..write_of("api.tokenStepUp", SettingChange::Set(json!("off")))
+    };
+    run(&auth, &root, write, in_use(Some(json!("required")))).expect("the write");
+    assert_eq!(only_event(&auth).detail["changed"], true);
+}
+
 #[test]
 fn the_need_of_a_write() {
     let user = |superuser: bool, api_token: bool| Actor::User {
@@ -395,10 +432,10 @@ async fn the_token_step_up_cell_is_read_by_the_step_up_check() {
     };
     assert_eq!(auth.auth().token_step_up(), TokenStepUp::Required);
     assert_eq!(check(), "grant_missing");
-    auth.auth().set_token_step_up(TokenStepUp::Off);
+    auth.auth().set_token_step_up(1, TokenStepUp::Off);
     assert_eq!(auth.auth().token_step_up(), TokenStepUp::Off);
     assert_eq!(check(), "notRequired");
-    auth.auth().set_token_step_up(TokenStepUp::Required);
+    auth.auth().set_token_step_up(2, TokenStepUp::Required);
     assert_eq!(check(), "grant_missing");
 }
 
