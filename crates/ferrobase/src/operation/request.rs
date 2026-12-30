@@ -1,5 +1,5 @@
 //! The request of a package operation (plan 4c, rulings 3, 4, 6 and 24): what the operator asked, and its end.
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use ferrobase_packages::{
     grants::GrantSpec,
@@ -145,10 +145,12 @@ pub enum Actor {
     Start,
     /// A `SIGHUP` of `serve`.
     Sighup,
+    /// The server itself: an automatic upgrade.
+    System,
 }
 
 impl Actor {
-    /// The text of `_package_ops.actor`: `cli`, `cli:<uid>`, `start` or `sighup`.
+    /// The text of `_package_ops.actor`: `cli`, `cli:<uid>`, `start`, `sighup` or `system`.
     #[must_use]
     pub fn text(self) -> String {
         match self {
@@ -156,6 +158,7 @@ impl Actor {
             Actor::CliPeer(uid) => format!("cli:{uid}"),
             Actor::Start => "start".to_string(),
             Actor::Sighup => "sighup".to_string(),
+            Actor::System => "system".to_string(),
         }
     }
 }
@@ -186,6 +189,12 @@ pub struct OpRequest {
     pub grants: Vec<GrantSpec>,
     /// `--grant-all`: each capability that an operator package of the operation asks.
     pub grant_all: bool,
+    /// An automatic upgrade and its way back: each asked npm package keeps its stored range, not the text of the request.
+    /// No control-op argument and no CLI flag sets it.
+    pub keep_range: bool,
+    /// The version that each named package must have when the operation takes the one-run mutex, else `set_changed`. No
+    /// control-op argument and no CLI flag sets it.
+    pub expect_from: BTreeMap<String, String>,
     /// Who asked.
     pub actor: Actor,
 }

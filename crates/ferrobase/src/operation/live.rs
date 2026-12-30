@@ -9,6 +9,7 @@
 //! one hold of the writer: the backup, the migration transaction, the release of the imported native updates and the
 //! swap; (7) the load of the update service, the close of the sockets that are now stale, then the drain of the old pool.
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
         Arc, PoisonError, Weak,
@@ -19,7 +20,12 @@ use std::{
 
 use ferrobase_auth::{Auth, AuthError};
 use ferrobase_build::Platform;
-use ferrobase_data::{Database, PackageName, files::Files, grants::Grants, package_ops::OpState};
+use ferrobase_data::{
+    Database, PackageName,
+    files::Files,
+    grants::Grants,
+    package_ops::{OpRow, OpState},
+};
 use ferrobase_js::{Cron, Jobs, Pool};
 use ferrobase_packages::{grants::GrantSpec, rust_package::RustPackages};
 use ferrobase_sync::{protocol::ClientPlatform, server::Hub};
@@ -99,8 +105,9 @@ pub(crate) struct Operations {
     starting: tokio::sync::watch::Sender<usize>,
     /// The task of the operation that runs, or that ran last.
     task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// Goes up at the end of each operation: `package.ops` with `wait` reads the row again.
-    ends: tokio::sync::watch::Sender<u64>,
+    /// The id of the operation whose task runs. It changes at the start and at the end of each task (at the end after
+    /// the one-run mutex is free): `package.ops` with `wait` and `wait_end` read the row again.
+    ends: tokio::sync::watch::Sender<Option<String>>,
 }
 
 /// The strong handles of one operation, taken at its start and held to its end.
@@ -504,6 +511,61 @@ fn storage(error: impl std::fmt::Display) -> AuthError {
     AuthError::storage(error.to_string())
 }
 
+/// The request of the system path: an automatic upgrade or its way back. It has no `allowDataLoss` and no grant.
+pub(crate) struct SystemRequest {
+    /// The specs, as on the command line.
+    pub(crate) specs: Vec<String>,
+    /// The plan, and nothing written.
+    pub(crate) dry_run: bool,
+    /// [`OpRequest::keep_range`].
+    pub(crate) keep_range: bool,
+    /// [`OpRequest::expect_from`].
+    pub(crate) expect_from: BTreeMap<String, String>,
+}
+
+fn supervised() -> AuthError {
+    AuthError::new(
+        "package_ops_supervised",
+        409,
+        "this server is an org of a shard: its supervisor runs each package operation with no server (close the org, `ferrobase package … --data`, `ferrobase build --data`, open)",
+    )
+}
+
+fn needs_app_source() -> AuthError {
+    AuthError::new(
+        "needs_app_source",
+        409,
+        "this server serves a prebuilt directory: a package operation builds the app, so it needs a server of the app source",
+    )
+}
+
+fn specs_of(kind: OpKind, texts: &[String]) -> Result<Vec<Spec>, OpRefused> {
+    texts.iter().map(|text| Spec::parse(kind, text).map_err(|text| OpRefused::of_text(&text, "invalid_spec"))).collect()
+}
+
+/// The refusal `set_changed` when a package of `expected` has no row, or another version than the one that it names.
+fn set_changed(expected: &BTreeMap<String, String>, rows: &[ferrobase_data::PackageRow]) -> Option<OpRefused> {
+    let changed: Vec<&str> = expected
+        .iter()
+        .filter(|(name, version)| !rows.iter().any(|row| row.name == **name && row.version == **version))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if changed.is_empty() {
+        return None;
+    }
+    let message = format!("the installed version of {} changed since the plan of this operation", changed.join(", "));
+    Some(OpRefused::new("set_changed", message))
+}
+
+/// The row of the operation `id`.
+async fn row_of(database: Arc<Database>, id: String) -> Result<OpRow, AuthError> {
+    let of = id.clone();
+    blocking(move || database.op(&of))
+        .await?
+        .map_err(storage)?
+        .ok_or_else(|| AuthError::new("operation_unknown", 404, format!("no operation has the id {id}")))
+}
+
 /// The answer of a refusal of a plan: `{refused: {code, message, details}}`. Its code is a code of the planner or of a
 /// step-1 check, which the CLI shows as it shows a refusal with no server.
 fn refusal(refused: &OpRefused) -> Value {
@@ -531,7 +593,7 @@ impl Operations {
             stop: tokio::sync::watch::Sender::new(false),
             starting: tokio::sync::watch::Sender::new(0),
             task: std::sync::Mutex::new(None),
-            ends: tokio::sync::watch::Sender::new(0),
+            ends: tokio::sync::watch::Sender::new(None),
         })
     }
 
@@ -557,11 +619,7 @@ impl Operations {
             _ => return Err(AuthError::new("unknown_op", 400, "this server has no such op")),
         };
         if self.parts.supervised {
-            return Err(AuthError::new(
-                "package_ops_supervised",
-                409,
-                "this server is an org of a shard: its supervisor runs each package operation with no server (close the org, `ferrobase package … --data`, `ferrobase build --data`, open)",
-            ));
+            return Err(supervised());
         }
         let kind = match change {
             Change::Set(kind) => kind,
@@ -675,7 +733,6 @@ impl Operations {
 
     /// Steps 1 and 2 of `package.<kind>`, and the task of the other steps; the answer comes at once (ruling 25).
     async fn start(self: &Arc<Self>, kind: OpKind, args: Value, actor: Actor) -> Result<Value, AuthError> {
-        let _starting = self.starting();
         let arguments: OpArguments = ferrobase_json::from_value(args).map_err(|_| {
             AuthError::new(
                 "invalid_request",
@@ -684,23 +741,16 @@ impl Operations {
             )
         })?;
         if self.parts.prebuilt {
-            return Err(AuthError::new(
-                "needs_app_source",
-                409,
-                "this server serves a prebuilt directory: a package operation builds the app, so it needs a server of the app source",
-            ));
+            return Err(needs_app_source());
         }
         let grants = match parse_grants(&arguments.grants) {
             Ok(grants) => grants,
             Err(refused) => return Ok(refusal(&refused)),
         };
-        let mut specs = Vec::with_capacity(arguments.specs.len());
-        for text in &arguments.specs {
-            match Spec::parse(kind, text) {
-                Ok(spec) => specs.push(spec),
-                Err(text) => return Ok(refusal(&OpRefused::of_text(&text, "invalid_spec"))),
-            }
-        }
+        let specs = match specs_of(kind, &arguments.specs) {
+            Ok(specs) => specs,
+            Err(refused) => return Ok(refusal(&refused)),
+        };
         let request = OpRequest {
             kind,
             specs,
@@ -712,14 +762,91 @@ impl Operations {
             new_store_binary: arguments.new_store_binary,
             grants,
             grant_all: arguments.grant_all,
+            keep_range: false,
+            expect_from: BTreeMap::new(),
             actor,
         };
+        self.begin(request).await
+    }
+
+    /// The system path of an automatic upgrade and of its way back: as `package.<kind>` of the control socket, with the
+    /// actor `system`, no `allowDataLoss` and no grant.
+    #[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "the scheduler of automatic upgrades calls it"))]
+    pub(crate) async fn run_system(self: &Arc<Self>, kind: OpKind, request: SystemRequest) -> Result<Value, AuthError> {
+        let SystemRequest { specs: texts, dry_run, keep_range, expect_from } = request;
+        // The two refusals of `run` and `start` that hold for each caller.
+        if self.parts.supervised {
+            return Err(supervised());
+        }
+        if self.parts.prebuilt {
+            return Err(needs_app_source());
+        }
+        let specs = match specs_of(kind, &texts) {
+            Ok(specs) => specs,
+            Err(refused) => return Ok(refusal(&refused)),
+        };
+        let request = OpRequest {
+            kind,
+            specs,
+            dry_run,
+            allow_data_loss: false,
+            files_gone: false,
+            skip_memory_check: false,
+            keep_prebuilt_native: false,
+            new_store_binary: false,
+            grants: Vec::new(),
+            grant_all: false,
+            keep_range,
+            expect_from,
+            actor: Actor::System,
+        };
+        self.begin(request).await
+    }
+
+    /// The row of the operation `id` when it ended: after its task too, so the one-run mutex of it is free.
+    ///
+    /// # Errors
+    /// `operation_unknown`, a storage error, or `unavailable_here` when `serve` stops before the end.
+    #[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "the scheduler of automatic upgrades calls it"))]
+    pub(crate) async fn wait_end(&self, id: &str) -> Result<OpRow, AuthError> {
+        let database = self.parts.database.upgrade().ok_or_else(stopping)?;
+        let mut ends = self.ends.subscribe();
+        let mut stop = self.stop.subscribe();
+        loop {
+            // Read before the row: a task that ends after this read sends a change.
+            let runs = ends.borrow_and_update().as_deref() == Some(id);
+            let row = row_of(database.clone(), id.to_string()).await?;
+            if !runs && !matches!(row.state, OpState::Planned | OpState::Running) {
+                return Ok(row);
+            }
+            if *stop.borrow() {
+                return Err(stopping());
+            }
+            tokio::select! {
+                changed = ends.changed() => if changed.is_err() { return Err(stopping()) },
+                _ = stop.wait_for(|stopped| *stopped) => {}
+            }
+        }
+    }
+
+    /// Steps 1 and 2 of one request, and the task of the other steps.
+    async fn begin(self: &Arc<Self>, request: OpRequest) -> Result<Value, AuthError> {
+        let _starting = self.starting();
         if *self.stop.borrow() {
             return Err(stopping());
         }
         // Held from step 1 to the end of step 7 (Global Constraints); a refusal names the holder (ruling 2).
         let mut guard = RunGuard::new(self.parts.one_run.try_take(HOLDER_OPERATION)?);
         let context = self.context().ok_or_else(stopping)?;
+        // Read under the mutex: no operation changes a version from here to the end of this one.
+        if !request.expect_from.is_empty() {
+            let database = context.database.clone();
+            let rows = blocking(move || database.package_rows()).await?.map_err(storage)?;
+            if let Some(refused) = set_changed(&request.expect_from, &rows) {
+                tracing::error!(code = %refused.code, "operation_refused: {refused}");
+                return Ok(refusal(&refused));
+            }
+        }
         let mut dir = self.dir();
         let (app_dir, data) = (self.parts.app_dir.clone(), self.parts.data.clone());
         let planned = plan_step(&app_dir, &data, &request, &mut dir, self.parts.rust_packages.clone(), MemoryCheck::AtLoad).await;
@@ -747,7 +874,8 @@ impl Operations {
         if *self.stop.borrow() {
             return Err(stopping());
         }
-        let (database, plan, kind_text, actor_text) = (context.database.clone(), planned.plan.clone(), request.kind.as_str(), actor.text());
+        let (database, plan, kind_text, actor_text) =
+            (context.database.clone(), planned.plan.clone(), request.kind.as_str(), request.actor.text());
         let id = blocking(move || {
             #[cfg(feature = "test-support")]
             if fault::is(OpFault::Begin) {
@@ -772,6 +900,7 @@ impl Operations {
     fn spawn_task(self: &Arc<Self>, task: Task, ended: Option<tokio::sync::oneshot::Sender<()>>) -> tokio::task::JoinHandle<()> {
         let this = self.clone();
         let (database, id) = (task.context.database.clone(), task.id.clone());
+        self.ends.send_replace(Some(id.clone()));
         ferrobase_log::spawn(async move {
             let run = std::panic::AssertUnwindSafe(this.run_task(task));
             if futures_util::FutureExt::catch_unwind(run).await.is_err() {
@@ -790,8 +919,13 @@ impl Operations {
                     Ok(Err(error)) => tracing::error!(operation = %id, error = %error, "the end of the operation was not recorded"),
                     Err(error) => tracing::error!(operation = %id, error = %error.message, "the end of the operation was not recorded"),
                 }
-                this.ends.send_modify(|count| *count += 1);
             }
+            // The task is over, so its guard of the one-run mutex is dropped; a task that began since then keeps its id.
+            this.ends.send_modify(|running| {
+                if running.as_deref() == Some(id.as_str()) {
+                    *running = None;
+                }
+            });
             if let Some(ended) = ended {
                 let _ = ended.send(());
             }
@@ -875,6 +1009,8 @@ impl Operations {
             // A base set takes no grant: each app package gets what its manifest asks (ruling 11 of plan 4f).
             grants: Vec::new(),
             grant_all: false,
+            keep_range: false,
+            expect_from: BTreeMap::new(),
             actor: Actor::Sighup,
         };
         // The task of the operation is the one that a stop of `serve` waits for (ruling 51); the reload waits for its end.
@@ -1022,7 +1158,6 @@ impl Operations {
         // a failure), then what no row names is deleted. A panic of the task drops the guard too, so it trims as well.
         drop(guard);
         drop(context);
-        self.ends.send_modify(|count| *count += 1);
     }
 
     /// The stop of `serve`, or `work` (a step before the hold): a stop cancels the step (ruling 51).
@@ -1241,6 +1376,8 @@ impl Operations {
         // An operation that keeps the schema version and the client build id (server code only) leaves each proven client
         // current: it must not close it (I1 of the final review).
         let keeps_clients = next_generation.schema_version == old.schema_version && next_generation.client_build_id == old.client_build_id;
+        #[cfg(feature = "test-support")]
+        let upgrade = request.kind == OpKind::Upgrade;
         let swap = {
             let (site, live, hub) = (context.site.clone(), context.live.clone(), context.hub.clone());
             let (new_pool, new_site, version, client_build) =
@@ -1248,7 +1385,7 @@ impl Operations {
             let (id, releases, swapped) = (id.to_string(), releases.clone(), swapped.clone());
             move || {
                 #[cfg(feature = "test-support")]
-                if fault::is(OpFault::SwapPanicEarly) {
+                if fault::is(OpFault::SwapPanicEarly) || (upgrade && fault::is(OpFault::SwapPanicEarlyUpgrade)) {
                     std::panic::panic_any("the swap panicked before its first replacement (test fault)");
                 }
                 // Pointer replacements only (ruling 17): no lock that a writer command can wait for. The publish of the
@@ -1710,11 +1847,7 @@ impl Operations {
         let mut stop = self.stop.subscribe();
         loop {
             ends.borrow_and_update();
-            let (reader, of) = (database.clone(), id.clone());
-            let row = blocking(move || reader.op(&of))
-                .await?
-                .map_err(storage)?
-                .ok_or_else(|| AuthError::new("operation_unknown", 404, format!("no operation has the id {id}")))?;
+            let row = row_of(database.clone(), id.clone()).await?;
             let active = matches!(row.state, OpState::Planned | OpState::Running);
             if !wait || !active || *stop.borrow() {
                 return serde_json::to_value(row).map_err(storage);

@@ -7,6 +7,11 @@
 //! `POST operator/_test/runs {group, fn, state?, packageOp?}` begins a run as the caller, and
 //! `POST operator/_test/runs/{id} {state?, step?, progress?, result?}` changes it, both through the `RunBoard`. No
 //! product route writes a run yet.
+//!
+//! `POST operator/_test/system-op {kind, specs, dryRun, keepRange, expectFrom}` calls the system path of the package
+//! operations, and for a real operation waits for its end: it answers the dry run, `{refused}`, or the row of the
+//! operation.
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -30,6 +35,8 @@ use super::gate::{self, GateGroup};
 use super::{Logged, OpRoute, OperatorCaller, OperatorService, serve, stopped};
 use crate::data_http::errors::ApiError;
 use crate::data_http::{DataApi, PREFIX, Refusal, json_answer, read_body, run_held};
+use crate::operation::live::SystemRequest;
+use crate::operation::request::OpKind;
 
 /// The function of a test change with no `fn`.
 const DEFAULT_FUNCTION: &str = "test_change";
@@ -52,6 +59,55 @@ pub(super) fn routes() -> Router<Arc<DataApi>> {
         .route(&format!("{PREFIX}/operator/_test/session-change"), post(session_change_route).fallback(other_method_post))
         .route(&format!("{PREFIX}/operator/_test/runs"), post(runs_route).fallback(other_method_post))
         .route(&format!("{PREFIX}/operator/_test/runs/{{id}}"), post(runs_route).fallback(other_method_post))
+        .route(&format!("{PREFIX}/operator/_test/system-op"), post(system_op_route).fallback(other_method_post))
+}
+
+async fn system_op_route(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::TestSystemOp, peer, request).await
+}
+
+/// The body of a test system operation.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SystemOp {
+    kind: String,
+    specs: Vec<String>,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    keep_range: bool,
+    #[serde(default)]
+    expect_from: BTreeMap<String, String>,
+}
+
+/// Runs an operation of the system path, and waits for the end of a real one.
+pub(super) async fn system_op(
+    api: &DataApi,
+    service: &OperatorService,
+    checked: OperatorCaller,
+    parts: &axum::http::request::Parts,
+    body: &mut Option<Body>,
+    request_id: &str,
+) -> Result<Response, Refusal> {
+    let bytes = read_body(api, &parts.headers, body).await?;
+    let invalid = || Box::new(ApiError::invalid_request("the body is not of the form of a test system operation").response());
+    let SystemOp { kind, specs, dry_run, keep_range, expect_from } = ferrobase_json::from_slice(&bytes).map_err(|_| invalid())?;
+    let kind = match kind.as_str() {
+        "upgrade" => OpKind::Upgrade,
+        "downgrade" => OpKind::Downgrade,
+        _ => return Err(invalid()),
+    };
+    let Some(operations) = service.operations.clone() else {
+        return Err(Box::new(ApiError::new(503, "unavailable_here", "this server runs no package operations").response()));
+    };
+    // The wait of an operation holds no place of a request in flight.
+    drop(checked);
+    let failed = |error| super::auth_refusal(&error, request_id);
+    let answer = operations.run_system(kind, SystemRequest { specs, dry_run, keep_range, expect_from }).await.map_err(failed)?;
+    match answer.get("operation").and_then(Value::as_str) {
+        Some(id) => Ok(json_answer(&json!(operations.wait_end(id).await.map_err(failed)?))),
+        None => Ok(json_answer(&answer)),
+    }
 }
 
 async fn runs_route(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {

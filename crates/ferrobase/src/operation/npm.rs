@@ -63,6 +63,9 @@ pub(crate) fn refused_of(refusal: &PlanRefusal) -> OpRefused {
 /// What the request asks of npm: the asked packages and the packages that go away.
 struct Work {
     asked: Vec<Asked>,
+    /// With [`OpRequest::keep_range`]: the stored range of each asked package, which the plan takes in place of the
+    /// text of the request.
+    kept_ranges: BTreeMap<NpmName, String>,
     /// The package names that the operation changes or removes.
     named: BTreeSet<String>,
     removed: Vec<PackageName>,
@@ -87,7 +90,8 @@ fn exact_request(text: &str) -> Result<Request, PlanRefusal> {
 }
 
 fn classify(request: &OpRequest, installed: &[PackageRow]) -> Result<Work, PlanRefusal> {
-    let mut work = Work { asked: Vec::new(), named: BTreeSet::new(), removed: Vec::new() };
+    let mut work = Work { asked: Vec::new(), kept_ranges: BTreeMap::new(), named: BTreeSet::new(), removed: Vec::new() };
+    let keep_range = request.keep_range;
     for spec in &request.specs {
         match (request.kind, spec) {
             (_, Spec::Npm(install)) => {
@@ -127,6 +131,9 @@ fn classify(request: &OpRequest, installed: &[PackageRow]) -> Result<Work, PlanR
                 };
                 let package = PackageName::parse(name).map_err(|error| refusal("invalid_spec", error.to_string()))?;
                 let npm = NpmName::parse(&npm).map_err(|error| refusal(error.code, error.message))?;
+                if keep_range && let Some(range) = range_of(row) {
+                    work.kept_ranges.insert(npm.clone(), range);
+                }
                 work.asked.push(Asked { npm, request, package: Some(package) });
                 work.named.insert(name.clone());
             }
@@ -176,7 +183,7 @@ fn plan_json(solution: &Solution, work: &Work, rows: &[LockRow], locked: &[LockR
             let integrity =
                 rows.iter().find(|row| row.name == each.npm.as_str() && row.version == version).map(|row| row.integrity.clone());
             let range = match work.asked.iter().find(|asked| asked.npm == each.npm) {
-                Some(asked) => stored_range(&asked.request, version),
+                Some(asked) => work.kept_ranges.get(&each.npm).cloned().unwrap_or_else(|| stored_range(&asked.request, version)),
                 None => peer_range(version),
             };
             json!({
@@ -631,6 +638,8 @@ mod tests {
             new_store_binary: false,
             grants: Vec::new(),
             grant_all: false,
+            keep_range: false,
+            expect_from: BTreeMap::new(),
             actor: super::super::request::Actor::Cli,
         }
     }

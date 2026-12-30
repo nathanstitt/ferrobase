@@ -1652,6 +1652,8 @@ mod tests {
             new_store_binary: false,
             grants: Vec::new(),
             grant_all: false,
+            keep_range: false,
+            expect_from: std::collections::BTreeMap::new(),
             actor: super::super::request::Actor::Cli,
         };
         let mut plan = Box::pin(plan_step(&app, &data, &request, &mut dir, RustPackages::default(), MemoryCheck::InPlan));

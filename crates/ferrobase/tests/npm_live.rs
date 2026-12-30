@@ -547,6 +547,115 @@ fn crm_answer(version: &str) -> (u16, String) {
     (200, format!("crm {version} debug-4.0.0+ms-2.1.0 nanoid-5.0.0"))
 }
 
+// ---- the system path of an automatic upgrade ----
+
+/// `POST operator/_test/system-op` as `ann`: the dry run, `{refused}`, or the row of the ended operation.
+async fn system_op(url: String, token: String, body: Value) -> Value {
+    ferrobase_log::spawn_blocking(move || {
+        let request = ureq::post(&url).set("authorization", &format!("Bearer {token}")).set("content-type", "application/json");
+        let response = request.send_string(&body.to_string()).unwrap_or_else(|error| panic!("the system operation: {error}"));
+        serde_json::from_str(&response.into_string().unwrap()).unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+/// A serve with `crm` 1.0.0 installed with the range `^1`, after which the registry has 1.1.0 and 2.0.0 too.
+struct OldCrm {
+    registry: FakeRegistry,
+    fixture: Arc<Fixture>,
+    serving: Serving,
+    token: String,
+}
+
+impl OldCrm {
+    async fn start(env: &[(&'static str, &str)]) -> OldCrm {
+        let registry = FakeRegistry::start([libraries(), vec![package("@acme/crm", vec![crm_version("1.0.0")], "1.0.0")]].concat()).await;
+        let fixture = Arc::new(Fixture::new());
+        let mut all = registry_env(&registry);
+        all.extend(env.iter().map(|(name, value)| (*name, (*value).to_string())));
+        let serving = fixture.serve(&all);
+        let data = fixture.data().to_path_buf();
+        let token = ferrobase_log::spawn_blocking(move || token_for(&data, "ann")).await.unwrap();
+        fixture.op_async(&["install", "@acme/crm@^1"]).await.done();
+        registry.publish(package("@acme/crm", vec![crm_version("1.1.0"), crm_version("2.0.0")], "1.1.0"));
+        OldCrm { registry, fixture, serving, token }
+    }
+
+    async fn system(&self, body: Value) -> Value {
+        system_op(self.serving.url("/api/ferrobase/v1/operator/_test/system-op"), self.token.clone(), body).await
+    }
+
+    /// The stored version and range of `crm`.
+    fn stored(&self) -> (String, String) {
+        let rows = strings(&database(self.fixture.data()), "SELECT version, source FROM _packages WHERE name = 'crm'", []);
+        let source: Value = serde_json::from_str(&rows[0][1]).unwrap();
+        (rows[0][0].clone(), source["range"].as_str().unwrap().to_string())
+    }
+
+    /// The (id, kind, actor) of each operation row.
+    fn op_rows(&self) -> Vec<Vec<String>> {
+        strings(&database(self.fixture.data()), "SELECT id, kind, actor FROM _package_ops ORDER BY rowid", [])
+    }
+}
+
+fn stored(version: &str, range: &str) -> (String, String) {
+    (version.to_string(), range.to_string())
+}
+
+/// An exact system upgrade keeps the stored range, so a later upgrade with no version still moves within it; the row of
+/// the operation names the actor `system`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_system_upgrade_keeps_the_stored_range() {
+    let crm = OldCrm::start(&[]).await;
+    assert_eq!(crm.stored(), stored("1.0.0", "^1"));
+    let ended = crm.system(json!({"kind": "upgrade", "specs": ["crm@=1.1.0"], "keepRange": true, "expectFrom": {"crm": "1.0.0"}})).await;
+    assert_eq!((ended["state"].as_str(), ended["actor"].as_str()), (Some("done"), Some("system")), "{ended}");
+    assert_eq!(crm.stored(), stored("1.1.0", "^1"));
+
+    crm.registry.publish(package("@acme/crm", vec![crm_version("1.2.0")], "1.2.0"));
+    let dry = crm.fixture.op_async(&["upgrade", "crm", "--dry-run"]).await.json();
+    assert_eq!(dry["plan"]["npm"]["packages"][0]["version"], "1.2.0", "{dry}");
+}
+
+/// A named package with another version than the caller expects, or with no row, refuses `set_changed` and begins no row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_installed_version_is_set_changed() {
+    let crm = OldCrm::start(&[]).await;
+    let before = crm.op_rows();
+    for expected in [json!({"crm": "0.9.0"}), json!({"crm": "1.0.0", "calendar": "1.0.0"})] {
+        let answer = crm.system(json!({"kind": "upgrade", "specs": ["crm@=1.1.0"], "keepRange": true, "expectFrom": expected})).await;
+        assert_eq!(answer["refused"]["code"], "set_changed", "{answer}");
+    }
+    assert_eq!(crm.op_rows(), before, "no row is begun");
+    assert_eq!(crm.stored(), stored("1.0.0", "^1"));
+}
+
+/// A dry run of the system path names the plan and writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_system_dry_run_names_the_plan() {
+    let crm = OldCrm::start(&[]).await;
+    let before = crm.op_rows();
+    let answer = crm.system(json!({"kind": "upgrade", "specs": ["crm@=1.1.0"], "dryRun": true, "keepRange": true})).await;
+    assert_eq!(answer["state"], "planned", "{answer}");
+    let planned = &answer["plan"]["npm"]["packages"][0];
+    assert_eq!((planned["version"].as_str(), planned["range"].as_str()), (Some("1.1.0"), Some("^1")), "{answer}");
+    assert_eq!(crm.op_rows(), before);
+}
+
+/// The fault `swap-panic-early-upgrade` fails an upgrade only: the system downgrade that goes back ends `done`, and it
+/// keeps the stored range too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_upgrade_only_fault_spares_the_downgrade() {
+    let crm = OldCrm::start(&[("FERROBASE_TEST_OP_FAULT", "swap-panic-early-upgrade")]).await;
+    let up = crm.system(json!({"kind": "upgrade", "specs": ["crm@=1.1.0"], "keepRange": true})).await;
+    assert_eq!((up["state"].as_str(), up["error"]["code"].as_str()), (Some("done_with_errors"), Some("swap_failed")), "{up}");
+    assert_eq!(crm.stored(), stored("1.1.0", "^1"));
+    let back = crm.system(json!({"kind": "downgrade", "specs": ["crm@1.0.0"], "keepRange": true, "expectFrom": {"crm": "1.1.0"}})).await;
+    assert_eq!(back["state"], "done", "{back}");
+    assert_eq!(crm.stored(), stored("1.0.0", "^1"));
+}
+
 // ---- L1 ----
 
 /// L1: an npm install on a running server: the client gets 4005, and the route that imports `debug` answers with no

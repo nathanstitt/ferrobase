@@ -596,17 +596,20 @@ impl Instance {
             let auth = Arc::downgrade(&mail);
             Arc::new(move || auth.upgrade())
         };
+        let operator = crate::operator_http::OperatorService::new(operator_auth)
+            .with_board(run_board)
+            .with_data_dir(data.to_path_buf())
+            .with_config(config)
+            .with_upgrades(upgrades)
+            .with_supervised(supervised);
+        let operator = match &operations {
+            Some(operations) => operator.with_operations(operations.clone()),
+            None => operator,
+        };
         let data_routes = data_http::router(Arc::new(
             data_http::DataApi::new(data_backend, Arc::new(routes_http::AuthRouteCaller::of(&mail)), plain_http.clone(), data_clock)
                 .with_files(file_service)
-                .with_operator(Arc::new(
-                    crate::operator_http::OperatorService::new(operator_auth)
-                        .with_board(run_board)
-                        .with_data_dir(data.to_path_buf())
-                        .with_config(config)
-                        .with_upgrades(upgrades)
-                        .with_supervised(supervised),
-                )),
+                .with_operator(Arc::new(operator)),
         ));
         let routes = routes.merge(file_routes).merge(push_routes).merge(help_routes).merge(data_routes);
         #[cfg(feature = "test-support")]

@@ -371,6 +371,8 @@ pub async fn operate(args: OperateArgs) -> anyhow::Result<Outcome> {
                 new_store_binary: args.new_store_binary,
                 grants,
                 grant_all: args.grant_all,
+                keep_range: false,
+                expect_from: std::collections::BTreeMap::new(),
                 actor: Actor::Cli,
             };
             match crate::operation::run_direct(&args.app, &args.data, request).await {

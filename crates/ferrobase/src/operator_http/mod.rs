@@ -41,6 +41,7 @@ use zeroize::Zeroizing;
 use crate::config_view::ConfigSnapshot;
 use crate::data_http::errors::ApiError;
 use crate::data_http::{DataApi, PREFIX, REQUEST_ID, Refusal, error_code, finish_unread};
+use crate::operation::live::Operations;
 use crate::routes_http::refuse;
 
 pub(crate) use self::access::OperatorCaller;
@@ -69,6 +70,8 @@ pub struct OperatorService {
     upgrades: Option<Arc<UpgradeWatch>>,
     /// True in an org of a shard, whose supervisor owns the settings.
     supervised: bool,
+    /// The package operations of `serve`; `None` in `dev` and in the test server.
+    operations: Option<Arc<Operations>>,
 }
 
 impl OperatorService {
@@ -84,7 +87,15 @@ impl OperatorService {
             config: None,
             upgrades: None,
             supervised: false,
+            operations: None,
         }
+    }
+
+    /// The service with the package operations of the server.
+    #[must_use]
+    pub(crate) fn with_operations(mut self, operations: Arc<Operations>) -> OperatorService {
+        self.operations = Some(operations);
+        self
     }
 
     /// The service of an org of a shard when `supervised`: it refuses each write of a setting.
@@ -209,6 +220,9 @@ pub(crate) enum OpRoute {
     /// `POST _test/session-change` (only with `test-support`).
     #[cfg(feature = "test-support")]
     TestSessionChange,
+    /// `POST _test/system-op` (only with `test-support`).
+    #[cfg(feature = "test-support")]
+    TestSystemOp,
     /// A path that the operator API does not have.
     Unknown,
     /// A path of the operator API with another method; the value is the `Allow` header.
@@ -263,6 +277,8 @@ impl OpRoute {
             OpRoute::TestChange => "test.change",
             #[cfg(feature = "test-support")]
             OpRoute::TestSessionChange => "test.session_change",
+            #[cfg(feature = "test-support")]
+            OpRoute::TestSystemOp => "test.system_op",
             OpRoute::Unknown => "unknown",
             OpRoute::Method(_) => "method",
         }
@@ -274,7 +290,7 @@ impl OpRoute {
         match self {
             OpRoute::Me | OpRoute::GrantsList | OpRoute::RunsList | OpRoute::RunsGet => need(true, GroupNeed::None, None),
             #[cfg(feature = "test-support")]
-            OpRoute::TestRuns => need(false, GroupNeed::None, None),
+            OpRoute::TestRuns | OpRoute::TestSystemOp => need(false, GroupNeed::None, None),
             OpRoute::PackagesList | OpRoute::PackagesOps => need(true, GroupNeed::Families(&["packages"]), None),
             OpRoute::PackagesGrants => need(true, GroupNeed::Families(&["grants", "packages"]), None),
             OpRoute::BackupsList => need(true, GroupNeed::Families(&["backups"]), None),
@@ -442,6 +458,8 @@ async fn answer(
         OpRoute::TestChange => test_routes::change(api, checked, parts, body, request_id, logged).await,
         #[cfg(feature = "test-support")]
         OpRoute::TestSessionChange => test_routes::session_change(api, checked, parts, body, request_id, logged).await,
+        #[cfg(feature = "test-support")]
+        OpRoute::TestSystemOp => test_routes::system_op(api, service, checked, parts, body, request_id).await,
         // `access::checked` refuses each of these before it gives a caller.
         OpRoute::Unknown | OpRoute::Method(_) => Err(no_route(route)),
     }
