@@ -457,8 +457,10 @@ async fn a_refused_probe_of_a_stored_target_drops_the_stored_rows() {
     ] {
         crate::stored_settings::row(data.path(), row, value);
     }
+    // A stored secret: with a secret of the deployment the stored target would not be in use at all.
+    set_secret(data.path(), "backup.s3.secretAccessKey", "wrong");
     let mut command = serve_command(Path::new(EXAMPLE), data.path());
-    command.env("FERROBASE_BACKUP_KEY", &key).env("FERROBASE_BACKUP_S3_SECRET_ACCESS_KEY", "wrong");
+    command.env("FERROBASE_BACKUP_KEY", &key);
     let KeptLines { server, stderr } = KeptLines::start(command);
     let token = token_for(data.path(), "probe");
     common::auth_json(data.path(), &["set-superuser", "--user", &email_of("probe"), "--on"], "");

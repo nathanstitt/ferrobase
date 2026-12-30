@@ -293,6 +293,44 @@ fn a_bad_stored_package_value_is_dropped_at_start() {
     assert!(ignored[0].contains("pkg.withkeys.color"), "{ignored:?}");
 }
 
+/// C1 at a start: a stored endpoint key could send a secret of the deployment to a host that a role chose.
+#[test]
+fn a_stored_endpoint_is_not_in_use_with_a_secret_of_the_deployment() {
+    let scene = Scene::new(&json!({}));
+    for (key, value) in [("mail.smtp.host", "\"planted.example\""), ("mail.smtp.port", "2525"), ("mail.from", "\"a@example.test\"")] {
+        row(&scene.data(), key, value);
+    }
+    let settings = scene.read();
+    assert_eq!((settings.mail.host.as_deref(), settings.mail.port), (Some("planted.example"), 2525));
+
+    let file = scene.data().join(".env");
+    std::fs::write(&file, "FERROBASE_MAIL_SMTP_PASSWORD=of-the-deployment\n").unwrap();
+    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let (captured, settings) = ferrobase_testlog::capture(|| scene.read());
+    assert_eq!((settings.mail.host, settings.mail.port), (None, 587));
+    assert_eq!(settings.mail.from.as_deref(), Some("a@example.test"), "a key that is no endpoint stays");
+    let lines: Vec<_> = captured.events.iter().filter(|event| event.field("event") == Some("stored_settings_ignored")).collect();
+    assert_eq!(lines.len(), 1, "{:?}", captured.events);
+    assert_eq!(lines[0].field("reason"), Some("endpoint_locked"));
+    assert_eq!(lines[0].field("keys"), Some("mail.smtp.host, mail.smtp.port"));
+}
+
+#[test]
+fn a_stored_package_key_is_not_in_use_with_a_secret_of_the_deployment() {
+    let app = common::example_copy();
+    let withkeys = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ops/withkeys");
+    common::copy_dir(&withkeys, &app.path().join("packages/withkeys"));
+    let data = seeded_data();
+    row(data.path(), "pkg.withkeys.color", "\"planted\"");
+    let mut command = serve_command(app.path(), data.path());
+    command.env("FERROBASE_PKG_WITHKEYS_API_KEY", "of-the-deployment");
+    let lines = Logged::start(command).stop();
+    let ignored = with(&lines, "stored_settings_ignored");
+    assert_eq!(ignored.len(), 1, "{lines:?}");
+    assert!(ignored[0].contains("pkg.withkeys.color") && ignored[0].contains("endpoint_locked"), "{ignored:?}");
+    assert!(!lines.iter().any(|line| line.contains("planted") || line.contains("of-the-deployment")), "{lines:?}");
+}
+
 #[test]
 fn a_section_is_dropped_only_when_it_passes_without_its_rows() {
     let registry = serve_settings::registry().unwrap();

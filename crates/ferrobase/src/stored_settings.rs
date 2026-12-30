@@ -393,8 +393,36 @@ pub fn sections_to_drop(
     drops
 }
 
-/// Drops the rows that [`sections_to_drop`] names from the layer (never from the table), with one `error` line for each
-/// section. Gives the dropped keys with the reason.
+/// The secret of `section` that the env or the `.env` file sets, and its source.
+pub(crate) fn deployment_secret<'a>(registry: &'a Registry, layers: &Layers, section: &CheckSection) -> Option<(&'a str, Source)> {
+    let prefix = format!("{}.", section.name());
+    registry
+        .keys()
+        .filter(|spec| spec.place == Place::Secret && spec.key.starts_with(&prefix))
+        .find_map(|spec| layers.secret_source(registry, spec.key).map(|source| (spec.key, source)))
+}
+
+/// The stored endpoint keys of each of `sections` that has a secret of the deployment (C1): a role that chose the host
+/// while it could write the secret must not get the secret that the deployment sets later. The start and the read of a
+/// value leave them out; a write of them is refused.
+pub(crate) fn locked_endpoints(layers: &Layers, registry: &Registry, sections: &[CheckSection]) -> Vec<(CheckSection, Vec<String>)> {
+    sections
+        .iter()
+        .filter(|section| deployment_secret(registry, layers, section).is_some())
+        .filter_map(|section| {
+            let keys: Vec<String> = layers
+                .stored
+                .keys()
+                .filter(|key| allow_entry(key, registry).is_some_and(|entry| entry.endpoint && entry.section == *section))
+                .cloned()
+                .collect();
+            (!keys.is_empty()).then(|| (section.clone(), keys))
+        })
+        .collect()
+}
+
+/// Drops the rows of [`locked_endpoints`] and then those that [`sections_to_drop`] names from the layer (never from the
+/// table), with one `error` line for each section and reason. Gives the dropped keys with the reason.
 pub fn fall_back(
     layers: &mut Layers,
     registry: &Registry,
@@ -402,6 +430,10 @@ pub fn fall_back(
     sections: &[CheckSection],
 ) -> BTreeMap<String, &'static str> {
     let mut dropped = BTreeMap::new();
+    for (section, keys) in locked_endpoints(layers, registry, sections) {
+        drop_section(layers, &section, &keys, "endpoint_locked", None);
+        dropped.extend(keys.into_iter().map(|key| (key, "endpoint_locked")));
+    }
     for (section, keys) in sections_to_drop(layers, registry, ctx, sections) {
         drop_section(layers, &section, &keys, "section_check", None);
         dropped.extend(keys.into_iter().map(|key| (key, "section_check")));
@@ -420,7 +452,7 @@ fn drop_section(layers: &mut Layers, section: &CheckSection, keys: &[String], re
         keys = %shown.join(", "),
         reason,
         cause,
-        "stored_settings_ignored: the start cannot use the stored values of a section, so none of them is in use"
+        "stored_settings_ignored: the start cannot use stored values of a section, so they are not in use"
     );
     layers.drop_stored(&keys.iter().map(String::as_str).collect::<Vec<_>>());
     layers.stored_ignored.extend(keys.iter().map(|key| (key.clone(), reason.to_owned())));

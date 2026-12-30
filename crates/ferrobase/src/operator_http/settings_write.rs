@@ -17,7 +17,7 @@ use ferrobase_auth::operator_grants::StepUpNeed;
 use ferrobase_auth::operator_settings::{MAX_SETTING_JSON, SecretCheck, SettingChange, SettingCheck, SettingWrite, WriteNeed};
 use ferrobase_auth::ops::{operator_mfa_check, operator_mfa_set};
 use ferrobase_auth::{Auth, AuthError};
-use ferrobase_config::{EnvValues, Layers, Place, Registry, Source};
+use ferrobase_config::{EnvValues, Layers, Registry, Source};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -32,8 +32,8 @@ use crate::config_view::{ConfigSnapshot, SourceKind};
 use crate::data_http::errors::ApiError;
 use crate::data_http::{DataApi, Refusal, json_answer, run_held};
 use crate::stored_settings::{
-    AllowEntry, Applies, CheckContext, CheckError, CheckSection, TOKEN_STEP_UP, allow_entry, check_section, raw_of, rows_in,
-    sections_to_drop, token_step_up_of,
+    AllowEntry, Applies, CheckContext, CheckError, CheckSection, TOKEN_STEP_UP, allow_entry, check_section, deployment_secret,
+    locked_endpoints, raw_of, rows_in, sections_to_drop, token_step_up_of,
 };
 use crate::upgrade_settings::UpgradeSettings;
 
@@ -119,15 +119,11 @@ pub(super) fn deployment_source<'a>(
         return Some((None, source));
     }
     let entry = entry.filter(|entry| entry.endpoint)?;
-    let prefix = format!("{}.", entry.section.name());
-    registry
-        .keys()
-        .filter(|spec| spec.place == Place::Secret && spec.key.starts_with(&prefix))
-        .find_map(|spec| bare.secret_source(registry, spec.key).map(|source| (Some(spec.key), source)))
+    deployment_secret(registry, bare, &entry.section).map(|(secret, source)| (Some(secret), source))
 }
 
 /// The layers of the start with the stored rows `rows` in place of those of the start. A row off the allowlist is in no
-/// layer.
+/// layer, and neither is an endpoint that [`locked_endpoints`] leaves out.
 fn layers_with(snapshot: &ConfigSnapshot, rows: &BTreeMap<String, Value>) -> Layers {
     let mut layers = snapshot.layers.clone();
     layers.stored = rows
@@ -135,6 +131,12 @@ fn layers_with(snapshot: &ConfigSnapshot, rows: &BTreeMap<String, Value>) -> Lay
         .filter(|(key, _)| allow_entry(key, &snapshot.registry).is_some_and(|entry| !entry.secret))
         .map(|(key, value)| (key.clone(), raw_of(value)))
         .collect();
+    let sections: BTreeSet<CheckSection> =
+        layers.stored.keys().filter_map(|key| allow_entry(key, &snapshot.registry).map(|entry| entry.section)).collect();
+    let locked = locked_endpoints(&layers, &snapshot.registry, &sections.into_iter().collect::<Vec<_>>());
+    for (_, keys) in locked {
+        layers.drop_stored(&keys.iter().map(String::as_str).collect::<Vec<_>>());
+    }
     layers
 }
 
@@ -363,18 +365,19 @@ impl Judge {
         })
     }
 
-    /// Refuses a key that a source above the stored values sets, and an endpoint key while such a source sets a secret of
-    /// its section (C1): else a write could send that secret to a host of the writer.
+    /// Refuses a key that a source above the stored values sets, and a write of an endpoint key while such a source sets a
+    /// secret of its section (C1): else a write could send that secret to a host of the writer. A remove passes that rule:
+    /// it takes away a row that no start uses.
     fn check_deployment(&self, layers: &Layers) -> Result<(), AuthError> {
         let Judge { config, key, entry, .. } = self;
         let mut bare = layers.clone();
         bare.stored.clear();
         match deployment_source(&config.registry, &bare, key, Some(entry)) {
             Some((None, source)) => Err(set_by_deployment(format!("the setting {key} is set by {}", source_words(&source)))),
-            Some((Some(secret), source)) => {
+            Some((Some(secret), source)) if self.change != SettingChange::Remove => {
                 Err(set_by_deployment(format!("the setting {key} can send the secret {secret}, which is set by {}", source_words(&source))))
             }
-            None => Ok(()),
+            Some((Some(_), _)) | None => Ok(()),
         }
     }
 }

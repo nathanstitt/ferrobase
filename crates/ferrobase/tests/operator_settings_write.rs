@@ -465,14 +465,13 @@ fn an_endpoint_key_needs_the_secret_group_and_no_env_secret() {
     let answer = put(&app, &mailer, "mail.smtp.host", json!("localhost"));
     assert_eq!(answer_code(&answer), (403, "forbidden"), "{}", answer.1);
     assert_eq!(put(&app, &mailer, "mail.from", json!("app@example.test")).0, 200);
-    for answer in [
-        put(&app, &root, "mail.smtp.host", json!("localhost")),
-        delete(&app, &root, "mail.smtp.host"),
-        put(&app, &root, "pkg.withkeys.color", json!("red")),
-    ] {
+    for answer in [put(&app, &root, "mail.smtp.host", json!("localhost")), put(&app, &root, "pkg.withkeys.color", json!("red"))] {
         assert_eq!(answer_code(&answer), (409, "set_by_deployment"), "{}", answer.1);
         assert!(!answer.1.to_string().contains("from-env"), "{}", answer.1);
     }
+    // A remove passes that rule; here no row is stored.
+    let answer = delete(&app, &root, "mail.smtp.host");
+    assert_eq!((answer.0, &answer.1["removed"]), (200, &json!(false)), "{}", answer.1);
 
     let app = serve_scene(Scene::default());
     let answer = put(&app, &of_role(&app, "mailer"), "mail.smtp.host", json!("localhost"));
@@ -482,6 +481,37 @@ fn an_endpoint_key_needs_the_secret_group_and_no_env_secret() {
     assert_eq!(answer_code(&answer), (403, "forbidden"), "{}", answer.1);
     let answer = put(&app, &of_role(&app, "pkgsecret"), "pkg.withkeys.color", json!("red"));
     assert_eq!((answer.0, &answer.1["appliesAt"]), (200, &json!("restart")), "{}", answer.1);
+}
+
+/// C1 after the deployment took over a secret: the start does not use a stored endpoint, GET tells so, and a remove
+/// takes the row away.
+#[test]
+fn a_stored_endpoint_under_a_secret_of_the_deployment_is_ignored_and_can_be_removed() {
+    let app = serve_scene(Scene::default());
+    let session = root(&app);
+    for (key, value) in [("mail.smtp.host", "planted.example"), ("mail.from", "app@example.test")] {
+        assert_eq!(put(&app, &session, key, json!(value)).0, 200, "{key}");
+    }
+    let RemoteApp { app: dir, data, server } = app;
+    drop(server);
+    let env: &[(&str, &str)] = &[("FERROBASE_MAIL_SMTP_PASSWORD", "from-env")];
+    let server = start_server(dir.path(), data.path(), &Scene { env, ..Scene::default() });
+    let app = RemoteApp { app: dir, data, server };
+    let session = root(&app);
+
+    let row = settings_row(&app, &session, "mail.smtp.host");
+    assert_eq!((&row["value"], &row["source"], &row["pending"]), (&Value::Null, &json!("default"), &json!(false)), "{row}");
+    assert_eq!((&row["stored"]["value"], &row["stored"]["ignored"]), (&json!("planted.example"), &json!(true)), "{row}");
+    assert_eq!(row["lock"], "deployment", "{row}");
+    assert_eq!(settings_row(&app, &session, "mail.from")["source"], "database");
+
+    // A write of the endpoint stays refused; a key that is no endpoint takes writes.
+    let answer = put(&app, &session, "mail.smtp.host", json!("other.example"));
+    assert_eq!(answer_code(&answer), (409, "set_by_deployment"), "{}", answer.1);
+    assert_eq!(put(&app, &session, "mail.from", json!("b@example.test")).0, 200);
+    let answer = delete(&app, &session, "mail.smtp.host");
+    assert_eq!((answer.0, &answer.1["removed"], &answer.1["pending"]), (200, &json!(true), &json!(false)), "{}", answer.1);
+    assert_eq!(stored(&app, "mail.smtp.host"), None);
 }
 
 #[test]
