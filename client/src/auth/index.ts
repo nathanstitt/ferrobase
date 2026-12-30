@@ -383,6 +383,9 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // The session of the refresh token that the last write put in `storage`, so that the end of a session never removes
     // the token of another one. Null when this process wrote none.
     let storedSession: string | null = null
+    // The sessions that ended here: an answer of one that comes late (a refresh that the server answered before the end)
+    // is dropped, so that it never signs that session in again.
+    const endedSessions = new Set<string>()
     // The connection whose `token` frame `accessToken()` may use.
     let attached: Connection | null = null
     let starting: Promise<void> | null = null
@@ -443,13 +446,14 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // user in `plainStorage`, then the access token in memory and the state. The generation is checked before the
     // writes, after each write, and before the state: a sign-out or a sign-in that came while the store wrote takes the
     // answer back (the refresh token is removed again), so that it never signs a user in after a sign-out (review of
-    // Task 18). False when the answer was dropped.
+    // Task 18). An end of the answer's own session takes it back in the same way. False when the answer was dropped.
     async function accept(answer: SessionAnswer, began: number): Promise<boolean> {
+        const dropped = () => began !== generation || endedSessions.has(answer.session.id)
         const kept = await inOrder(async () => {
-            if (began !== generation) return false
+            if (dropped()) return false
             if (answer.refreshToken !== undefined) {
                 await storage.set(keys.refresh, answer.refreshToken)
-                if (began !== generation) {
+                if (dropped()) {
                     await storage.set(keys.refresh, null)
                     return false
                 }
@@ -458,9 +462,9 @@ export function createAuth(options: CreateAuthOptions): Auth {
             lastUserSet = true
             await plainStorage.set(keys.user, answer.user.id)
             await dropDeletedWrites()
-            return began === generation
+            return !dropped()
         })
-        if (!kept || began !== generation) return false
+        if (!kept || dropped()) return false
         userLost = false
         named = typeof answer.userTag === 'string' ? { user: answer.user.id, tag: answer.userTag } : null
         // At an offline cold start `lastUserId` is the user of the session.
@@ -483,6 +487,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
         access = null
         acting.drop()
         const gone = store.fields.session?.id ?? null
+        if (gone !== null) endedSessions.add(gone)
         store.update({ state: 'signedOut', user: null, session: null, pending: null })
         // A sign-in that writes now comes before this removal in the order of the writes: its token stays. An unknown
         // session (of either side) counts as the ended one.
