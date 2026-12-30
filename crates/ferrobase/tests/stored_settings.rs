@@ -3,7 +3,7 @@
 //!
 //! Test rules: no sleep, no poll, no time bound, no fixed port. `HANG_GUARD` is a failure path only.
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::{BufRead as _, BufReader},
     path::Path,
     process::{Command, Output, Stdio},
@@ -15,7 +15,7 @@ use ferrobase::{
     stored_settings::{self, allow_entry},
 };
 use ferrobase_auth::settings::AuthSettings;
-use ferrobase_config::{PackageKey, Source};
+use ferrobase_config::{EnvValues, Layers, PackageKey, Source};
 use ferrobase_data::connection;
 use serde_json::{Value, json};
 
@@ -165,13 +165,13 @@ fn a_flag_wins_over_the_database() {
 }
 
 /// A `serve` whose stderr is kept: [`Logged::stop`] stops it and gives each line.
-struct Logged {
-    server: Server,
-    stderr: std::thread::JoinHandle<Vec<String>>,
+pub(crate) struct Logged {
+    pub(crate) server: Server,
+    pub(crate) stderr: std::thread::JoinHandle<Vec<String>>,
 }
 
 impl Logged {
-    fn start(mut command: Command) -> Logged {
+    pub(crate) fn start(mut command: Command) -> Logged {
         let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let stderr = child.stderr.take().unwrap();
         let stderr = ferrobase_log::spawn_thread(move || BufReader::new(stderr).lines().map_while(Result::ok).collect::<Vec<_>>());
@@ -270,6 +270,29 @@ fn a_bad_stored_package_value_is_dropped_at_start() {
     let ignored = with(&lines, "stored_settings_ignored");
     assert_eq!(ignored.len(), 1, "{lines:?}");
     assert!(ignored[0].contains("pkg.withkeys.color"), "{ignored:?}");
+}
+
+#[test]
+fn a_section_is_dropped_only_when_it_passes_without_its_rows() {
+    let registry = serve_settings::registry().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
+    let sections = [stored_settings::CheckSection::Upgrades, stored_settings::CheckSection::Mail];
+    let drops = |env: &[(&str, &str)], rows: &[(&str, &str)]| {
+        let env = env.iter().map(|(name, value)| ((*name).to_string(), (*value).to_string())).collect();
+        let layers = Layers {
+            env: EnvValues::new(env, BTreeMap::new()),
+            stored: rows.iter().map(|(key, value)| ((*key).to_string(), stored_settings::raw_of(&json!(value)))).collect(),
+            ..Layers::default()
+        };
+        let ctx = stored_settings::CheckContext { data: data.path(), env: &layers.env, public_host: Some("a.example"), packages: &[] };
+        stored_settings::sections_to_drop(&layers, &registry, &ctx, &sections)
+    };
+    let window = [("upgrades.window", "bogus")];
+    assert_eq!(drops(&[], &window), [(stored_settings::CheckSection::Upgrades, vec!["upgrades.window".to_string()])]);
+    assert_eq!(drops(&[], &[("upgrades.window", "01:00-02:00")]), []);
+    // The deployment value fails the section with and without the row: the rows stay.
+    let env = [("FERROBASE_MAIL_SMTP_SECURITY", "bogus")];
+    assert_eq!(drops(&env, &[("mail.from", "a@example.test")]), []);
 }
 
 #[test]

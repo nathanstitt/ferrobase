@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::io::{BufRead as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
+use std::process::Stdio;
 use std::time::Duration;
 
 use ferrobase::{AuthServe, Embedding, Instance, InstanceSpec, Settings};
@@ -19,6 +20,7 @@ use crate::common::operator_scene::{OperatorScene, code, refusal};
 use crate::common::shard::example_copy_with_no_js_listener;
 use crate::common::{self, serve_command, start_command};
 use crate::remote_support::{RemoteApp, email_of, remote_app_copy, request, scoped_token_on};
+use crate::stored_settings::Logged;
 
 /// `owner` holds `mfa`; `member` holds `backups` only.
 const PERMISSIONS: &str = r#"{"owner": ["mfa"], "member": ["backups"]}"#;
@@ -508,19 +510,200 @@ fn the_refusals_come_in_their_order() {
         assert_eq!(answer_code(&answer), (400, "invalid_request"), "{}", answer.1);
     }
 
-    // The group is checked before the body: this body never ends.
-    let viewer = of_role(&app, "viewer");
+    // The group is checked before the body.
+    let line = status_of_an_endless_put(&app, &of_role(&app, "viewer"), "backup.keep");
+    assert!(line.starts_with("HTTP/1.1 403 "), "{line}");
+}
+
+/// The status line of a `PUT` of `key` whose body never ends.
+fn status_of_an_endless_put(app: &RemoteApp, bearer: &str, key: &str) -> String {
     let address = app.url().strip_prefix("http://").expect("a plain url");
     let mut stream = std::net::TcpStream::connect(address).expect("a connection");
     stream.set_read_timeout(Some(HANG_GUARD)).expect("the guard");
     let head = format!(
-        "PUT /api/ferrobase/v1/operator/settings/backup.keep HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {viewer}\r\n\
+        "PUT /api/ferrobase/v1/operator/settings/{key} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {bearer}\r\n\
          Content-Type: application/json\r\nContent-Length: 100\r\n\r\n{{"
     );
     stream.write_all(head.as_bytes()).expect("the head");
     let mut line = String::new();
     std::io::BufReader::new(stream).read_line(&mut line).expect("a status line before the guard");
+    line
+}
+
+/// A value that no answer, log line or event can hold.
+const MARKER: &str = "MARKER-secret-value-9f2c41";
+
+/// The row of `key` in `GET settings`.
+fn settings_row(app: &RemoteApp, bearer: &str, key: &str) -> Value {
+    let (status, body) = send(app, "GET", "settings", bearer, None);
+    assert_eq!(status, 200, "{body}");
+    body["keys"].as_array().expect("keys").iter().find(|row| row["key"] == key).expect("the key").clone()
+}
+
+/// Each auth event: the kind and the detail text.
+fn all_events(app: &RemoteApp) -> Vec<(String, String)> {
+    let conn = database(app.data.path());
+    let mut statement = conn.prepare("SELECT event, detail FROM _auth_events ORDER BY id").expect("a statement");
+    let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).expect("the events");
+    rows.map(|row| row.expect("a row")).collect()
+}
+
+#[test]
+fn a_secret_write_answers_no_value() {
+    let dir = remote_app_copy();
+    let data = ferrobase_testlog::private_tempdir();
+    let withkeys = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ops/withkeys");
+    common::copy_dir(&withkeys, &dir.path().join("packages/withkeys"));
+    let mut command = serve_command(dir.path(), data.path());
+    command.args(["--set", ROLES, "--set", SETTING_PERMISSIONS]).env("RUST_LOG", "debug");
+    let Logged { server, stderr } = Logged::start(command);
+    let app = RemoteApp { app: dir, data, server };
+    let mut answers = Vec::new();
+
+    for (role, key) in [("mailadmin", "mail.smtp.password"), ("pkgsecret", "pkg.withkeys.apiKey")] {
+        let holder = of_role(&app, role);
+        let path = format!("settings/{key}");
+        let answered = |removed: Option<bool>, source: &str, dry_run: bool| {
+            let mut answer = json!({"key": key, "source": source, "appliesAt": "now", "pending": false, "dryRun": dry_run});
+            if let Some(removed) = removed {
+                answer["removed"] = json!(removed);
+            }
+            (200, answer)
+        };
+        let dry = send(&app, "PUT", &path, &holder, Some(&json!({"value": MARKER, "dryRun": true})));
+        assert_eq!(dry, answered(None, "database", true), "{key}");
+        assert_eq!(settings_row(&app, &holder, key)["set"], json!(false), "a dry run writes nothing");
+
+        let written = put(&app, &holder, key, json!(MARKER));
+        assert_eq!(written, answered(None, "database", false), "{key}");
+        let row = settings_row(&app, &holder, key);
+        assert_eq!((&row["set"], &row["source"], &row["value"]), (&json!(true), &json!("database"), &Value::Null), "{row}");
+
+        let dry = send(&app, "DELETE", &format!("{path}?dryRun=true"), &holder, None);
+        assert_eq!(dry, answered(Some(true), "default", true), "{key}");
+        let removed = delete(&app, &holder, key);
+        assert_eq!(removed, answered(Some(true), "default", false), "{key}");
+        let again = delete(&app, &holder, key);
+        assert_eq!(again, answered(Some(false), "default", false), "{key}");
+        answers.extend([dry.1, written.1, row, removed.1, again.1]);
+    }
+
+    let events = all_events(&app);
+    let secret_events: Vec<(String, Value)> = events
+        .iter()
+        .filter(|(event, _)| event.contains("secret"))
+        .map(|(event, detail)| (event.clone(), serde_json::from_str(detail).expect("JSON")))
+        .collect();
+    let wanted: Vec<(String, Value)> = ["mail", "pkg.withkeys"]
+        .into_iter()
+        .zip(["mail.smtp.password", "pkg.withkeys.apiKey"])
+        .flat_map(|(section, key)| {
+            [("set", "operator.secrets.set"), ("remove", "operator.secrets.removed")].map(|(function, event)| {
+                let detail = json!({"group": format!("secrets:{section}"), "fn": function, "outcome": "ok", "key": key});
+                (event.to_string(), detail)
+            })
+        })
+        .collect();
+    assert_eq!(secret_events, wanted);
+
+    stale(&app);
+    let root = root(&app);
+    stale(&app);
+    for answer in [put(&app, &root, "mail.smtp.password", json!(MARKER)), delete(&app, &root, "mail.smtp.password")] {
+        assert_eq!(answer_code(&answer), (403, "reauth_required"), "{}", answer.1);
+        answers.push(answer.1);
+    }
+
+    assert!(!format!("{answers:?}{events:?}").contains(MARKER));
+    let RemoteApp { server, .. } = app;
+    drop(server);
+    let lines = stderr.join().expect("the lines of stderr");
+    assert!(lines.iter().any(|line| line.contains("a stored configuration secret was set")), "{lines:?}");
+    assert!(lines.iter().all(|line| !line.contains(MARKER)), "{lines:?}");
+}
+
+#[test]
+fn an_env_secret_refuses_the_operator_write() {
+    let key = "mail.smtp.password";
+    let sources = [
+        (Scene { env: &[("FERROBASE_MAIL_SMTP_PASSWORD", MARKER)], ..Scene::default() }, "env"),
+        (Scene { dotenv: Some("FERROBASE_MAIL_SMTP_PASSWORD=MARKER-secret-value-9f2c41\n"), ..Scene::default() }, ".env"),
+    ];
+    for (scene, kind) in sources {
+        let app = serve_scene(scene);
+        let holder = of_role(&app, "mailadmin");
+        let path = format!("settings/{key}");
+        let dry = json!({"value": "x", "dryRun": true});
+        for answer in [
+            put(&app, &holder, key, json!("x")),
+            delete(&app, &holder, key),
+            send(&app, "PUT", &path, &holder, Some(&dry)),
+            send(&app, "DELETE", &format!("{path}?dryRun=true"), &holder, None),
+        ] {
+            assert_eq!(answer_code(&answer), (409, "set_by_deployment"), "{kind}: {}", answer.1);
+            let message = answer.1["error"]["message"].as_str().expect("a message");
+            assert!(message.contains(key) && message.contains(kind) && !message.contains(MARKER), "{message}");
+        }
+        // The command line keeps its own rule: it stores the value below the deployment value.
+        let data = app.data.path().to_str().expect("a path");
+        let mut command = common::ferrobase(&["config", "secret", "set", key, "--value-stdin", "--data", data]);
+        command.args(["--public-url", common::PUBLIC_URL, "--json"]);
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("the command");
+        child.stdin.take().expect("stdin").write_all(b"from-cli\n").expect("the value");
+        let output = child.wait_with_output().expect("an end");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+}
+
+#[test]
+fn a_secret_of_another_section_is_forbidden() {
+    let app = serve_scene(Scene::default());
+    let holder = of_role(&app, "mailadmin");
+    let line = status_of_an_endless_put(&app, &holder, "backup.s3.secretAccessKey");
     assert!(line.starts_with("HTTP/1.1 403 "), "{line}");
+    let answer = delete(&app, &holder, "backup.s3.secretAccessKey");
+    assert_eq!(answer_code(&answer), (403, "forbidden"), "{}", answer.1);
+    let answer = put(&app, &of_role(&app, "mailer"), "mail.smtp.password", json!(MARKER));
+    assert_eq!(answer_code(&answer), (403, "forbidden"), "{}", answer.1);
+    let events = operator_events(&app, "operator.secrets.");
+    assert!(events.iter().any(|(event, detail)| event == "operator.secrets.set" && detail["outcome"] == "forbidden"), "{events:?}");
+}
+
+#[test]
+fn a_secret_value_that_is_not_a_string_is_invalid() {
+    let app = serve_scene(Scene::default());
+    let root = root(&app);
+    let key = "mail.smtp.password";
+    let path = format!("settings/{key}");
+    let fixed = "the body is {value, dryRun?} with a text value and no other key";
+    for body in [json!({"value": 5}), json!({"value": null}), json!({"value": [MARKER]}), json!({"value": MARKER, "x": 1}), json!({})] {
+        let answer = send(&app, "PUT", &path, &root, Some(&body));
+        assert_eq!((answer_code(&answer), &answer.1["error"]["message"]), ((400, "invalid_request"), &json!(fixed)), "{}", answer.1);
+    }
+    let too_long = format!("{MARKER}{}", "x".repeat(64 * 1024 + 1 - MARKER.len()));
+    for value in [too_long, String::new(), format!("{MARKER}\0")] {
+        for dry in [true, false] {
+            let answer = send(&app, "PUT", &path, &root, Some(&json!({"value": value, "dryRun": dry})));
+            assert_eq!(answer_code(&answer), (400, "invalid_value"), "{}", answer.1);
+            assert!(!answer.1.to_string().contains(MARKER), "{}", answer.1);
+        }
+    }
+    assert_eq!(settings_row(&app, &root, key)["set"], json!(false));
+    assert_eq!(put(&app, &root, key, json!("x".repeat(64 * 1024))).0, 200);
+}
+
+#[test]
+fn a_null_value_is_invalid_value() {
+    let app = serve_scene(Scene::default());
+    let root = root(&app);
+    for (key, dry) in [("backup.keep", true), ("backup.keep", false), ("api.tokenStepUp", false), ("upgrades.window", false)] {
+        let body = json!({"value": null, "dryRun": dry});
+        let answer = send(&app, "PUT", &format!("settings/{key}"), &root, Some(&body));
+        assert_eq!(answer_code(&answer), (400, "invalid_value"), "{key} {dry}: {}", answer.1);
+        let message = format!("the value of {key} is null; DELETE removes a stored value");
+        assert_eq!(answer.1["error"]["message"], json!(message), "{}", answer.1);
+        assert_eq!(stored(&app, key), None, "{key}");
+    }
 }
 
 #[test]

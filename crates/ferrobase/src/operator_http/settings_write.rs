@@ -10,18 +10,20 @@ use std::sync::{Arc, OnceLock};
 use axum::body::Body;
 use axum::http::request::Parts;
 use axum::response::Response;
+use ferrobase_auth::config_secrets::{MAX_SECRET_BYTES, SecretSource};
 use ferrobase_auth::operator::{OperatorGroup, TokenStepUp};
 use ferrobase_auth::operator_grants::StepUpNeed;
 use ferrobase_auth::operator_settings::{MAX_SETTING_JSON, SettingChange, SettingCheck, SettingWrite, WriteNeed};
 use ferrobase_auth::ops::{operator_mfa_check, operator_mfa_set};
 use ferrobase_auth::{Auth, AuthError};
-use ferrobase_config::{Layers, Place, Source};
+use ferrobase_config::{EnvValues, Layers, Place, Source};
 use percent_encoding::percent_decode_str;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use tokio::sync::watch;
+use zeroize::Zeroizing;
 
-use super::gate::{self, GateGroup};
+use super::gate::{self, GateGroup, Gated};
 use super::reads::unavailable;
 use super::{Logged, OpRoute, OperatorCaller, OperatorService, auth_refusal, invalid, query_of, stopped};
 use crate::config_command::{Entry, entries_of};
@@ -29,7 +31,8 @@ use crate::config_view::{ConfigSnapshot, SourceKind};
 use crate::data_http::errors::ApiError;
 use crate::data_http::{DataApi, Refusal, json_answer, run_held};
 use crate::stored_settings::{
-    AllowEntry, Applies, CheckContext, CheckError, CheckSection, TOKEN_STEP_UP, allow_entry, check_section, raw_of, token_step_up_of,
+    AllowEntry, Applies, CheckContext, CheckError, CheckSection, TOKEN_STEP_UP, allow_entry, check_section, raw_of, sections_to_drop,
+    token_step_up_of,
 };
 use crate::upgrade_settings::UpgradeSettings;
 
@@ -89,10 +92,12 @@ fn public_host(snapshot: &ConfigSnapshot) -> &str {
     snapshot.auth.public_url.host_str().unwrap_or("localhost")
 }
 
+fn check_context<'a>(snapshot: &'a ConfigSnapshot, env: &'a EnvValues) -> CheckContext<'a> {
+    CheckContext { data: &snapshot.data, env, public_host: Some(public_host(snapshot)), packages: &snapshot.packages }
+}
+
 fn check(snapshot: &ConfigSnapshot, section: &CheckSection, layers: &Layers) -> Result<(), CheckError> {
-    let ctx =
-        CheckContext { data: &snapshot.data, env: &layers.env, public_host: Some(public_host(snapshot)), packages: &snapshot.packages };
-    check_section(section, layers, &snapshot.registry, &ctx)
+    check_section(section, layers, &snapshot.registry, &check_context(snapshot, &layers.env))
 }
 
 fn in_section(snapshot: &ConfigSnapshot, key: &str, section: &CheckSection) -> bool {
@@ -109,15 +114,19 @@ fn section_layers(snapshot: &ConfigSnapshot, rows: &BTreeMap<String, Value>, sec
     layers
 }
 
-/// Does to the stored values of `section` what a start does: the rows of a section that does not pass its check are not
-/// in use, and a bad `api.tokenStepUp` is `required`.
+/// Does to the stored values of `section` what a start does: the rows that [`sections_to_drop`] names are not in use,
+/// and a bad `api.tokenStepUp` is `required`.
 fn settle(snapshot: &ConfigSnapshot, layers: &mut Layers, section: &CheckSection) {
     if *section == CheckSection::Api {
         if layers.stored.get(TOKEN_STEP_UP).is_some_and(|raw| token_step_up_of(raw).is_none()) {
             layers.stored.insert(TOKEN_STEP_UP.to_string(), raw_of(&Value::from("required")));
         }
-    } else if check(snapshot, section, layers).is_err() {
-        layers.stored.retain(|key, _| !in_section(snapshot, key, section));
+        return;
+    }
+    let ctx = check_context(snapshot, &layers.env);
+    let drops = sections_to_drop(layers, &snapshot.registry, &ctx, std::slice::from_ref(section));
+    for (_, keys) in drops {
+        layers.drop_stored(&keys.iter().map(String::as_str).collect::<Vec<_>>());
     }
 }
 
@@ -227,6 +236,10 @@ impl Judge {
     /// does only what must be atomic with the rows.
     fn check(&self, rows: &BTreeMap<String, Value>, previous: Option<&Value>) -> Result<Option<Value>, AuthError> {
         let Judge { config, key, entry, change } = self;
+        // A stored `null` gives no parser a value: a remove is the way to take a stored value away.
+        if matches!(change, SettingChange::Set(Value::Null)) {
+            return Err(AuthError::new("invalid_value", 400, format!("the value of {key} is null; DELETE removes a stored value")));
+        }
         if matches!(change, SettingChange::Set(value) if value.to_string().len() > MAX_SETTING_JSON) {
             let message = format!("the value of {key} has more than {MAX_SETTING_JSON} bytes of JSON");
             return Err(AuthError::new("invalid_value", 400, message));
@@ -318,6 +331,30 @@ struct Put {
     dry_run: bool,
 }
 
+/// The body of `PUT settings/{key}` of a secret.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct PutSecret {
+    #[serde(deserialize_with = "erased_on_drop")]
+    value: Zeroizing<String>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+fn erased_on_drop<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Zeroizing<String>, D::Error> {
+    String::deserialize(deserializer).map(Zeroizing::new)
+}
+
+/// The query of `DELETE settings/{key}`: true for a dry run.
+fn dry_run_of(parts: &Parts) -> Result<bool, Refusal> {
+    let [dry_run] = query_of(&parts.uri, ["dryRun"])?;
+    match dry_run.as_deref() {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(_) => Err(invalid("dryRun is true or false")),
+    }
+}
+
 /// The key of the path `.../settings/{key}`: one segment, decoded.
 fn key_of(path: &str) -> Result<String, Refusal> {
     path.rsplit_once('/')
@@ -369,19 +406,13 @@ pub(super) async fn setting(
     let need = needs(&key, &entry);
     let group = GateGroup::Before { need: need.clone(), call_group: call_group.clone(), event: kind, function };
     let gated = gate::open(api, checked, route, parts, body, group, logged).await?;
-    // The secrets have their own write.
+    // A secret is not a row of `_settings`: its value is never read back, and it has no check of a section.
     if entry.secret {
-        return Err(not_writable());
+        return secret(gated, parts, key, need, removes, request_id).await;
     }
 
     let (change, dry_run) = if removes {
-        let [dry_run] = query_of(&parts.uri, ["dryRun"])?;
-        let dry_run = match dry_run.as_deref() {
-            None | Some("false") => false,
-            Some("true") => true,
-            Some(_) => return Err(invalid("dryRun is true or false")),
-        };
-        (SettingChange::Remove, dry_run)
+        (SettingChange::Remove, dry_run_of(parts)?)
     } else {
         let [] = query_of(&parts.uri, [])?;
         let Put { value, dry_run } =
@@ -436,6 +467,63 @@ pub(super) async fn setting(
     .map_err(|error| stopped(&error, request_id))?
     .map_err(|error: AuthError| auth_refusal(&error, request_id))?;
     Ok(answer(&key, &change, applies_at, &outcome, removed, false))
+}
+
+/// The write of a secret, from the body to the answer. A dry run checks the key, the form of the value and the sources
+/// of the deployment; the group was checked before the body.
+async fn secret(gated: Gated, parts: &Parts, key: String, need: WriteNeed, removes: bool, request_id: &str) -> Result<Response, Refusal> {
+    let (value, dry_run) = if removes {
+        (None, dry_run_of(parts)?)
+    } else {
+        let [] = query_of(&parts.uri, [])?;
+        // The error of the parse can quote the body: it is not in the answer and not in a log.
+        let PutSecret { value, dry_run } = ferrobase_json::from_slice(&gated.bytes)
+            .map_err(|_| invalid("the body is {value, dryRun?} with a text value and no other key"))?;
+        if value.is_empty() || value.len() > MAX_SECRET_BYTES || value.contains('\0') {
+            let message = format!("a secret value is 1 to {MAX_SECRET_BYTES} bytes and has no NUL character");
+            return Err(refusal(400, "invalid_value", &message));
+        }
+        (Some(value), dry_run)
+    };
+
+    let (auth, name) = (gated.caller.auth.clone(), key.clone());
+    let stored = ferrobase_log::spawn_blocking(move || auth.secrets().operator_check(&auth, &name))
+        .await
+        .map_err(|error| stopped(&error, request_id))?
+        .map_err(|error| auth_refusal(&error, request_id))?;
+    let restart = stored.restart_needed;
+    if dry_run {
+        let removed = removes.then(|| stored.source == Some(SecretSource::Database));
+        return Ok(secret_answer(&key, restart, removed, true));
+    }
+
+    let (OperatorCaller { auth, caller, actor, source, place, .. }, _) =
+        gated.step_up(&parts.headers, StepUpNeed::Grantable, request_id).await?;
+    let name = key.clone();
+    let removed = run_held(place, move || match value {
+        Some(value) => auth.secrets().operator_set(&auth, &actor, caller.kind, &name, value, &need, &source).map(|_| None),
+        None => auth.secrets().operator_remove(&auth, &actor, caller.kind, &name, &need, &source).map(Some),
+    })
+    .await
+    .map_err(|error| stopped(&error, request_id))?
+    .map_err(|error: AuthError| auth_refusal(&error, request_id))?;
+    Ok(secret_answer(&key, restart, removed, false))
+}
+
+/// The answer of a write of a secret, with no value. `removed` is `None` for a `PUT`, and for a `DELETE` it is true when
+/// there was a stored value. A secret that needs a restart is pending after each change of its stored value.
+fn secret_answer(key: &str, restart: bool, removed: Option<bool>, dry_run: bool) -> Response {
+    let applies_at = if restart { "restart" } else { "now" };
+    let pending = restart && removed != Some(false);
+    let answer = match removed {
+        None => json!({"key": key, "source": SourceKind::Database, "appliesAt": applies_at, "pending": pending, "dryRun": dry_run}),
+        // A remove that the deployment does not refuse leaves no source.
+        Some(removed) => json!({
+            "key": key, "removed": removed, "source": SourceKind::Default, "appliesAt": applies_at, "pending": pending,
+            "dryRun": dry_run,
+        }),
+    };
+    json_answer(&answer)
 }
 
 /// The value that the row of the key has, the start value and what the write does.
@@ -520,5 +608,16 @@ mod tests {
         send_upgrades(&cell, 2, on.clone());
         send_upgrades(&cell, 1, UpgradeSettings::default());
         assert_eq!(*cell.borrow(), (2, on));
+    }
+
+    /// A secret that a Rust package requires needs a restart; no app of the process tests has one.
+    #[tokio::test]
+    async fn a_required_secret_of_a_package_applies_at_the_restart() {
+        for (removed, pending) in [(None, true), (Some(true), true), (Some(false), false)] {
+            let answer = secret_answer("pkg.demo.token", true, removed, false);
+            let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX).await.expect("a body");
+            let body: Value = serde_json::from_slice(&bytes).expect("JSON");
+            assert_eq!((&body["appliesAt"], &body["pending"]), (&json!("restart"), &json!(pending)), "{body}");
+        }
     }
 }

@@ -398,6 +398,27 @@ impl Secrets {
         Ok(gone)
     }
 
+    /// What [`Secrets::operator_set`] and [`Secrets::operator_remove`] check of the key, for a dry run of them: the key,
+    /// and no value of the deployment. It gives the view of the key now. It checks no actor and writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_request` for a key that is not a secret key or holds a list; `set_by_deployment`; `storage`.
+    pub fn operator_check(&self, auth: &Auth, key: &str) -> AuthResult<SecretView> {
+        self.check_key(key)?;
+        self.refuse_list_key(key)?;
+        self.refuse_deployment(key)?;
+        let name = key.to_string();
+        let row: Option<(i64, String)> = auth
+            .db
+            .auth_read(move |conn| {
+                conn.query_row("SELECT updated_at, updated_by FROM _secrets WHERE key = ?1", [name], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .optional()
+            })
+            .map_err(|error| AuthError::storage(format!("the stored secrets cannot be read: {error}")))?;
+        Ok(self.view(key, row.as_ref()))
+    }
+
     /// The source of the deployment that gives `key`: the env or the `.env` file. A screen cannot change such a key.
     #[must_use]
     pub fn deployment_source(&self, key: &str) -> Option<SecretSource> {
