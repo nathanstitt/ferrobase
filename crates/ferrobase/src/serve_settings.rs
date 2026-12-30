@@ -566,6 +566,8 @@ pub fn layers(data: &Path, app: Option<&Path>, prebuilt: Option<&Path>, start: &
         set_by_supervisor: false,
         env: EnvValues::new(process, file),
         file: if start.no_config { None } else { ConfigFile::find(data, start.config.as_deref()).map_err(anyhow::Error::new)? },
+        stored: BTreeMap::new(),
+        stored_ignored: BTreeMap::new(),
         package_json,
     })
 }

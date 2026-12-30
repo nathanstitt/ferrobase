@@ -368,3 +368,78 @@ fn a_key_of_a_section_not_in_the_list_is_not_read_from_package_json() {
     assert!(layers.raw(&registry, "zzz.x").is_none());
     assert_eq!(text(layers.raw(&registry, "seed.x")), ("2".to_string(), Source::Package), "the twin: a section of the list is read");
 }
+
+/// The key is `seed.number`, as in `l1_sources_in_order`: `package.json` is read only below a top key of `AppKey`.
+#[test]
+fn a_stored_value_is_below_the_file_and_above_package_json() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let mut keys = test_keys();
+    keys.push(KeySpec { key: "seed.number", place: Place::Start, repeat: false, level: Level::Org });
+    let registry = Registry::new(keys).unwrap();
+    let mut layers = Layers {
+        stored: [("seed.number".to_string(), Raw::Texts(vec!["5".into()]))].into(),
+        package_json: json!({"ferrobase": {"seed": {"number": 7}}}),
+        ..Layers::default()
+    };
+    assert_eq!(layers.raw(&registry, "seed.number"), Some((Raw::Texts(vec!["5".into()]), Source::Stored)));
+    layers.file = Some(file(dir.path(), "seed.number = 6\n"));
+    let (value, source) = text(layers.raw(&registry, "seed.number"));
+    assert_eq!(value, "6");
+    assert!(matches!(source, Source::File(_)));
+    layers.env = env(&[("FERROBASE_SEED_NUMBER", "2")], &[]);
+    assert_eq!(
+        text(layers.raw(&registry, "seed.number")),
+        ("2".to_string(), Source::Env("FERROBASE_SEED_NUMBER".into(), EnvSource::Process))
+    );
+    layers.flags = vec![("seed.number".into(), "1".into())];
+    assert_eq!(text(layers.raw(&registry, "seed.number")), ("1".to_string(), Source::Flag("--set seed.number".into())));
+    layers.flags.clear();
+    layers.env = env(&[], &[]);
+    layers.file = None;
+    layers.stored.clear();
+    assert_eq!(text(layers.raw(&registry, "seed.number")), ("7".to_string(), Source::Package));
+}
+
+#[test]
+fn a_stored_value_serves_a_deployment_key_and_never_a_secret() {
+    let registry = Registry::new(test_keys()).unwrap();
+    let layers = Layers {
+        stored: [("probe.host".to_string(), Raw::Texts(vec!["a".into()])), ("probe.secret".to_string(), Raw::Texts(vec![MARKER.into()]))]
+            .into(),
+        ..Layers::default()
+    };
+    layers.check(&registry).unwrap();
+    assert_eq!(layers.raw(&registry, "probe.host"), Some((Raw::Texts(vec!["a".into()]), Source::Stored)));
+    assert!(layers.raw(&registry, "probe.secret").is_none(), "a secret value never leaves through the layers");
+    assert!(layers.secret_source(&registry, "probe.secret").is_none());
+}
+
+#[test]
+fn drop_stored_removes_only_the_named_keys() {
+    let value = |key: &str| (key.to_string(), Raw::Texts(vec!["1".into()]));
+    let mut layers = Layers {
+        stored: [value("probe.number"), value("probe.host"), value("probe.list")].into(),
+        flags: vec![("probe.number".into(), "2".into())],
+        ..Layers::default()
+    };
+    layers.drop_stored(&["probe.number", "probe.list", "probe.nothing"]);
+    assert_eq!(layers.stored.keys().collect::<Vec<_>>(), ["probe.host"]);
+    assert_eq!(layers.flags.len(), 1, "another layer keeps its value");
+}
+
+#[test]
+fn the_stored_source_is_the_database_in_a_message() {
+    assert_eq!(Source::Stored.describe("probe.number"), "the database");
+}
+
+#[test]
+fn the_debug_of_layers_names_no_stored_value() {
+    let layers = Layers {
+        stored: [("probe.number".to_string(), Raw::Texts(vec![MARKER.into()]))].into(),
+        stored_ignored: [("probe.list".to_string(), MARKER.to_string())].into(),
+        ..Layers::default()
+    };
+    let shown = format!("{layers:?}");
+    assert!(shown.contains("probe.number") && shown.contains("probe.list"), "{shown}");
+    assert!(!shown.contains(MARKER), "{shown}");
+}

@@ -1,5 +1,5 @@
-//! The layers of sources of a key: flags, the process env, the `.env` file, the configuration file and `package.json`
-//! (spec section 5.2).
+//! The layers of sources of a key: flags, the process env, the `.env` file, the configuration file, the stored values
+//! and `package.json` (spec section 5.2).
 //!
 //! A message names a key and its source, never a value. A secret key has no value here: it comes from the env, and the
 //! layers only say where.
@@ -42,6 +42,8 @@ pub enum Source {
     Env(String, EnvSource),
     /// The configuration file.
     File(PathBuf),
+    /// A stored value: a setting row of the database.
+    Stored,
     /// `package.json`.
     Package,
     /// The default of the key.
@@ -60,6 +62,7 @@ impl Source {
             Source::Env(name, EnvSource::File) => format!("{name} of the .env file"),
             Source::File(path) => format!("{} (the configuration file)", path.display()),
             Source::Package => format!("package.json ferrobase.{key}"),
+            Source::Stored => "the database".to_string(),
             Source::Default => "the default".to_string(),
         }
     }
@@ -83,11 +86,16 @@ pub struct Layers {
     pub env: EnvValues,
     /// The configuration file.
     pub file: Option<ConfigFile>,
+    /// The stored values, by key. They rank below the configuration file and above `package.json`.
+    pub stored: BTreeMap<String, Raw>,
+    /// The stored rows that are not in use: key to reason.
+    pub stored_ignored: BTreeMap<String, String>,
     /// The `package.json` of the app.
     pub package_json: serde_json::Value,
 }
 
-/// The flag keys, the env names, the path of the file and the word `package.json` only: no value.
+/// The flag keys, the env names, the path of the file, the stored keys and the word `package.json` only: no value and
+/// no reason.
 impl fmt::Debug for Layers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let flags: Vec<&str> = self.flags.iter().chain(&self.set_flags).map(|(key, _)| key.as_str()).collect();
@@ -96,6 +104,8 @@ impl fmt::Debug for Layers {
             .field("flags", &flags)
             .field("env", &self.env)
             .field("file", &self.file.as_ref().map(ConfigFile::path))
+            .field("stored", &self.stored.keys().collect::<Vec<_>>())
+            .field("stored_ignored", &self.stored_ignored.keys().collect::<Vec<_>>())
             .field("package_json", &package)
             .finish()
     }
@@ -307,6 +317,13 @@ impl Layers {
         Ok(())
     }
 
+    /// Removes the stored values of `keys` from this layer. It does not change the database.
+    pub fn drop_stored(&mut self, keys: &[&str]) {
+        for key in keys {
+            self.stored.remove(*key);
+        }
+    }
+
     /// The value of `key` and its source: the first layer that has it. A secret key has none.
     #[must_use]
     pub fn raw(&self, registry: &Registry, key: &str) -> Option<(Raw, Source)> {
@@ -330,6 +347,9 @@ impl Layers {
             if let Some(texts) = texts {
                 return Some((Raw::Texts(texts), Source::File(file.path().to_path_buf())));
             }
+        }
+        if let Some(raw) = self.stored.get(key) {
+            return Some((raw.clone(), Source::Stored));
         }
         if spec.place == Place::Deployment {
             return None;

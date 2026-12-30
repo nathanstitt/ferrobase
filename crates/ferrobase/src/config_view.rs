@@ -52,6 +52,7 @@ impl SourceKind {
             Source::Env(_, EnvSource::Process) => SourceKind::Env,
             Source::Env(_, EnvSource::File) => SourceKind::Dotenv,
             Source::File(_) => SourceKind::File,
+            Source::Stored => SourceKind::Database,
             Source::Package => SourceKind::PackageJson,
             Source::Default => SourceKind::Default,
         }
