@@ -622,6 +622,27 @@ async fn an_s3_target_with_no_schedule_starts_with_no_key() {
     assert!(error.is_some_and(|error| format!("{error:#}").contains("backup.s3.secretAccessKey")));
 }
 
+/// The service of a start that refused the stored S3 secret: no schedule, and each set names what to do.
+#[tokio::test]
+async fn a_service_without_the_stored_secret_has_no_schedule() {
+    let scene = Scene::new(None, 7).await;
+    let config = S3Config::new("http://127.0.0.1:9", REGION, BUCKET, "pfx", true, ACCESS_KEY).unwrap();
+    let settings = BackupSettings {
+        schedule: Some(SCHEDULE.to_string()),
+        target: BackupTargetChoice::S3(Box::new(config)),
+        keep: 7,
+        s3_keys_unused: false,
+    };
+    let env = env_with_key(&data_encoding::BASE64URL_NOPAD.encode(&[9_u8; 32]));
+    let data = scene.auth.data_dir().to_path_buf();
+    let database = scene.auth.database().clone();
+    let service = BackupService::without_stored_secret(&settings, &data, database, scene.files.clone(), &env, None).unwrap();
+    assert!(!service.has_schedule(), "scheduled backups are off");
+    let refused = service.run_now(Kind::Manual).await.unwrap_err();
+    assert_eq!(refused.code, "backup_not_ready");
+    assert!(refused.message.contains("backup.s3.secretAccessKey"), "{}", refused.message);
+}
+
 /// S7: an S3 target needs the key; a 4xx probe stops the start (no value in the message); a 5xx probe warns.
 #[tokio::test]
 async fn an_s3_target_needs_the_key() {

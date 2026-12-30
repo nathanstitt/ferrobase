@@ -364,7 +364,8 @@ A stored value never stops the start. A package operation and a `SIGHUP` reload 
 
 - A stored value that is not on the list, that names no key, or that is not JSON is not in use. One `error` line says so: `stored_setting_ignored`, with the key and the reason (`off_allowlist`, `unknown_key`, `not_json` or `invalid_value`).
 - When the stored values of a section (`upgrades`, `backup`, `mail` or `pkg.<package>`) do not pass the checks of a start, and the section passes without them, none of them is in use. One `error` line says so: `stored_settings_ignored`, with the section, the keys and the reason `section_check`.
-- When the S3 service refuses the bucket of `backup.target` at a start and a stored `backup.*` value is in use, the start drops the stored `backup.*` values (the reason `probe_failed`) and goes on with the target of the deployment. With no stored value in use, the start stops.
+- When the S3 service refuses the bucket of `backup.target` at a start and a stored `backup.*` value is in use, the start drops the stored `backup.*` values (the reason `probe_failed`) and goes on with the target of the deployment. With no stored value in use, the start stops. The line has the field `cause`, a fixed code of the failure.
+- When that S3 target still fails and `backup.s3.secretAccessKey` comes from the database, the start goes on. No backup is scheduled in this run, and `backup now` and `backup list` answer `backup_not_ready`. One `error` line says so: `stored_secret_rejected`, with the key and the cause. Set the secret again and restart. A secret from the env or `.env` stops the start.
 - A stored `api.tokenStepUp` that is not in use gives `required`, also when `package.json` says `off`.
 - When the database cannot be read, no stored value is in use. One `error` line says so: `stored_settings_unread`.
 

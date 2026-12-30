@@ -2014,19 +2014,42 @@ async fn start(
         backup_service::BackupService::open(backup, data, database, files, &auth, auth_inputs.env(), Some(version.clone()))
     };
     let backup_open = match settings.harness.is_none() {
-        true => Some(match open_backup(&settings.backup) {
-            Ok(service) => service,
-            // A stored value never stops a start: a probe that refuses an S3 target takes the stored `backup.*` values out,
-            // and the start goes on with the target of the deployment. The line of the drop has no text of the probe.
-            Err(_)
-                if matches!(settings.backup.target, backup_settings::BackupTargetChoice::S3(_))
-                    && stored_settings::drop_after_probe(&mut package_layers, &registry) =>
+        true => {
+            let s3 = |backup: &backup_settings::BackupSettings| matches!(backup.target, backup_settings::BackupTargetChoice::S3(_));
+            let mut opened = open_backup(&settings.backup);
+            // A stored value never stops a start. First, a failed S3 target takes the stored `backup.*` values out, and the
+            // start goes on with the target of the deployment. No line of these has the text of the error.
+            if let Err(error) = &opened
+                && s3(&settings.backup)
+                && stored_settings::drop_after_probe(&mut package_layers, &registry, backup_service::open_failure_kind(error))
             {
                 settings.backup = backup_settings::BackupSettings::resolve(&package_layers, &registry, data)?;
-                open_backup(&settings.backup)?
+                opened = open_backup(&settings.backup);
             }
-            Err(error) => return Err(error),
-        }),
+            Some(match opened {
+                Ok(service) => service,
+                // The target is the deployment's, and the S3 secret is a stored one: the start runs no scheduled backup.
+                Err(error)
+                    if s3(&settings.backup)
+                        && auth.secrets().deployment_source(backup_settings::S3_SECRET_KEY).is_none()
+                        && stored_settings::has_secret_row(data, backup_settings::S3_SECRET_KEY) =>
+                {
+                    let cause = backup_service::open_failure_kind(&error);
+                    stored_settings::reject_stored_secret(&mut package_layers, backup_settings::S3_SECRET_KEY, cause);
+                    let (database, files) = (database.clone(), files.clone());
+                    let version = Some(version.clone());
+                    backup_service::BackupService::without_stored_secret(
+                        &settings.backup,
+                        data,
+                        database,
+                        files,
+                        auth_inputs.env(),
+                        version,
+                    )?
+                }
+                Err(error) => return Err(error),
+            })
+        }
         false => None,
     };
     // After the last drop of a stored value, so that the settings screen shows what the start uses.

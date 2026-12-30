@@ -72,8 +72,8 @@ fn now_command(data: &Path) -> Command {
     json_command("now", &["--public-url", PUBLIC_URL], data)
 }
 
-fn set_secret(data: &Path, secret: &str) {
-    let mut command = ferrobase(&["config", "secret", "set", "files.s3.secretAccessKey", "--value-stdin"]);
+fn set_secret(data: &Path, key: &str, secret: &str) {
+    let mut command = ferrobase(&["config", "secret", "set", key, "--value-stdin"]);
     command.args(["--data", text(data), "--public-url", PUBLIC_URL, "--json"]);
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     child.stdin.take().unwrap().write_all(format!("{secret}\n").as_bytes()).unwrap();
@@ -130,7 +130,7 @@ fn deployment_in(owner: &str, sets: Option<&Path>) -> Deployment {
     let own = sets.is_none().then(ferrobase_testlog::private_tempdir);
     let sets_path = sets.map_or_else(|| own.as_ref().unwrap().path().to_path_buf(), Path::to_path_buf);
     write_config(&data.path().join("ferrobase.toml"), &format!("[backup]\ndir = {:?}\n", sets_path.display().to_string()));
-    set_secret(data.path(), "a-stored-secret");
+    set_secret(data.path(), "files.s3.secretAccessKey", "a-stored-secret");
     let uploaded = {
         let server = start_command(&mut serve_command(Path::new(EXAMPLE), data.path()));
         let token = token_for(data.path(), owner);
@@ -469,7 +469,56 @@ async fn a_refused_probe_of_a_stored_target_drops_the_stored_rows() {
     let ignored: Vec<&String> = lines.iter().filter(|line| line.contains("stored_settings_ignored")).collect();
     assert_eq!(ignored.len(), 1, "{lines:?}");
     assert!(ignored[0].contains("probe_failed") && ignored[0].contains("backup.target"), "{ignored:?}");
+    assert!(ignored[0].contains("backup_target_refused"), "the kind of the open error: {ignored:?}");
     assert!(lines.iter().all(|line| !line.contains("wrong") && !line.contains("mk-key-l5")), "{lines:?}");
+}
+
+/// How the stored S3 secret of a case is bad.
+enum BadSecret {
+    /// The bucket refuses it.
+    Wrong,
+    /// The row does not open (a damaged row, or another master key).
+    Sealed,
+}
+
+/// A stored S3 secret never stops a start: the deployment gives the target and the schedule, an operator gives a secret
+/// that the start cannot use, and the start goes on with no scheduled backup. The same secret from the env still stops it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_stored_secret_turns_the_backups_off() {
+    let s3 = S3Server::start(Arc::new(ferrobase_data::SystemClock), BUCKET, "us-east-1", KEY_ID, S3_SECRET).await;
+    let key = new_key();
+    for (bad, cause) in [(BadSecret::Wrong, "backup_target_refused"), (BadSecret::Sealed, "backup_open_failed")] {
+        let data = ferrobase_testlog::private_tempdir();
+        common::seed_owner(data.path());
+        set_secret(data.path(), "backup.s3.secretAccessKey", "a-wrong-secret");
+        if matches!(bad, BadSecret::Sealed) {
+            let conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
+            let changed = conn.execute("UPDATE _secrets SET value = x'00' WHERE key = ?1", ["backup.s3.secretAccessKey"]).unwrap();
+            assert_eq!(changed, 1);
+        }
+        let mut command = serve_command(Path::new(EXAMPLE), data.path());
+        s3_env(&mut command, &s3, Some(&key), None).env("FERROBASE_BACKUP_SCHEDULE", "0 3 * * *");
+        let KeptLines { server, stderr } = KeptLines::start(command);
+        let data_path = data.path().to_path_buf();
+        let now = ferrobase_log::spawn_blocking(move || exit_output(&mut now_command(&data_path))).await.unwrap();
+        assert_ne!(now.status.code(), Some(0), "{}", all_output(&now));
+        assert!(all_output(&now).contains("backup_not_ready"), "{}", all_output(&now));
+        drop(server);
+        let lines = stderr.join().unwrap();
+        let rejected: Vec<&String> = lines.iter().filter(|line| line.contains("stored_secret_rejected")).collect();
+        assert_eq!(rejected.len(), 1, "{lines:?}");
+        assert!(rejected[0].contains("ERROR") && rejected[0].contains("backup.s3.secretAccessKey"), "{rejected:?}");
+        assert!(rejected[0].contains(cause), "{rejected:?}");
+        assert!(lines.iter().all(|line| !line.contains("a-wrong-secret") && !line.contains(KEY_ID)), "{lines:?}");
+
+        // The env wins over the stored row, and a bad secret of the deployment stops the start.
+        let mut command = serve_command(Path::new(EXAMPLE), data.path());
+        s3_env(&mut command, &s3, Some(&key), Some("wrong")).env("FERROBASE_BACKUP_SCHEDULE", "0 3 * * *");
+        let refused = exit_output(&mut command);
+        assert_eq!(refused.status.code(), Some(1), "{}", all_output(&refused));
+        assert!(all_output(&refused).contains("backup_target_refused"), "{}", all_output(&refused));
+    }
+    assert!(s3.keys().is_empty(), "no backup was written");
 }
 
 /// A new backup key from the command itself.
