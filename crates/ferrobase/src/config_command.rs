@@ -466,9 +466,15 @@ fn entries(common: &ConfigCommon, registry: &Registry, packages: &[Package]) -> 
     let mut flags = Vec::new();
     flags.extend(common.public_url.clone().map(|url| ("http.publicUrl".to_string(), url)));
     let start = AuthStart { flags, env_file: common.env_file.clone(), config: common.config.clone(), ..AuthStart::default() };
-    let layers = serve_settings::layers(&common.data, common.app.as_deref(), None, &start)?;
+    let mut layers = serve_settings::layers(&common.data, common.app.as_deref(), None, &start)?;
     serve_settings::check(&layers, registry)?;
     let auth = AuthSettings::load(&layers, registry).map_err(|error| anyhow::anyhow!(error.message))?;
+    // The values that `serve` would use: a stored value that does not pass the checks of a start is not one of them.
+    crate::stored_settings::fall_back_core(&mut layers, registry, &common.data, auth.public_url.host_str());
+    // With no app there is no package to judge a stored row `pkg.*`.
+    if !packages.is_empty() {
+        crate::stored_settings::settle_packages(&mut layers, registry, &common.data, packages)?;
+    }
     let notes = stream_notes(&layers, registry, packages)?;
     Ok((entries_of(&layers, registry, &common.data, auth, packages)?, notes))
 }

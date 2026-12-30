@@ -219,6 +219,18 @@ pub enum TokenStepUp {
     Off,
 }
 
+impl TokenStepUp {
+    /// The value of the text `required` or `off`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<TokenStepUp> {
+        match text {
+            "required" => Some(TokenStepUp::Required),
+            "off" => Some(TokenStepUp::Off),
+            _ => None,
+        }
+    }
+}
+
 impl Auth {
     /// The groups of `actor`: each group for a superuser, the groups of its role for another user, and none for each
     /// other actor. The caller reads the actor from the users row for each request, so a change of role applies at once.

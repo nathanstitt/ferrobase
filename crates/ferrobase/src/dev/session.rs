@@ -1220,7 +1220,7 @@ async fn start_rust(
     limits: &crate::listener_settings::ListenerSettings,
 ) -> anyhow::Result<()> {
     let mut registry = crate::serve_settings::dev_registry()?;
-    crate::package_settings::resolve_package_settings(&inputs.app, layers, &mut registry)?;
+    crate::package_settings::resolve_package_settings(&inputs.app.packages, layers, &mut registry)?;
     let states = crate::rust_runtime::package_states(&inputs.app, layers, &registry, &backend.auth)?;
     // The JS listeners of the bundle of this backend (plan 3c-2, ruling 5): each one that no value names has a default
     // socket. The lock is not held across an `await`: the sockets are clones, taken here.
@@ -1599,10 +1599,12 @@ impl DevSession {
         let timer: Arc<dyn ferrobase_sync::time::Timer> = Arc::new(ferrobase_sync::time::SystemTimer);
         let mut registry = crate::serve_settings::dev_registry()?;
         let layers = crate::serve_settings::layers(&data, Some(&app), None, &settings.auth)?;
-        let package_layers = layers.clone();
+        let mut package_layers = layers.clone();
         let mut auth_inputs = crate::auth_start(&data, layers, &registry, timer, &mut settings.sync.allowed_origins)?;
         settings.server_code.public_url = Some(auth_inputs.settings.public_url.clone());
         settings.server_code.development = true;
+        // A stored value that does not pass the checks of a start is dropped, as for `serve`.
+        crate::stored_settings::fall_back_core(&mut package_layers, &registry, &data, auth_inputs.settings.public_url.host_str());
         // `dev` runs no schedule: it reads the keys so that a wrong value stops it as it stops `serve`.
         settings.upgrades = crate::upgrade_settings::UpgradeSettings::resolve(&package_layers, &registry)?;
         settings.upgrades.warn_at_start(&package_layers, &registry);
@@ -1634,7 +1636,8 @@ impl DevSession {
             crate::listener_settings::ListenerSettings::resolve(&package_layers, &registry, settings.server_code.places())?;
         let kept_listeners = Arc::new(Mutex::new(crate::listener_settings::KeptListeners::new(binds, port, settings.js_listener_defaults)));
         kept_listeners.lock().unwrap_or_else(PoisonError::into_inner).check(&loaded.app)?;
-        let package_settings = crate::package_settings::resolve_package_settings(&loaded.app, &package_layers, &mut registry)?;
+        crate::stored_settings::settle_packages(&mut package_layers, &registry, &data, &loaded.app.packages)?;
+        let package_settings = crate::package_settings::resolve_package_settings(&loaded.app.packages, &package_layers, &mut registry)?;
         for warning in &package_settings.warnings {
             tracing::warn!(code = warning.code, "{}: {}", warning.code, warning.message);
         }
@@ -2772,7 +2775,7 @@ impl DevSession {
     /// cannot reach auth now, so it is a warning.
     fn resolve_package_settings(&self, app: &crate::app::App) -> anyhow::Result<Arc<ferrobase_js::PackageConfig>> {
         let mut registry = crate::serve_settings::dev_registry()?;
-        let resolved = crate::package_settings::resolve_package_settings(app, &self.package_layers, &mut registry)?;
+        let resolved = crate::package_settings::resolve_package_settings(&app.packages, &self.package_layers, &mut registry)?;
         for warning in &resolved.warnings {
             tracing::warn!(code = warning.code, "{}: {}", warning.code, warning.message);
         }

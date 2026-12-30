@@ -226,8 +226,9 @@ async fn now_direct(given: &Given, public_url: Option<String>, app: Option<PathB
         config: given.config.clone(),
         no_config: false,
     };
-    let layers = serve_settings::layers(&given.data, app.as_deref(), None, &start).map_err(|error| refused(&error))?;
+    let mut layers = serve_settings::layers(&given.data, app.as_deref(), None, &start).map_err(|error| refused(&error))?;
     serve_settings::check(&layers, &registry).map_err(|error| refused(&error))?;
+    crate::stored_settings::fall_back_core(&mut layers, &registry, &given.data, None);
     let settings = BackupSettings::resolve(&layers, &registry, &given.data).map_err(|error| refused(&error))?;
     let file_settings = FileSettings::resolve(&layers, &registry).map_err(|error| refused(&error))?;
     let direct = DirectInputs::new(&app, &public_url, &given.env_file, &given.config, registry);
@@ -270,8 +271,9 @@ fn open_files(
 
 /// The layers of `given`, checked, and the backup settings. Reads the files and the env only: no lock, no database.
 fn load_settings(given: &Given) -> Result<(Layers, BackupSettings), Failed> {
-    let (registry, layers) = load_layers(given)?;
+    let (registry, mut layers) = load_layers(given)?;
     serve_settings::check(&layers, &registry).map_err(|error| refused(&error))?;
+    crate::stored_settings::fall_back_core(&mut layers, &registry, &given.data, None);
     let settings = BackupSettings::resolve(&layers, &registry, &given.data).map_err(|error| refused(&error))?;
     Ok((layers, settings))
 }

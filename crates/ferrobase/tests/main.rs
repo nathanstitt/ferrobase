@@ -251,6 +251,7 @@ mod shard_open;
 mod shard_settings;
 mod stack_traces;
 mod static_files;
+mod stored_settings;
 mod test_e2e;
 mod test_log_dispatch;
 mod test_server;

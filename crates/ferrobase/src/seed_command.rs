@@ -162,8 +162,9 @@ struct Prepared {
 /// The settings of the directory (its `ferrobase.toml`, its `.env`, the environment) and the app, with no database open.
 async fn prepare(args: &SeedArgs) -> anyhow::Result<Prepared> {
     let mut registry = serve_settings::registry()?;
-    let layers = serve_settings::layers(&args.data, Some(&args.app), None, &AuthStart::default())?;
+    let mut layers = serve_settings::layers(&args.data, Some(&args.app), None, &AuthStart::default())?;
     serve_settings::check(&layers, &registry)?;
+    crate::stored_settings::fall_back_core(&mut layers, &registry, &args.data, None);
     let limit_ms = args.limit.map(|limit| u64::try_from(limit.as_millis()).unwrap_or(u64::MAX));
     let plan = plan_of(&layers, &registry, args.env.as_deref(), limit_ms)?;
     let settings = Settings {
@@ -183,7 +184,8 @@ async fn prepare(args: &SeedArgs) -> anyhow::Result<Prepared> {
     let operator = crate::operation::record::operator_rows(&args.data)?;
     let roles = crate::core_package::ManagerRoles::of(&auth);
     let loaded = App::load_in(&args.app, &args.data, &roles, rust.clone(), &operator).await?;
-    let package_settings = crate::package_settings::resolve_package_settings(&loaded, &layers, &mut registry)?;
+    crate::stored_settings::settle_packages(&mut layers, &registry, &args.data, &loaded.packages)?;
+    let package_settings = crate::package_settings::resolve_package_settings(&loaded.packages, &layers, &mut registry)?;
     for warning in &package_settings.warnings {
         tracing::warn!(code = warning.code, "{}: {}", warning.code, warning.message);
     }

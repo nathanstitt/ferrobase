@@ -20,6 +20,9 @@ pub struct ConfigSnapshot {
     pub(crate) auth: AuthSettings,
     /// The installed set of the start: some defaults follow the packages.
     pub(crate) packages: Vec<Package>,
+    /// The time of the start on the clock of auth, in ms.
+    #[expect(dead_code, reason = "GET operator/settings reads it for `pending` (plan G16 PR 3, ruling 16)")]
+    pub(crate) started_at: i64,
 }
 
 /// Where a value comes from.
@@ -79,7 +82,7 @@ pub struct KeyView {
 /// # Errors
 /// A value of the layers that does not fit its key.
 pub fn key_views(snapshot: &ConfigSnapshot) -> anyhow::Result<Vec<KeyView>> {
-    let ConfigSnapshot { layers, registry, data, auth, packages } = snapshot;
+    let ConfigSnapshot { layers, registry, data, auth, packages, started_at: _ } = snapshot;
     let entries = entries_of(layers, registry, data, auth.clone(), packages)?;
     Ok(entries
         .into_iter()

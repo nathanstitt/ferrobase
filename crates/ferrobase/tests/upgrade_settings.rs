@@ -237,7 +237,7 @@ fn auto_on_from_package_json_warns_once() {
     let (captured, ()) = ferrobase_testlog::capture(|| stored.warn_at_start(&stored_layers, &registry));
     let warns: Vec<_> = captured.events.iter().filter(|event| event.field("event") == Some("auto_upgrades_on")).collect();
     assert_eq!(warns.len(), 1, "{:?}", captured.events);
-    assert_eq!(warns[0].field("source"), Some("database"));
+    assert_eq!(warns[0].field("source"), Some("the database"));
 }
 
 /// Writes `upgrades` as `ferrobase.upgrades` of the `package.json` of `app`.

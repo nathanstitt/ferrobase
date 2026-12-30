@@ -339,11 +339,35 @@ Part 1e-1 gives each setting of `serve` that an operator sets for a deployment o
 2. the process environment (`FERROBASE_SERVER_CODE_WRITE_RUNTIMES`);
 3. the file `<data>/.env`, or `--env-file <path>`;
 4. the configuration file;
-5. the key `"ferrobase"` of the `package.json` of the app (the app settings only: `auth`, `http.csp`, `seed`, `pkg`, `operator`, `api` and `upgrades`);
-6. for a secret key only: the stored secret (see below);
-7. the default.
+5. the database: a value that an operator wrote (see **Stored values**);
+6. the key `"ferrobase"` of the `package.json` of the app (the app settings only: `auth`, `http.csp`, `seed`, `pkg`, `operator`, `api` and `upgrades`);
+7. for a secret key only: the stored secret (see below);
+8. the default.
 
 The env name of a key is `FERROBASE_` and the parts of the key in capitals, with `_` before each capital of a camel-case part. An env name that starts with the prefix of a section and names no key stops the start. A value changes at a restart. A secret changes at once.
+
+**Stored values.** The database can hold a value for these keys only:
+
+| Keys | Group of an operator | A change applies |
+|---|---|---|
+| `api.tokenStepUp` | `settings:api` | at once |
+| `upgrades.auto`, `upgrades.window`, `upgrades.timeZone` | `settings:upgrades` | at once |
+| `backup.schedule`, `backup.keep`, `backup.target`, `backup.s3.bucket`, `backup.s3.endpoint`, `backup.s3.region`, `backup.s3.prefix`, `backup.s3.pathStyle`, `backup.s3.accessKeyId` | `settings:backup` | after a restart |
+| `mail.from`, `mail.replyTo`, `mail.transport`, `mail.smtp.host`, `mail.smtp.port`, `mail.smtp.security`, `mail.smtp.username`, `mail.smtp.pool`, `mail.smtp.timeoutSeconds` | `settings:mail` | after a restart |
+| each setting `pkg.<package>.<key>` that an installed package declares | `settings:pkg.<package>` | after a restart |
+
+The secrets `backup.s3.secretAccessKey`, `mail.smtp.password` and each secret of an installed package are on the list too. They are in the stored secrets, not in the stored values.
+
+A stored value wins over `package.json` and over the default. Each other source wins over it. The server, `backup`, `seed`, `config show` and `dev` read the same stored values. An org of a shard reads none.
+
+A stored value never stops the start:
+
+- A stored value that is not on the list, that names no key, or that is not JSON is not in use. One `error` line says so: `stored_setting_ignored`, with the key and the reason (`off_allowlist`, `unknown_key`, `not_json` or `invalid_value`).
+- When the stored values of a section (`upgrades`, `backup`, `mail` or `pkg.<package>`) do not pass the checks of a start, none of them is in use. One `error` line says so: `stored_settings_ignored`, with the section and the keys.
+- A stored `api.tokenStepUp` that is not in use gives `required`, also when `package.json` says `off`.
+- When the database cannot be read, no stored value is in use. One `error` line says so: `stored_settings_unread`.
+
+The lines hold no value. The rows stay in the database. `config show` gives the source of a stored value as `the database`. A stored `api.tokenStepUp` of `off` writes the `warn` line `api_token_step_up_off` at the start.
 
 **API settings.** `api.tokenStepUp` is `required` (the default) or `off`. With `required`, an API token must send a step-up grant to make an operator change. With `off`, an API token with the scope `admin` needs no grant. Its user must still hold the operator group of the change. A session is not affected: it always needs a step-up. The key comes from a flag, the environment (`FERROBASE_API_TOKEN_STEP_UP`), `.env`, the configuration file or `package.json` (`"ferrobase": {"api": {"tokenStepUp": "off"}}`). An `off` from `package.json` writes one `warn` line at the start (`api_token_step_up_off`). A plan of the router can set the key or leave it to the org. The supervisor of a shard can do the same. When the plan sets the key, the plan's value wins over the org's own value (`package.json`). When the plan does not set the key, the org's own value applies. Each other value stops the start. Each `FERROBASE_API_*` name that is not a key also stops the start.
 

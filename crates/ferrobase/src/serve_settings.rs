@@ -224,8 +224,11 @@ pub fn read(
     sync: crate::SyncSettings,
 ) -> anyhow::Result<StartRead> {
     let (data, app, prebuilt) = paths;
-    let layers = layers(data, Some(app), prebuilt, &start)?;
+    let mut layers = layers(data, Some(app), prebuilt, &start)?;
     check(&layers, &registry)?;
+    // A stored value that stops a check of the start is dropped. The public host is not known yet, so the start of the
+    // instance checks the SMTP config again.
+    crate::stored_settings::fall_back_core(&mut layers, &registry, data, None);
     let values = resolve(given, &layers, &registry)?;
     let tls = TlsSettings::resolve(&layers, &registry)?;
     tls.check_http_port(values.port)?;
@@ -544,8 +547,8 @@ fn flag_names() -> BTreeMap<String, String> {
     tables.chain(AuthSettings::flag_names()).chain(ServerCodeSettings::flag_names()).collect()
 }
 
-/// The layers of one start: the flags of `start`, the process env, the `.env` file, the configuration file and the
-/// `package.json` of `app`.
+/// The layers of one start: the flags of `start`, the process env, the `.env` file, the configuration file, the stored
+/// values of the database of `data` and the `package.json` of `app`.
 ///
 /// # Errors
 /// A `FERROBASE_` variable that is not UTF-8, an `.env` file or a configuration file that the checks refuse, and a
@@ -569,6 +572,7 @@ pub fn layers(data: &Path, app: Option<&Path>, prebuilt: Option<&Path>, start: &
         None => serde_json::Value::Null,
         Some(app) => package_json(app)?,
     };
+    let (stored, stored_ignored) = crate::stored_settings::layer(data);
     Ok(Layers {
         flags: start.flags.clone(),
         flag_names: flag_names(),
@@ -576,8 +580,8 @@ pub fn layers(data: &Path, app: Option<&Path>, prebuilt: Option<&Path>, start: &
         set_by_supervisor: false,
         env: EnvValues::new(process, file),
         file: if start.no_config { None } else { ConfigFile::find(data, start.config.as_deref()).map_err(anyhow::Error::new)? },
-        stored: BTreeMap::new(),
-        stored_ignored: BTreeMap::new(),
+        stored,
+        stored_ignored,
         package_json,
     })
 }

@@ -89,6 +89,7 @@ pub mod shard;
 pub mod shard_settings;
 mod static_files;
 pub mod store_service;
+pub mod stored_settings;
 #[cfg(unix)]
 pub mod test_e2e_command;
 #[cfg(feature = "test-support")]
@@ -1563,12 +1564,14 @@ async fn start(
     let base_registry = registry.clone();
     let rust = rust_packages_of(&settings)?;
     // The caller's layers (`serve` read them to check its own keys), else the start reads them now.
+    let layers_of_caller = settings.layers.is_some();
     let layers = match settings.layers.take() {
         Some(layers) => layers,
         None => serve_settings::layers(data, Some(app_dir), prebuilt, &settings.auth)?,
     };
     // Auth takes the layers; the settings of the packages are read after the app loads (ruling 12).
-    let package_layers = layers.clone();
+    let mut package_layers = layers.clone();
+    let started_at = auth_timer.now_ms();
     let mut auth_inputs = auth_start(data, layers, &registry, auth_timer, &mut settings.sync.allowed_origins)?;
     // Each pool of this start, of an operation and of a seed run gets these from the server code settings.
     settings.server_code.public_url = Some(auth_inputs.settings.public_url.clone());
@@ -1597,6 +1600,12 @@ async fn start(
     }
     // A mail value that the sender refuses stops the start here, not at the first send.
     let public_host = auth_inputs.settings.public_url.host_str().unwrap_or("localhost").to_owned();
+    // The checks of the stored values again, now with the host of the SMTP config. Settings that the caller did not read
+    // from these layers stay as they are.
+    let dropped = stored_settings::fall_back_core(&mut package_layers, &registry, data, Some(&public_host));
+    if layers_of_caller && dropped.keys().any(|key| key.starts_with("mail.")) {
+        settings.mail = mail_settings::MailSettings::resolve(&package_layers, &registry)?;
+    }
     if settings.mail.transport == mail_settings::MailTransport::Smtp {
         settings.mail.smtp_config(&public_host)?;
     }
@@ -1654,7 +1663,8 @@ async fn start(
     listener_settings::check_binds(&app, &requested_binds, http_port, &settings.tls)?;
     let base_set = reload::base_set_of(&app);
     let setting_keys = reload::setting_keys_of(&app);
-    let package_settings = package_settings::resolve_package_settings(&app, &package_layers, &mut registry)?;
+    stored_settings::settle_packages(&mut package_layers, &registry, data, &app.packages)?;
+    let package_settings = package_settings::resolve_package_settings(&app.packages, &package_layers, &mut registry)?;
     for warning in &package_settings.warnings {
         tracing::warn!(code = warning.code, "{}: {}", warning.code, warning.message);
     }
@@ -1666,6 +1676,7 @@ async fn start(
         data: data.to_path_buf(),
         auth: auth_inputs.settings.clone(),
         packages: app.packages.clone(),
+        started_at,
     });
     // A directory that does not verify stops the start before anything is built: no fallback to a build. It loads after
     // the app: the bundle of the build must have the packages of the app (plan 4a-2, ruling 14).

@@ -217,7 +217,7 @@ impl UpgradeSettings {
         }
         let source = match layers.raw(registry, AUTO) {
             Some((_, Source::Package)) => "package.json",
-            Some((_, Source::Stored)) => "database",
+            Some((_, Source::Stored)) => "the database",
             _ => return,
         };
         tracing::warn!(

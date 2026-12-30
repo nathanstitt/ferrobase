@@ -826,7 +826,7 @@ impl Operations {
         .await
         .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "app_invalid"))?;
         crate::rust_runtime::check_paths(&app).map_err(|error| OpRefused::of_text(&format!("{error:#}"), "path_conflict"))?;
-        let settings = crate::package_settings::resolve_package_settings(&app, &dir.layers, &mut dir.registry)
+        let settings = crate::package_settings::resolve_package_settings(&app.packages, &dir.layers, &mut dir.registry)
             .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "package_setting_invalid"))?;
         let pool_settings = app
             .pool_settings(dir.server_code.pool(), settings.config.clone(), &dir.counts)

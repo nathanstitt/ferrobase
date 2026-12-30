@@ -12,7 +12,7 @@ use crate::app::Origin;
 ///
 /// # Errors
 /// The file cannot be read.
-fn database_file(data: &Path) -> anyhow::Result<Option<PathBuf>> {
+pub(crate) fn database_file(data: &Path) -> anyhow::Result<Option<PathBuf>> {
     let file = data.join("db").join("data.sqlite");
     match std::fs::symlink_metadata(&file) {
         Ok(_) => Ok(Some(file)),

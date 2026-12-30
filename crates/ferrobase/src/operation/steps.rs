@@ -817,7 +817,7 @@ async fn plan_inner(
     new_app.set_grants(&plan.new_grants);
     refuse_route_memory_above_maximum(&new_app, &changed, dir.server_code.call_memory_max_mb)?;
     crate::rust_runtime::check_paths(&new_app).map_err(|error| OpRefused::of_text(&format!("{error:#}"), "path_conflict"))?;
-    let package_settings = crate::package_settings::resolve_package_settings(&new_app, &dir.layers, &mut dir.registry)
+    let package_settings = crate::package_settings::resolve_package_settings(&new_app.packages, &dir.layers, &mut dir.registry)
         .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "package_setting_invalid"))?;
     // The reads of the migration files and of the database (and the `dbstat` counts, which read each page of a table)
     // block: off the async workers.
