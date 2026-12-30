@@ -103,10 +103,11 @@ pub(super) async fn system_op(
     // The wait of an operation holds no place of a request in flight.
     drop(checked);
     let failed = |error| super::auth_refusal(&error, request_id);
-    let answer = operations.run_system(kind, SystemRequest { specs, dry_run, keep_range, expect_from }).await.map_err(failed)?;
-    match answer.get("operation").and_then(Value::as_str) {
-        Some(id) => Ok(json_answer(&json!(operations.wait_end(id).await.map_err(failed)?))),
-        None => Ok(json_answer(&answer)),
+    let (answer, task_end) =
+        operations.run_system(kind, SystemRequest { specs, dry_run, keep_range, expect_from }).await.map_err(failed)?;
+    match (answer.get("operation").and_then(Value::as_str), task_end) {
+        (Some(id), Some(task_end)) => Ok(json_answer(&json!(operations.wait_end(id, task_end).await.map_err(failed)?))),
+        _ => Ok(json_answer(&answer)),
     }
 }
 

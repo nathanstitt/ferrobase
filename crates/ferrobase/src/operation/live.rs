@@ -105,9 +105,9 @@ pub(crate) struct Operations {
     starting: tokio::sync::watch::Sender<usize>,
     /// The task of the operation that runs, or that ran last.
     task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// The id of each operation of this process whose task is over. Only that task adds it, after its last write and after
-    /// the one-run mutex is free: `wait_end` and `package.ops` with `wait` end on that, also when the row was not written.
-    /// A set of the tasks that run would not do: a row is written a short time before its task starts.
+    /// Changes at the end of each operation task, after its last write and after the one-run mutex is free: `package.ops`
+    /// with `wait` reads the row again. It holds the ids of the operations whose end was not written (at most
+    /// `UNRECORDED_ENDS_MAX`), whose rows stay active: such a wait ends on the id.
     ends: tokio::sync::watch::Sender<BTreeSet<String>>,
 }
 
@@ -567,6 +567,38 @@ async fn row_of(database: Arc<Database>, id: String) -> Result<OpRow, AuthError>
         .ok_or_else(|| AuthError::new("operation_unknown", 404, format!("no operation has the id {id}")))
 }
 
+/// The answer of the start of an operation of the system path, and the end signal of its task, when it has one.
+pub(crate) type Started = (Value, Option<TaskEnd>);
+
+/// The signal of the end of one operation task.
+pub(crate) type TaskEnd = tokio::sync::oneshot::Receiver<()>;
+
+/// True when the end of the row of the operation `id` was written; else the error goes to the log.
+fn end_recorded(id: &str, written: Result<Result<(), ferrobase_data::database::WriteError>, AuthError>) -> bool {
+    let error = match written {
+        Ok(Ok(())) => return true,
+        Ok(Err(error)) => error.to_string(),
+        Err(error) => error.message,
+    };
+    tracing::error!(operation = %id, error = %error, "the end of the operation was not recorded");
+    false
+}
+
+/// The most ids that `Operations` keeps of operations whose end was not written; the oldest goes first.
+const UNRECORDED_ENDS_MAX: usize = 100;
+
+/// Notes the end of the task of the operation `id`: only an end that was not written is kept.
+fn note_end(unrecorded: &mut BTreeSet<String>, id: String, recorded: bool) {
+    if recorded {
+        return;
+    }
+    unrecorded.insert(id);
+    // An id is a ULID, so the first one is the oldest.
+    while unrecorded.len() > UNRECORDED_ENDS_MAX {
+        unrecorded.pop_first();
+    }
+}
+
 /// The row of an operation whose task is over: `operation_end_unrecorded` when it is still active.
 fn ended(row: OpRow) -> Result<OpRow, AuthError> {
     if matches!(row.state, OpState::Planned | OpState::Running) {
@@ -776,13 +808,14 @@ impl Operations {
             expect_from: BTreeMap::new(),
             actor,
         };
-        self.begin(request).await
+        Ok(self.begin(request).await?.0)
     }
 
     /// The system path of an automatic upgrade and of its way back: as `package.<kind>` of the control socket, with the
-    /// actor `system`, no `allowDataLoss` and no grant.
+    /// actor `system`, no `allowDataLoss` and no grant. With the answer comes the end signal of the task, when the
+    /// operation has one: `wait_end` takes it.
     #[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "the scheduler of automatic upgrades calls it"))]
-    pub(crate) async fn run_system(self: &Arc<Self>, kind: OpKind, request: SystemRequest) -> Result<Value, AuthError> {
+    pub(crate) async fn run_system(self: &Arc<Self>, kind: OpKind, request: SystemRequest) -> Result<Started, AuthError> {
         let SystemRequest { specs: texts, dry_run, keep_range, expect_from } = request;
         // The two refusals of `run` and `start` that hold for each caller.
         if self.parts.supervised {
@@ -793,7 +826,7 @@ impl Operations {
         }
         let specs = match specs_of(kind, &texts) {
             Ok(specs) => specs,
-            Err(refused) => return Ok(refusal(&refused)),
+            Err(refused) => return Ok((refusal(&refused), None)),
         };
         let request = OpRequest {
             kind,
@@ -813,36 +846,27 @@ impl Operations {
         self.begin(request).await
     }
 
-    /// The row of the operation `id` when it ended: after its task too, so the one-run mutex of it is free. `id` is an
-    /// operation that this process started (the answer of `run_system`).
+    /// The row of the operation `id` when it ended: after its task too, so the one-run mutex of it is free. `id` and
+    /// `task_end` are of one answer of `run_system`.
     ///
     /// # Errors
     /// `operation_unknown`, a storage error, `operation_end_unrecorded` when the task is over and the row is still
     /// active (its end was not written), or `unavailable_here` when `serve` stops before the end.
     #[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "the scheduler of automatic upgrades calls it"))]
-    pub(crate) async fn wait_end(&self, id: &str) -> Result<OpRow, AuthError> {
+    pub(crate) async fn wait_end(&self, id: &str, task_end: TaskEnd) -> Result<OpRow, AuthError> {
         let database = self.parts.database.upgrade().ok_or_else(stopping)?;
-        let mut ends = self.ends.subscribe();
         let mut stop = self.stop.subscribe();
-        loop {
-            // Read before the row: a task that was over then has made its last write.
-            let over = ends.borrow_and_update().contains(id);
-            let row = row_of(database.clone(), id.to_string()).await?;
-            if over {
-                return ended(row);
-            }
-            if *stop.borrow() {
-                return Err(stopping());
-            }
-            tokio::select! {
-                changed = ends.changed() => if changed.is_err() { return Err(stopping()) },
-                _ = stop.wait_for(|stopped| *stopped) => {}
-            }
+        tokio::select! {
+            biased;
+            // Only a runtime that ends drops the task with no signal.
+            sent = task_end => sent.map_err(|_| stopping())?,
+            _ = stop.wait_for(|stopped| *stopped) => return Err(stopping()),
         }
+        ended(row_of(database, id.to_string()).await?)
     }
 
     /// Steps 1 and 2 of one request, and the task of the other steps.
-    async fn begin(self: &Arc<Self>, request: OpRequest) -> Result<Value, AuthError> {
+    async fn begin(self: &Arc<Self>, request: OpRequest) -> Result<Started, AuthError> {
         let _starting = self.starting();
         if *self.stop.borrow() {
             return Err(stopping());
@@ -856,7 +880,7 @@ impl Operations {
             let rows = blocking(move || database.package_rows()).await?.map_err(storage)?;
             if let Some(refused) = set_changed(&request.expect_from, &rows) {
                 tracing::error!(code = %refused.code, "operation_refused: {refused}");
-                return Ok(refusal(&refused));
+                return Ok((refusal(&refused), None));
             }
         }
         let mut dir = self.dir();
@@ -876,11 +900,11 @@ impl Operations {
             Ok(planned) => planned,
             Err(refused) => {
                 tracing::error!(code = %refused.code, "operation_refused: {refused}");
-                return Ok(refusal(&refused));
+                return Ok((refusal(&refused), None));
             }
         };
         if request.dry_run {
-            return Ok(json!({ "operation": Value::Null, "plan": planned.plan, "state": OpState::Planned.as_str() }));
+            return Ok((json!({ "operation": Value::Null, "plan": planned.plan, "state": OpState::Planned.as_str() }), None));
         }
         // A stop that came during the plan: no row is begun (M1).
         if *self.stop.borrow() {
@@ -901,20 +925,23 @@ impl Operations {
         .map_err(|error| AuthError::new(error.code(), 409, error.to_string()))?;
         step_line(&id, "plan", "ok");
         let answer = json!({ "operation": id, "plan": planned.plan, "state": OpState::Planned.as_str() });
-        let task = self.spawn_task(Task { context, planned, id, request, dir, guard, native }, None);
+        let (ended, task_end) = tokio::sync::oneshot::channel();
+        let task = self.spawn_task(Task { context, planned, id, request, dir, guard, native }, ended);
         *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
-        Ok(answer)
+        Ok((answer, Some(task_end)))
     }
 
     /// Spawns the task of steps 3 to 7 of one operation; `ended` gets a message when the task ended. A panic of the task
     /// ends the row `failed` with `operation_panicked` (M5 of the review of Task 13): a `package.ops` waiter and a reload
     /// that waits get a failed operation, not a stop.
-    fn spawn_task(self: &Arc<Self>, task: Task, ended: Option<tokio::sync::oneshot::Sender<()>>) -> tokio::task::JoinHandle<()> {
+    fn spawn_task(self: &Arc<Self>, task: Task, ended: tokio::sync::oneshot::Sender<()>) -> tokio::task::JoinHandle<()> {
         let this = self.clone();
         let (database, id) = (task.context.database.clone(), task.id.clone());
         ferrobase_log::spawn(async move {
             let run = std::panic::AssertUnwindSafe(this.run_task(task));
-            if futures_util::FutureExt::catch_unwind(run).await.is_err() {
+            let recorded = if let Ok(recorded) = futures_util::FutureExt::catch_unwind(run).await {
+                recorded
+            } else {
                 tracing::error!(operation = %id, "operation_panicked: the task of the operation panicked");
                 let error = step_error("operation_panicked", "task", "the task of the operation panicked");
                 let end_id = id.clone();
@@ -925,19 +952,12 @@ impl Operations {
                     let state = if committed { OpState::DoneWithErrors } else { OpState::Failed };
                     database.op_end(&end_id, state, Some(&error))
                 };
-                match blocking(end).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => tracing::error!(operation = %id, error = %error, "the end of the operation was not recorded"),
-                    Err(error) => tracing::error!(operation = %id, error = %error.message, "the end of the operation was not recorded"),
-                }
-            }
+                end_recorded(&id, blocking(end).await)
+            };
             // The task is over: its guard of the one-run mutex is dropped, and its last write was tried.
-            this.ends.send_modify(|over| {
-                over.insert(id);
-            });
-            if let Some(ended) = ended {
-                let _ = ended.send(());
-            }
+            this.ends.send_modify(|unrecorded| note_end(unrecorded, id, recorded));
+            // A caller that waits no more dropped its receiver.
+            let _ = ended.send(());
         })
     }
 
@@ -1025,7 +1045,7 @@ impl Operations {
         // The task of the operation is the one that a stop of `serve` waits for (ruling 51); the reload waits for its end.
         let (ended, end) = tokio::sync::oneshot::channel();
         let guard = RunGuard::new(guard);
-        let task = self.spawn_task(Task { context, planned, id: id.clone(), request, dir, guard, native }, Some(ended));
+        let task = self.spawn_task(Task { context, planned, id: id.clone(), request, dir, guard, native }, ended);
         *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
         // The task sends at its end, also after a panic of the operation; only a runtime that ends drops it unsent.
         end.await.map_err(|_| stopped())?;
@@ -1140,8 +1160,9 @@ impl Operations {
         self.parts.data.join("packages").join("ops").join(id)
     }
 
-    /// Steps 3 to 7, then the end of the row; the guard of the one-run mutex goes at the end.
-    async fn run_task(&self, task: Task) {
+    /// Steps 3 to 7, then the end of the row; the guard of the one-run mutex goes at the end. False when the end of the
+    /// row was not written.
+    async fn run_task(&self, task: Task) -> bool {
         let Task { context, planned, id, request, dir, guard, native } = task;
         let ops_dir = self.ops_dir(&id);
         let (state, error) = self.steps(&context, planned, &id, &request, &dir, native).await;
@@ -1163,11 +1184,7 @@ impl Operations {
             }
             database.op_end(&end_id, state, end_error.as_ref())
         };
-        match blocking(end).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::error!(operation = %id, error = %error, "the end of the operation was not recorded"),
-            Err(error) => tracing::error!(operation = %id, error = %error.message, "the end of the operation was not recorded"),
-        }
+        let recorded = end_recorded(&id, blocking(end).await);
         if let Some(error) = &error {
             tracing::error!(operation = %id, code = %error["code"].as_str().unwrap_or_default(), "operation_failed");
         }
@@ -1176,6 +1193,7 @@ impl Operations {
         // a failure), then what no row names is deleted. A panic of the task drops the guard too, so it trims as well.
         drop(guard);
         drop(context);
+        recorded
     }
 
     /// The stop of `serve`, or `work` (a step before the hold): a stop cancels the step (ruling 51).
@@ -1864,13 +1882,14 @@ impl Operations {
         let mut ends = self.ends.subscribe();
         let mut stop = self.stop.subscribe();
         loop {
-            let over = ends.borrow_and_update().contains(&id);
+            // Read before the row: the task of a noted id has made its last write.
+            let unrecorded = ends.borrow_and_update().contains(&id);
             let row = row_of(database.clone(), id.clone()).await?;
             let active = matches!(row.state, OpState::Planned | OpState::Running);
             if !wait || !active || *stop.borrow() {
                 return serde_json::to_value(row).map_err(storage);
             }
-            if over {
+            if unrecorded {
                 return serde_json::to_value(ended(row)?).map_err(storage);
             }
             tokio::select! {
@@ -1968,6 +1987,23 @@ mod tests {
     use ferrobase_packages::npm::{Integrity, Store, UnpackLimits, fake::tgz};
 
     use super::*;
+
+    /// The set of the ends that were not written stays empty over many operations that end well, and keeps at most the
+    /// newest `UNRECORDED_ENDS_MAX` of those that do not.
+    #[test]
+    fn only_the_newest_unrecorded_ends_are_kept() {
+        let mut unrecorded = BTreeSet::new();
+        for number in 0..1000 {
+            note_end(&mut unrecorded, format!("written-{number:04}"), true);
+        }
+        assert_eq!(unrecorded, BTreeSet::new());
+
+        let ids: Vec<String> = (0..UNRECORDED_ENDS_MAX + 2).map(|number| format!("lost-{number:04}")).collect();
+        for id in &ids {
+            note_end(&mut unrecorded, id.clone(), false);
+        }
+        assert_eq!(unrecorded, ids[2..].iter().cloned().collect::<BTreeSet<String>>());
+    }
 
     /// The `RunGuard` of an operation task that its runtime drops when it shuts down: the trim runs with no panic and no
     /// wait on the runtime, and the one-run mutex is free after it; on a multi-thread runtime and on a current-thread one.
