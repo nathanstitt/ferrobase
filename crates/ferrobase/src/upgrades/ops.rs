@@ -1,0 +1,136 @@
+//! The real [`UpgradeOps`]: the system path of the package operations ([`Operations::run_system`]) and the package rows
+//! of the database. No call gives a permission for data loss or a grant.
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ferrobase_data::Database;
+use serde_json::Value;
+
+use super::attempt::{BoxFuture, Candidate, OpEnd, OpsError, UpgradeOps};
+use crate::operation::live::{Operations, SystemRequest, TaskEnd};
+use crate::operation::npm::is_operator_npm;
+use crate::operation::request::OpKind;
+
+/// The package operations of `serve` for the automatic upgrades.
+pub(crate) struct OperationsOps(Arc<Inner>);
+
+struct Inner {
+    operations: Arc<Operations>,
+    database: Arc<Database>,
+    /// The end signals of the operations that this value started, by id, until their wait takes them.
+    ends: Mutex<BTreeMap<String, TaskEnd>>,
+}
+
+impl OperationsOps {
+    pub(crate) fn new(operations: Arc<Operations>, database: Arc<Database>) -> OperationsOps {
+        OperationsOps(Arc::new(Inner { operations, database, ends: Mutex::default() }))
+    }
+
+    fn call<T: Send + 'static, F>(&self, work: impl FnOnce(Arc<Inner>) -> F) -> BoxFuture<Result<T, OpsError>>
+    where
+        F: Future<Output = Result<T, OpsError>> + Send + 'static,
+    {
+        Box::pin(work(Arc::clone(&self.0)))
+    }
+}
+
+fn error(code: &str) -> OpsError {
+    OpsError { code: code.to_string() }
+}
+
+impl Inner {
+    /// The answer of the system path, and the end signal of a started operation. A refusal of the plan is an error.
+    async fn system(&self, kind: OpKind, request: SystemRequest) -> Result<(Value, Option<TaskEnd>), OpsError> {
+        let (answer, task_end) = self.operations.run_system(kind, request).await.map_err(|refused| error(refused.code))?;
+        match answer["refused"]["code"].as_str() {
+            Some(code) => Err(error(code)),
+            None => Ok((answer, task_end)),
+        }
+    }
+
+    /// Starts an operation and keeps its end signal. Gives its id.
+    async fn start(&self, kind: OpKind, request: SystemRequest) -> Result<String, OpsError> {
+        let (answer, task_end) = self.system(kind, request).await?;
+        let (Some(id), Some(task_end)) = (answer["operation"].as_str(), task_end) else { return Err(error("server_error")) };
+        self.ends.lock().unwrap_or_else(PoisonError::into_inner).insert(id.to_string(), task_end);
+        Ok(id.to_string())
+    }
+}
+
+fn request(specs: Vec<String>, dry_run: bool, expect_from: BTreeMap<String, String>) -> SystemRequest {
+    SystemRequest { specs, dry_run, keep_range: true, expect_from }
+}
+
+/// A downgrade takes an exact version with no `=`: `<name>@<version>`.
+fn exact(specs: &[String]) -> Vec<String> {
+    specs.iter().map(|spec| spec.replacen("@=", "@", 1)).collect()
+}
+
+impl UpgradeOps for OperationsOps {
+    fn candidates(&self) -> BoxFuture<Result<Vec<Candidate>, OpsError>> {
+        self.call(|inner| async move {
+            let database = Arc::clone(&inner.database);
+            let read = ferrobase_log::spawn_blocking(move || database.package_rows()).await;
+            let rows = read.map_err(|_| error("storage"))?.map_err(|failed| {
+                tracing::error!(event = "auto_upgrade_read_failed", error = %failed, "auto_upgrade_read_failed");
+                error("storage")
+            })?;
+            let operator = rows.into_iter().filter(is_operator_npm);
+            Ok(operator.map(|row| Candidate { name: row.name, version: row.version }).collect())
+        })
+    }
+
+    fn dry_upgrade(&self, name: &str) -> BoxFuture<Result<Option<String>, OpsError>> {
+        let name = name.to_string();
+        self.call(|inner| async move {
+            // A bare name takes the newest version of the stored range.
+            let asked = SystemRequest { specs: vec![name.clone()], dry_run: true, keep_range: false, expect_from: BTreeMap::new() };
+            let (answer, _) = inner.system(OpKind::Upgrade, asked).await?;
+            let packages = answer["plan"]["npm"]["packages"].as_array();
+            let planned = packages.and_then(|packages| packages.iter().find(|one| one["package"].as_str() == Some(name.as_str())));
+            Ok(planned.and_then(|one| one["version"].as_str()).map(str::to_string))
+        })
+    }
+
+    fn dry_set(&self, specs: &[String]) -> BoxFuture<Result<(), OpsError>> {
+        let specs = specs.to_vec();
+        self.call(|inner| async move {
+            let (answer, _) = inner.system(OpKind::Upgrade, request(specs, true, BTreeMap::new())).await?;
+            // A dry run shows a missing grant in its plan and does not refuse it.
+            let grants = answer["plan"]["grants"].as_array();
+            if grants.is_some_and(|lines| lines.iter().any(|line| line["state"] == "missing")) {
+                return Err(error("grant_missing"));
+            }
+            Ok(())
+        })
+    }
+
+    fn run_set(&self, specs: &[String], expect: BTreeMap<String, String>) -> BoxFuture<Result<String, OpsError>> {
+        let specs = specs.to_vec();
+        self.call(|inner| async move { inner.start(OpKind::Upgrade, request(specs, false, expect)).await })
+    }
+
+    fn wait_end(&self, op: &str) -> BoxFuture<Result<OpEnd, OpsError>> {
+        let op = op.to_string();
+        self.call(|inner| async move {
+            let task_end = inner.ends.lock().unwrap_or_else(PoisonError::into_inner).remove(&op);
+            let Some(task_end) = task_end else { return Err(error("operation_unknown")) };
+            let row = inner.operations.wait_end(&op, task_end).await.map_err(|failed| error(failed.code))?;
+            let text = |value: Option<&Value>, key: &str| value.and_then(|value| value[key].as_str()).map(str::to_string);
+            Ok(OpEnd { state: row.state, code: text(row.error.as_ref(), "code"), backup_set: text(row.backup.as_ref(), "set") })
+        })
+    }
+
+    fn dry_downgrade(&self, specs: &[String]) -> BoxFuture<Result<(), OpsError>> {
+        let specs = exact(specs);
+        self.call(|inner| async move {
+            inner.system(OpKind::Downgrade, request(specs, true, BTreeMap::new())).await?;
+            Ok(())
+        })
+    }
+
+    fn run_downgrade(&self, specs: &[String]) -> BoxFuture<Result<String, OpsError>> {
+        let specs = exact(specs);
+        self.call(|inner| async move { inner.start(OpKind::Downgrade, request(specs, false, BTreeMap::new())).await })
+    }
+}

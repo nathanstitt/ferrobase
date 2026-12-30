@@ -373,7 +373,7 @@ The lines hold no value. The rows stay in the database. `config show` gives the 
 
 **API settings.** `api.tokenStepUp` is `required` (the default) or `off`. With `required`, an API token must send a step-up grant to make an operator change. With `off`, an API token with the scope `admin` needs no grant. Its user must still hold the operator group of the change. A session is not affected: it always needs a step-up. The key comes from a flag, the environment (`FERROBASE_API_TOKEN_STEP_UP`), `.env`, the configuration file or `package.json` (`"ferrobase": {"api": {"tokenStepUp": "off"}}`). An `off` from `package.json` writes one `warn` line at the start (`api_token_step_up_off`). A plan of the router can set the key or leave it to the org. The supervisor of a shard can do the same. When the plan sets the key, the plan's value wins over the org's own value (`package.json`). When the plan does not set the key, the org's own value applies. Each other value stops the start. Each `FERROBASE_API_*` name that is not a key also stops the start.
 
-**Automatic upgrades.** Four keys set the schedule of the automatic upgrades of packages:
+**Automatic upgrades.** Four keys set the schedule of the automatic upgrades of packages (for the behaviour, see "Automatic upgrades" in "Packages: operations"):
 
 | Key | Value | Default |
 |---|---|---|
@@ -1820,7 +1820,9 @@ An app screen can call operator functions as a signed-in user. A script can call
 
 #### Runs
 
-A run is the record of one long operator function. No function makes a run yet. A function that starts long work will answer `202` with `{run}` first. The id of that run is the handle that a screen keeps.
+A run is the record of one long operator function. An automatic upgrade makes a run (see below). No route makes a run yet. A route that starts long work will answer `202` with `{run}` first. The id of that run is the handle that a screen keeps.
+
+An automatic upgrade (see "Automatic upgrades") is a run with `group` `packages`, `fn` `auto_upgrade` and `actor` `system`. Read it with `GET runs?group=packages`. Its `result` is `{packages: [{name, from, to}], operation, wayBack}`, its `error` is a code, and `links.packageOp` is the id of its package operation.
 
 - **The record.** A run is `{id, group, fn, actor, credential, state, step, rev, progress, result, error, links, createdAt, updatedAt, endedAt}`. `state` is `queued`, `running`, `done`, `done_with_errors`, `failed` or `interrupted`. `links` is `{packageOp, backupSet}`. Times are in milliseconds. `rev` is 1 at the start, and it is one more after each change.
 - **Who reads a run.** A superuser reads each run. Another user reads the runs that the user started, and the runs of a group that the user holds. Else the answer is 404 `not_found`, as for an unknown id. An API token needs the scopes `admin` and `read`.
@@ -2074,6 +2076,47 @@ An app package (origin `app`) gets each capability that its manifest asks for. I
 - A package that changes a shared global or prototype runs its code in every package's calls, with their grants.
 - A migration of an operator package (an SQL file or a data step) runs raw SQL with no grant. It can read the tables of the core collections and of its peers.
 - A call in flight (a held stream route included) keeps the old grant until it ends. A restart stops it at once.
+
+### Automatic upgrades
+
+`serve` can upgrade the operator packages that come from npm. Set `upgrades.auto` to `on` (see "Configuration" for the four keys). A package of the app and a local package do not change.
+
+**Where it runs.** Only `serve` of an app source runs automatic upgrades. `dev`, `test-server`, `serve --prebuilt` and an org of a shard do not. A server of this kind with `upgrades.auto` `on` at its start writes one `warn` line (`auto_upgrades_not_here`).
+
+**When it runs.** The server makes one attempt in each window. A server that starts inside a window runs the attempt of that window, if no attempt took it. A change of an `upgrades.*` value by an operator applies at once. To set `upgrades.auto` `off` and `on` again in one window does not repeat the attempt. An attempt that runs goes on when an operator sets `upgrades.auto` `off`.
+
+**The steps.** An attempt has no permission for data loss and gives no grant.
+
+1. For each package, a dry run finds the newest version in the stored npm range. A package is left out when the move changes the major version (for `0.x`, the minor version; for `0.0.x`, the patch), when the new version is a pre-release, or when the dry run of that package refuses. `result.leftOut` names each one with its `reason`.
+2. The set of new versions is compared with the record. A set that failed or was refused is not tried again.
+3. A dry run of the whole set finds a refusal, such as data loss or a missing grant. Then nothing changes. Do that upgrade with `ferrobase package upgrade`.
+4. The server records the set, then runs one upgrade operation with the actor `system`. The stored npm range of each package stays.
+
+While another operation or a seed run has the server, the attempt tries again every 5 minutes until the window ends.
+
+**Outcomes.**
+
+| Case | Run `state` and `error` | The set | `result.wayBack` |
+|---|---|---|---|
+| No new version | `done` | not recorded | `null` |
+| The set failed before | `done`, with `result.skipped` `set_failed_before` | no change | `null` |
+| The plan of the set is refused | `failed`, the code of the refusal | refused | `null` |
+| The npm registry does not answer | `failed` `npm_unreachable` | not recorded; the next window tries again | `null` |
+| The server is busy until the window ends | `failed` `window_closed` | not recorded | `null` |
+| An installed version changed during the attempt | `failed` `set_changed` | not recorded | `null` |
+| The upgrade ends `done` | `done` | done | `null` |
+| The upgrade fails before its commit | `failed`, the code of the operation | failed | `{kind: "notNeeded"}` |
+| The new set cannot serve (`swap_failed`), and the way back ends `done` | `done_with_errors` `swap_failed` | failed | `{kind: "downgraded", operation}` |
+| As above, and the way back is refused or fails | `failed` `swap_failed` | failed | `{kind: "manual", code, preMigrationSet}` |
+| The upgrade ends with another error after its commit | `done_with_errors`, the code | done | `{kind: "notRun", code}` |
+| The end of the upgrade is not known | `failed`, the code | failed | `{kind: "manual", code, preMigrationSet}` |
+| The server stops during the attempt | `interrupted` at the next start | failed, when the server had recorded the set | `{kind: "manual", preMigrationSet}` |
+
+**The way back.** It is one downgrade of the whole set to the old versions, with no permission for data loss. It keeps the stored npm range. The server tries it one time. When `wayBack.kind` is `manual`, look at the server. To restore the data of before the upgrade, stop the server and restore the set `preMigrationSet` (see "Backup and restore of an operation"). `preMigrationSet` is `null` when the operation made no such set.
+
+**The record of sets.** The server keeps one row for each window and for each set of new versions. A set that failed or was refused is not tried again while its row is there. A newer version of one package makes a new set. The server keeps the newest 1,000 rows of windows and of sets that are done, and keeps the other rows for 365 days.
+
+**The result.** Each attempt writes the auth event `operator.packages.auto_upgrade` with `runId`, the `outcome` (`ok` or `failed`) and a `reason` code. When `upgrades.resultJob` is set, the server also enqueues that job with the payload `{runId, state, code, packages, wayBack}` and the job key `auto_upgrade:<runId>`. When that package is not installed, the server writes one `warn` line (`auto_upgrade_job_skipped`). An attempt that the server stop cuts before it records its set gets no event and no job: its run is only `interrupted`.
 
 ## Packages from npm
 

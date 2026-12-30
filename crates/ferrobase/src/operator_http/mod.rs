@@ -43,6 +43,8 @@ use crate::data_http::errors::ApiError;
 use crate::data_http::{DataApi, PREFIX, REQUEST_ID, Refusal, error_code, finish_unread};
 use crate::operation::live::Operations;
 use crate::routes_http::refuse;
+#[cfg(feature = "test-support")]
+use crate::upgrades::Runner;
 
 pub(crate) use self::access::OperatorCaller;
 pub use self::runs::{MAX_WAITING_POLLS, POLL_WAIT, RunBoard, mark_at_start};
@@ -72,6 +74,9 @@ pub struct OperatorService {
     supervised: bool,
     /// The package operations of `serve`; `None` in `dev` and in the test server.
     operations: Option<Weak<Operations>>,
+    /// What the test route needs to start an attempt; `None` where no scheduler runs.
+    #[cfg(feature = "test-support")]
+    auto_upgrade: Option<Weak<Runner>>,
 }
 
 impl OperatorService {
@@ -88,7 +93,17 @@ impl OperatorService {
             upgrades: None,
             supervised: false,
             operations: None,
+            #[cfg(feature = "test-support")]
+            auto_upgrade: None,
         }
+    }
+
+    /// The service with the runner of the automatic upgrades.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub(crate) fn with_auto_upgrade(mut self, runner: Weak<Runner>) -> OperatorService {
+        self.auto_upgrade = Some(runner);
+        self
     }
 
     /// The service with the package operations of the server.
@@ -223,6 +238,9 @@ pub(crate) enum OpRoute {
     /// `POST _test/system-op` (only with `test-support`).
     #[cfg(feature = "test-support")]
     TestSystemOp,
+    /// `POST _test/auto-upgrade` (only with `test-support`).
+    #[cfg(feature = "test-support")]
+    TestAutoUpgrade,
     /// A path that the operator API does not have.
     Unknown,
     /// A path of the operator API with another method; the value is the `Allow` header.
@@ -279,6 +297,8 @@ impl OpRoute {
             OpRoute::TestSessionChange => "test.session_change",
             #[cfg(feature = "test-support")]
             OpRoute::TestSystemOp => "test.system_op",
+            #[cfg(feature = "test-support")]
+            OpRoute::TestAutoUpgrade => "test.auto_upgrade",
             OpRoute::Unknown => "unknown",
             OpRoute::Method(_) => "method",
         }
@@ -290,7 +310,7 @@ impl OpRoute {
         match self {
             OpRoute::Me | OpRoute::GrantsList | OpRoute::RunsList | OpRoute::RunsGet => need(true, GroupNeed::None, None),
             #[cfg(feature = "test-support")]
-            OpRoute::TestRuns | OpRoute::TestSystemOp => need(false, GroupNeed::None, None),
+            OpRoute::TestRuns | OpRoute::TestSystemOp | OpRoute::TestAutoUpgrade => need(false, GroupNeed::None, None),
             OpRoute::PackagesList | OpRoute::PackagesOps => need(true, GroupNeed::Families(&["packages"]), None),
             OpRoute::PackagesGrants => need(true, GroupNeed::Families(&["grants", "packages"]), None),
             OpRoute::BackupsList => need(true, GroupNeed::Families(&["backups"]), None),
@@ -460,6 +480,8 @@ async fn answer(
         OpRoute::TestSessionChange => test_routes::session_change(api, checked, parts, body, request_id, logged).await,
         #[cfg(feature = "test-support")]
         OpRoute::TestSystemOp => test_routes::system_op(api, service, checked, parts, body, request_id).await,
+        #[cfg(feature = "test-support")]
+        OpRoute::TestAutoUpgrade => test_routes::auto_upgrade(api, service, checked, parts, body).await,
         // `access::checked` refuses each of these before it gives a caller.
         OpRoute::Unknown | OpRoute::Method(_) => Err(no_route(route)),
     }

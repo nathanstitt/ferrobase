@@ -814,7 +814,6 @@ impl Operations {
     /// The system path of an automatic upgrade and of its way back: as `package.<kind>` of the control socket, with the
     /// actor `system`, no `allowDataLoss` and no grant. With the answer comes the end signal of the task, when the
     /// operation has one: `wait_end` takes it.
-    #[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "the scheduler of automatic upgrades calls it"))]
     pub(crate) async fn run_system(self: &Arc<Self>, kind: OpKind, request: SystemRequest) -> Result<Started, AuthError> {
         let SystemRequest { specs: texts, dry_run, keep_range, expect_from } = request;
         // The two refusals of `run` and `start` that hold for each caller.
@@ -852,7 +851,6 @@ impl Operations {
     /// # Errors
     /// `operation_unknown`, a storage error, `operation_end_unrecorded` when the task is over and the row is still
     /// active (its end was not written), or `unavailable_here` when `serve` stops before the end.
-    #[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "the scheduler of automatic upgrades calls it"))]
     pub(crate) async fn wait_end(&self, id: &str, task_end: TaskEnd) -> Result<OpRow, AuthError> {
         let database = self.parts.database.upgrade().ok_or_else(stopping)?;
         let mut stop = self.stop.subscribe();

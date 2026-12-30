@@ -1608,6 +1608,7 @@ impl DevSession {
         // `dev` runs no schedule: it reads the keys so that a wrong value stops it as it stops `serve`.
         settings.upgrades = crate::upgrade_settings::UpgradeSettings::resolve(&package_layers, &registry)?;
         settings.upgrades.warn_at_start(&package_layers, &registry);
+        crate::upgrades::warn_not_here(&settings.upgrades, "dev");
         let rust = crate::rust_packages_of(&settings)?;
         // The operator packages of the data directory are in the set (ruling 36 of plan 4c). The npm ones load from the tree
         // of the lock: an operation with no server that died can leave another tree, which is made again here (the session

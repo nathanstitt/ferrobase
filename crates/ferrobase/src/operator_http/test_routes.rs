@@ -11,6 +11,10 @@
 //! `POST operator/_test/system-op {kind, specs, dryRun, keepRange, expectFrom}` calls the system path of the package
 //! operations, and for a real operation waits for its end: it answers the dry run, `{refused}`, or the row of the
 //! operation.
+//!
+//! `POST operator/_test/auto-upgrade {windowStart, windowEnd}` runs one automatic upgrade now, as the system, for the
+//! window of these times in milliseconds (lane D, ruling 23): it answers `{run, state, code}`, or `null` when the window
+//! has its row.
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -60,6 +64,42 @@ pub(super) fn routes() -> Router<Arc<DataApi>> {
         .route(&format!("{PREFIX}/operator/_test/runs"), post(runs_route).fallback(other_method_post))
         .route(&format!("{PREFIX}/operator/_test/runs/{{id}}"), post(runs_route).fallback(other_method_post))
         .route(&format!("{PREFIX}/operator/_test/system-op"), post(system_op_route).fallback(other_method_post))
+        .route(&format!("{PREFIX}/operator/_test/auto-upgrade"), post(auto_upgrade_route).fallback(other_method_post))
+}
+
+async fn auto_upgrade_route(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::TestAutoUpgrade, peer, request).await
+}
+
+/// The window of a test attempt, in milliseconds since the Unix epoch.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Window {
+    window_start: i64,
+    window_end: i64,
+}
+
+/// Runs one attempt of the automatic upgrade.
+pub(super) async fn auto_upgrade(
+    api: &DataApi,
+    service: &OperatorService,
+    checked: OperatorCaller,
+    parts: &axum::http::request::Parts,
+    body: &mut Option<Body>,
+) -> Result<Response, Refusal> {
+    let bytes = read_body(api, &parts.headers, body).await?;
+    let invalid = || Box::new(ApiError::invalid_request("the body is not of the form of a test window").response());
+    let Window { window_start, window_end } = ferrobase_json::from_slice(&bytes).map_err(|_| invalid())?;
+    let unavailable = || Box::new(ApiError::new(503, "unavailable_here", "this server runs no automatic upgrades").response());
+    let runner = service.auto_upgrade.as_ref().and_then(std::sync::Weak::upgrade).ok_or_else(unavailable)?;
+    // The wait of an attempt holds no place of a request in flight.
+    drop(checked);
+    // Its own task: a client that goes away does not cut the attempt.
+    let task = ferrobase_log::spawn(async move {
+        let ended = crate::upgrades::attempt::attempt(&runner.ctx, runner.ops.as_ref(), (window_start, window_end)).await;
+        ended.map(|end| json!({"run": end.run, "state": end.state.as_str(), "code": end.code}))
+    });
+    Ok(json_answer(&json!(task.await.map_err(|_| unavailable())?)))
 }
 
 async fn system_op_route(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
