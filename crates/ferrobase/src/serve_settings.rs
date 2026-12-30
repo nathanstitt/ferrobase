@@ -22,6 +22,7 @@ use crate::{
     log_settings::LogSettings,
     mail_settings::MailSettings,
     push_settings::PushSettings,
+    stored_settings::{CheckReason, key_fault},
     tls_settings::TlsSettings,
 };
 
@@ -385,9 +386,15 @@ pub struct ServeValues {
 pub(crate) fn one_text(key: &str, raw: &Raw, source: &Source) -> anyhow::Result<String> {
     match raw {
         Raw::Texts(texts) if texts.len() == 1 => Ok(texts[0].clone()),
-        Raw::Texts(_) => bail!("the setting {key} ({}): takes one value, not a list", source.describe(key)),
-        Raw::Json(_) => bail!("the setting {key} ({}): must be a text, a number or true or false", source.describe(key)),
+        Raw::Texts(_) => Err(not_valid(key, format!("the setting {key} ({}): takes one value, not a list", source.describe(key)))),
+        Raw::Json(_) => {
+            Err(not_valid(key, format!("the setting {key} ({}): must be a text, a number or true or false", source.describe(key))))
+        }
     }
+}
+
+fn not_valid(key: &str, message: String) -> anyhow::Error {
+    key_fault(key, CheckReason::NotValid, message)
 }
 
 /// The one text of a key that takes one value, with its source; `None` when no layer has the key. A TOML list in the
@@ -397,7 +404,7 @@ pub(crate) fn scalar(layers: &Layers, registry: &Registry, key: &str) -> anyhow:
     let in_file_list = matches!(&source, Source::File(_))
         && layers.file.as_ref().is_some_and(|file| matches!(file.entries().get(key), Some(ferrobase_config::FileValue::List(_))));
     if in_file_list {
-        bail!("the setting {key} ({}): takes one value, not a list", source.describe(key));
+        return Err(not_valid(key, format!("the setting {key} ({}): takes one value, not a list", source.describe(key))));
     }
     let text = one_text(key, &raw, &source)?;
     Ok(Some((text, source)))
@@ -406,7 +413,7 @@ pub(crate) fn scalar(layers: &Layers, registry: &Registry, key: &str) -> anyhow:
 /// A whole number of `key` from `min` to `max`, from the layers; `None` when no layer has the key.
 pub(crate) fn whole(layers: &Layers, registry: &Registry, key: &str, min: u64, max: u64) -> anyhow::Result<Option<(u64, Source)>> {
     let Some((text, source)) = scalar(layers, registry, key)? else { return Ok(None) };
-    let wrong = || anyhow!("the setting {key} ({}): must be a whole number from {min} to {max}", source.describe(key));
+    let wrong = || not_valid(key, format!("the setting {key} ({}): must be a whole number from {min} to {max}", source.describe(key)));
     let value: u64 = text.trim().parse().map_err(|_| wrong())?;
     if value < min || value > max {
         return Err(wrong());
@@ -419,7 +426,7 @@ pub(crate) fn boolean(layers: &Layers, registry: &Registry, key: &str) -> anyhow
     match text.as_str() {
         "true" => Ok(Some((true, source))),
         "false" => Ok(Some((false, source))),
-        _ => bail!("the setting {key} ({}): must be true or false", source.describe(key)),
+        _ => Err(not_valid(key, format!("the setting {key} ({}): must be true or false", source.describe(key)))),
     }
 }
 

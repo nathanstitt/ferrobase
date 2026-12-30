@@ -2,7 +2,6 @@
 //! registry after the app loads, the layers are checked against them, and each setting is parsed by its declared type.
 use std::{collections::BTreeMap, sync::Arc};
 
-use anyhow::bail;
 use ferrobase_config::{ConfigError, ConfigWarning, Layers, PackageKey, Raw, Registry};
 use ferrobase_js::PackageConfig;
 use ferrobase_packages::{
@@ -12,6 +11,7 @@ use ferrobase_packages::{
 use serde_json::Value;
 
 use crate::app::Package;
+use crate::stored_settings::{CheckReason, key_fault};
 
 /// The settings of each installed package, typed (ruling 12).
 pub struct PackageSettings {
@@ -93,7 +93,11 @@ fn value_of(layers: &Layers, registry: &Registry, package: &Package, key: &str, 
     match parsed {
         Some(value) => Ok(Some(value)),
         // The text names the key, the source and the type, never the value: it can be a secret typed in the wrong place.
-        None => bail!("package_setting_invalid: the key {full} from {} is not {}", source.describe(&full), type_words(declared.key_type)),
+        None => {
+            let message =
+                format!("package_setting_invalid: the key {full} from {} is not {}", source.describe(&full), type_words(declared.key_type));
+            Err(key_fault(&full, CheckReason::NotValid, message))
+        }
     }
 }
 

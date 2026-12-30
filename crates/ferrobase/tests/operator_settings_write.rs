@@ -528,21 +528,30 @@ fn a_value_that_fails_its_check_is_invalid_value() {
     let app = serve_scene(Scene::default());
     let root = root(&app);
     assert_eq!(put(&app, &root, "backup.schedule", json!("0 3 * * *")).0, 200);
-    for (key, value) in [
-        ("backup.keep", json!("x")),
-        ("mail.smtp.port", json!(0)),
-        ("upgrades.window", json!("03:00-03:00")),
-        ("backup.target", json!("s3")),
-        ("backup.s3.prefix", json!("x".repeat(17 * 1024))),
+    // The message names the written key, and the key that the check refused with a word of a closed set: no value.
+    for (key, value, why) in [
+        ("backup.keep", json!("x-the-value"), "backup.keep not_valid"),
+        ("mail.smtp.port", json!(0), "mail.smtp.port not_valid"),
+        ("mail.smtp.username", json!("the-value\u{7}"), "mail.smtp.username not_valid"),
+        ("mail.smtp.host", json!("the-value host"), "mail.smtp.host not_valid"),
+        ("upgrades.window", json!("03:00-03:00"), "upgrades.window not_valid"),
+        ("backup.target", json!("s3"), "backup.s3.endpoint needs_other_key"),
     ] {
         for dry in [true, false] {
             let body = json!({"value": value, "dryRun": dry});
             let answer = send(&app, "PUT", &format!("settings/{key}"), &root, Some(&body));
             assert_eq!(answer_code(&answer), (400, "invalid_value"), "{key} {dry}: {}", answer.1);
-            assert!(answer.1["error"]["message"].as_str().is_some_and(|message| message.contains(key)), "{}", answer.1);
+            let message = format!("the setting {key} does not pass its check: {why}");
+            assert_eq!(answer.1["error"]["message"], json!(message), "{}", answer.1);
         }
         assert_eq!(stored(&app, key), None, "{key}");
     }
+    let answer = put(&app, &root, "backup.s3.prefix", json!("x".repeat(17 * 1024)));
+    assert_eq!(answer_code(&answer), (400, "invalid_value"), "{}", answer.1);
+    assert_eq!(answer.1["error"]["message"], "the value of backup.s3.prefix has more than 16384 bytes of JSON", "{}", answer.1);
+    let answer = put(&app, &root, "mail.transport", json!("smtp"));
+    let message = "the setting mail.transport does not pass its check: mail.from needs_other_key";
+    assert_eq!(answer.1["error"]["message"], message, "{}", answer.1);
     let fixed = "the body is {value, dryRun?} with no other key";
     for body in [Some(json!({"value": 1, "extra": 1})), Some(json!({})), None] {
         let answer = send(&app, "PUT", "settings/backup.keep", &root, body.as_ref());
@@ -578,6 +587,53 @@ fn two_writes_of_one_key_serialize() {
     assert_eq!(earlier["old"], json!("03:00-05:00"), "{events:?}");
     assert_eq!(later["old"], earlier["value"], "{events:?}");
     assert_eq!(stored(&app, "upgrades.window"), Some(later["value"].to_string()));
+}
+
+/// Two stored rows of one section that are each invalid (a change of the deployment can make this): each DELETE goes
+/// on, else neither row could go. A PUT in the section is still checked.
+#[test]
+fn a_delete_in_a_section_that_fails_already_goes_on() {
+    let app = serve_scene(Scene::default());
+    let root = root(&app);
+    let rows = [("backup.keep", "\"x\""), ("backup.schedule", "\"x\""), ("upgrades.window", "\"x\""), ("upgrades.timeZone", "\"x\"")];
+    for row in rows {
+        database(app.data.path())
+            .execute("INSERT INTO _settings (key, value, updated_at, updated_by) VALUES (?1, ?2, 0, NULL)", row)
+            .expect("a bad row");
+    }
+    let answer = put(&app, &root, "backup.keep", json!(9));
+    assert_eq!(answer_code(&answer), (400, "invalid_value"), "the schedule is bad: {}", answer.1);
+    for (key, _) in rows {
+        let dry = send(&app, "DELETE", &format!("settings/{key}?dryRun=true"), &root, None);
+        assert_eq!(dry.0, 200, "{key}: {}", dry.1);
+        let answer = delete(&app, &root, key);
+        assert_eq!((answer.0, &answer.1["removed"]), (200, &json!(true)), "{key}: {}", answer.1);
+        assert_eq!(stored(&app, key), None, "{key}");
+    }
+    assert_eq!(put(&app, &root, "backup.keep", json!(9)).0, 200);
+}
+
+/// The live `api.tokenStepUp` of two writes at the same time is the value of the later commit: the stored one.
+#[test]
+fn the_live_step_up_of_two_writes_is_the_last_commit() {
+    let app = serve_scene(Scene::default());
+    let root = root(&app);
+    let token = scoped_token_on(app.url(), app.data.path(), "setroot", &["read", "admin"]);
+    for round in 0..4 {
+        std::thread::scope(|scope| {
+            let writes = ["off", "required"].map(|value| {
+                let (app, root) = (&app, &root);
+                ferrobase_log::spawn_scoped(scope, move || put(app, root, "api.tokenStepUp", json!(value)))
+            });
+            for write in writes {
+                let answer = write.join().expect("a write");
+                assert_eq!(answer.0, 200, "{}", answer.1);
+            }
+        });
+        let off = stored(&app, "api.tokenStepUp").as_deref() == Some("\"off\"");
+        let (status, body) = put(&app, &token, "backup.keep", json!(8));
+        assert_eq!(status, if off { 200 } else { 403 }, "round {round}: {body}");
+    }
 }
 
 #[test]

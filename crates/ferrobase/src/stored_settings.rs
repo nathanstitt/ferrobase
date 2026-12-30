@@ -8,7 +8,7 @@ use std::{
     path::Path,
 };
 
-use anyhow::{Context as _, anyhow};
+use anyhow::Context as _;
 use ferrobase_auth::operator::TokenStepUp;
 use ferrobase_config::{EnvValues, Layers, Place, Raw, Registry, shown_key};
 use ferrobase_data::connection;
@@ -257,21 +257,85 @@ pub struct CheckContext<'a> {
     pub packages: &'a [Package],
 }
 
+/// Why a check of a section refuses a key, in a closed set of words that a client gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckReason {
+    /// The value of the key does not fit its rule.
+    NotValid,
+    /// The key has no value, and another key makes it required.
+    NeedsOtherKey,
+}
+
+impl CheckReason {
+    /// The word of the reason.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            CheckReason::NotValid => "not_valid",
+            CheckReason::NeedsOtherKey => "needs_other_key",
+        }
+    }
+}
+
+/// The refusal of one key by a resolver of settings. Its text is that of the start. Only `key` and `reason` can go to a
+/// client, as the text can quote a value.
+#[derive(Debug)]
+pub struct KeyFault {
+    key: String,
+    reason: CheckReason,
+    message: String,
+}
+
+impl std::fmt::Display for KeyFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for KeyFault {}
+
+/// The error of a resolver that refuses `key`.
+pub(crate) fn key_fault(key: &str, reason: CheckReason, message: String) -> anyhow::Error {
+    anyhow::Error::new(KeyFault { key: key.to_owned(), reason, message })
+}
+
+/// The refusal of the check of a section.
+#[derive(Debug)]
+pub struct CheckError {
+    /// The key of the section that the check refused and why, when the check can tell it. The key is one of the registry.
+    pub fault: Option<(String, CheckReason)>,
+    /// The error of the check. It names keys and sources and can quote a value: it goes to no client.
+    pub cause: anyhow::Error,
+}
+
 /// Each check of a start that can stop it for the values of `section`. The start fallback and a write use it, so that a
 /// written value never stops the next start.
 ///
 /// # Errors
-/// The refusal of the check. It names keys and sources, never a secret.
-pub fn check_section(section: &CheckSection, layers: &Layers, registry: &Registry, ctx: &CheckContext) -> anyhow::Result<()> {
+/// The refusal of the check.
+pub fn check_section(section: &CheckSection, layers: &Layers, registry: &Registry, ctx: &CheckContext) -> Result<(), CheckError> {
+    run_check(section, layers, registry, ctx).map_err(|cause| {
+        let prefix = format!("{}.", section.name());
+        let fault = cause
+            .downcast_ref::<KeyFault>()
+            .filter(|fault| fault.key.starts_with(&prefix) && registry.spec(&fault.key).is_some())
+            .map(|fault| (fault.key.clone(), fault.reason));
+        CheckError { fault, cause }
+    })
+}
+
+fn run_check(section: &CheckSection, layers: &Layers, registry: &Registry, ctx: &CheckContext) -> anyhow::Result<()> {
     match section {
         // The parse of the key alone: a load of the settings of auth would write the warnings of the start again.
         CheckSection::Api => match layers.raw(registry, TOKEN_STEP_UP) {
-            Some((raw, source)) if token_step_up_of(&raw).is_none() => {
-                Err(anyhow!("the setting {TOKEN_STEP_UP} ({}): must be required or off", source.describe(TOKEN_STEP_UP)))
-            }
+            Some((raw, source)) if token_step_up_of(&raw).is_none() => Err(key_fault(
+                TOKEN_STEP_UP,
+                CheckReason::NotValid,
+                format!("the setting {TOKEN_STEP_UP} ({}): must be required or off", source.describe(TOKEN_STEP_UP)),
+            )),
             _ => Ok(()),
         },
-        CheckSection::Upgrades => UpgradeSettings::resolve(layers, registry).map(drop),
+        CheckSection::Upgrades => UpgradeSettings::check(layers, registry),
         CheckSection::Backup => BackupSettings::resolve(layers, registry, ctx.data)?.start_key(ctx.env).map(drop),
         CheckSection::Mail => {
             let mail = MailSettings::resolve(layers, registry)?;

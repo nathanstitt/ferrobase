@@ -2,13 +2,14 @@
 //! has a place in `package.json`. A refusal names the key and its source, never the value.
 use std::fmt;
 
-use anyhow::{anyhow, bail};
+use anyhow::bail;
 use chrono::{DateTime, NaiveDate, TimeDelta, TimeZone as _, Utc};
 use ferrobase_config::{AppKey, KeySpec, Layers, Level, Place, Raw, Registry, Source, app_key};
 use ferrobase_data::PackageName;
 use ferrobase_js::job_name_ok;
 
 use crate::serve_settings::scalar;
+use crate::stored_settings::{CheckReason, key_fault};
 
 const AUTO: &str = "upgrades.auto";
 const RESULT_JOB: &str = "upgrades.resultJob";
@@ -122,7 +123,9 @@ pub enum WindowAt {
 fn text_of(layers: &Layers, registry: &Registry, key: &str) -> anyhow::Result<Option<(String, Source)>> {
     match layers.raw(registry, key) {
         Some((Raw::Json(serde_json::Value::String(text)), source)) => Ok(Some((text, source))),
-        Some((Raw::Json(_), source)) => bail!("the setting {key} ({}): must be a text", source.describe(key)),
+        Some((Raw::Json(_), source)) => {
+            Err(key_fault(key, CheckReason::NotValid, format!("the setting {key} ({}): must be a text", source.describe(key))))
+        }
         _ => scalar(layers, registry, key),
     }
 }
@@ -130,7 +133,8 @@ fn text_of(layers: &Layers, registry: &Registry, key: &str) -> anyhow::Result<Op
 /// The value of `key` as `parse` reads it; `None` when no layer has the key.
 fn parsed<T>(layers: &Layers, registry: &Registry, key: &str, form: &str, parse: impl Fn(&str) -> Option<T>) -> anyhow::Result<Option<T>> {
     let Some((text, source)) = text_of(layers, registry, key)? else { return Ok(None) };
-    let value = parse(&text).ok_or_else(|| anyhow!("the setting {key} ({}): must be {form}", source.describe(key)))?;
+    let value = parse(&text)
+        .ok_or_else(|| key_fault(key, CheckReason::NotValid, format!("the setting {key} ({}): must be {form}", source.describe(key))))?;
     Ok(Some(value))
 }
 
@@ -158,6 +162,11 @@ impl UpgradeSettings {
     /// key.
     pub fn resolve(layers: &Layers, registry: &Registry) -> anyhow::Result<UpgradeSettings> {
         Self::values(layers, registry).map_err(|error| crate::invalid_config(format!("{error:#}")))
+    }
+
+    /// The check of [`UpgradeSettings::resolve`] with the error of the refused key, for the check of a section.
+    pub(crate) fn check(layers: &Layers, registry: &Registry) -> anyhow::Result<()> {
+        Self::values(layers, registry).map(drop)
     }
 
     fn values(layers: &Layers, registry: &Registry) -> anyhow::Result<UpgradeSettings> {

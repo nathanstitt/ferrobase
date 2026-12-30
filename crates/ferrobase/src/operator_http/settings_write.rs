@@ -29,7 +29,7 @@ use crate::config_view::{ConfigSnapshot, SourceKind};
 use crate::data_http::errors::ApiError;
 use crate::data_http::{DataApi, Refusal, json_answer, run_held};
 use crate::stored_settings::{
-    AllowEntry, Applies, CheckContext, CheckSection, TOKEN_STEP_UP, allow_entry, check_section, raw_of, token_step_up_of,
+    AllowEntry, Applies, CheckContext, CheckError, CheckSection, TOKEN_STEP_UP, allow_entry, check_section, raw_of, token_step_up_of,
 };
 use crate::upgrade_settings::UpgradeSettings;
 
@@ -89,52 +89,92 @@ fn public_host(snapshot: &ConfigSnapshot) -> &str {
     snapshot.auth.public_url.host_str().unwrap_or("localhost")
 }
 
-fn check(snapshot: &ConfigSnapshot, section: &CheckSection, layers: &Layers) -> anyhow::Result<()> {
+fn check(snapshot: &ConfigSnapshot, section: &CheckSection, layers: &Layers) -> Result<(), CheckError> {
     let ctx =
         CheckContext { data: &snapshot.data, env: &layers.env, public_host: Some(public_host(snapshot)), packages: &snapshot.packages };
     check_section(section, layers, &snapshot.registry, &ctx)
 }
 
-/// The value of `key` that `layers` give, and its source.
-fn value_in(snapshot: &ConfigSnapshot, layers: &Layers, key: &str) -> anyhow::Result<(Value, SourceKind)> {
-    let entries = entries_of(layers, &snapshot.registry, &snapshot.data, snapshot.auth.clone(), &snapshot.packages)?;
-    entries
-        .into_iter()
-        .find_map(|entry| match entry {
-            Entry::Value { key: name, value, source, .. } if name == key => Some((value, SourceKind::of(&source))),
-            Entry::Value { .. } | Entry::Secret { .. } => None,
-        })
-        .ok_or_else(|| anyhow::anyhow!("the key {key} has no value entry"))
+fn in_section(snapshot: &ConfigSnapshot, key: &str, section: &CheckSection) -> bool {
+    allow_entry(key, &snapshot.registry).is_some_and(|entry| entry.section == *section)
 }
 
-/// The value of `key` that a start with the stored rows `rows` would use, and its source: as at a start, the rows of a
-/// section that does not pass its check are not in use, and a bad `api.tokenStepUp` is `required`.
+/// The layers of the start with the stored rows of `section` replaced by those of `rows`. The other sections keep the
+/// rows that the start used, so a bad row of one of them has no part in the answer for `section`.
+fn section_layers(snapshot: &ConfigSnapshot, rows: &BTreeMap<String, Value>, section: &CheckSection) -> Layers {
+    let mut layers = snapshot.layers.clone();
+    layers.stored.retain(|key, _| !in_section(snapshot, key, section));
+    let written = layers_with(snapshot, rows).stored;
+    layers.stored.extend(written.into_iter().filter(|(key, _)| in_section(snapshot, key, section)));
+    layers
+}
+
+/// Does to the stored values of `section` what a start does: the rows of a section that does not pass its check are not
+/// in use, and a bad `api.tokenStepUp` is `required`.
+fn settle(snapshot: &ConfigSnapshot, layers: &mut Layers, section: &CheckSection) {
+    if *section == CheckSection::Api {
+        if layers.stored.get(TOKEN_STEP_UP).is_some_and(|raw| token_step_up_of(raw).is_none()) {
+            layers.stored.insert(TOKEN_STEP_UP.to_string(), raw_of(&Value::from("required")));
+        }
+    } else if check(snapshot, section, layers).is_err() {
+        layers.stored.retain(|key, _| !in_section(snapshot, key, section));
+    }
+}
+
+/// The value and the source of each key that is not a secret, as `layers` give them.
+fn values_in(snapshot: &ConfigSnapshot, layers: &Layers) -> anyhow::Result<BTreeMap<String, (Value, SourceKind)>> {
+    let entries = entries_of(layers, &snapshot.registry, &snapshot.data, snapshot.auth.clone(), &snapshot.packages)?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            Entry::Value { key, value, source, .. } => Some((key, (value, SourceKind::of(&source)))),
+            Entry::Secret { .. } => None,
+        })
+        .collect())
+}
+
+fn value_in(snapshot: &ConfigSnapshot, layers: &Layers, key: &str) -> anyhow::Result<(Value, SourceKind)> {
+    values_in(snapshot, layers)?.remove(key).ok_or_else(|| anyhow::anyhow!("the key {key} has no value entry"))
+}
+
+/// The value of `key` that a start with the stored rows `rows` would use, and its source. It reads the rows of the
+/// section of the key only. For many keys, use [`effective_all`].
 ///
 /// # Errors
 /// A value of another layer that does not fit its key.
 pub(crate) fn effective(snapshot: &ConfigSnapshot, rows: &BTreeMap<String, Value>, key: &str) -> anyhow::Result<(Value, SourceKind)> {
-    let mut layers = layers_with(snapshot, rows);
-    if layers.stored.get(TOKEN_STEP_UP).is_some_and(|raw| token_step_up_of(raw).is_none()) {
-        layers.stored.insert(TOKEN_STEP_UP.to_string(), raw_of(&Value::from("required")));
-    }
-    let sections: BTreeSet<CheckSection> = layers
-        .stored
-        .keys()
-        .filter_map(|name| allow_entry(name, &snapshot.registry).map(|entry| entry.section))
-        .filter(|section| *section != CheckSection::Api)
-        .collect();
-    for section in sections {
-        if check(snapshot, &section, &layers).is_err() {
-            layers.stored.retain(|name, _| allow_entry(name, &snapshot.registry).is_none_or(|entry| entry.section != section));
+    let layers = match allow_entry(key, &snapshot.registry) {
+        Some(entry) => {
+            let mut layers = section_layers(snapshot, rows, &entry.section);
+            settle(snapshot, &mut layers, &entry.section);
+            layers
         }
-    }
+        // No write stores such a key.
+        None => snapshot.layers.clone(),
+    };
     value_in(snapshot, &layers, key)
 }
 
-/// What the check of a write found, for its answer and for the live values after the commit.
-struct Judged {
-    /// The value in use before the write.
-    old: Option<Value>,
+/// [`effective`] for each key that is not a secret, in one pass: each section is checked one time.
+///
+/// # Errors
+/// As [`effective`].
+#[expect(dead_code, reason = "GET operator/settings reads it for `value` and `pending` (plan G16 PR 3, ruling 16)")]
+pub(crate) fn effective_all(
+    snapshot: &ConfigSnapshot,
+    rows: &BTreeMap<String, Value>,
+) -> anyhow::Result<BTreeMap<String, (Value, SourceKind)>> {
+    let mut layers = layers_with(snapshot, rows);
+    let sections: BTreeSet<CheckSection> =
+        layers.stored.keys().filter_map(|key| allow_entry(key, &snapshot.registry).map(|entry| entry.section)).collect();
+    for section in sections {
+        settle(snapshot, &mut layers, &section);
+    }
+    values_in(snapshot, &layers)
+}
+
+/// What a write does, for its answer and for the live values after the commit.
+struct Outcome {
     /// The source in use after the write.
     source: SourceKind,
     /// A restart key whose value after the write is not the value of the start.
@@ -162,6 +202,13 @@ fn set_by_deployment(message: String) -> AuthError {
     AuthError::new("set_by_deployment", 409, message)
 }
 
+/// The refusal of a value that does not pass the check of its section. It names the written key, and the key that the
+/// check refused with a word of a closed set. No text of the check goes in: it can quote a value.
+fn invalid_value(key: &str, error: &CheckError) -> AuthError {
+    let why = error.fault.as_ref().map_or_default(|(failing, reason)| format!(": {failing} {}", reason.word()));
+    AuthError::new("invalid_value", 400, format!("the setting {key} does not pass its check{why}"))
+}
+
 /// The source in words with no name of a flag, a variable or a path.
 fn source_words(source: &Source) -> &'static str {
     match SourceKind::of(source) {
@@ -176,38 +223,58 @@ fn source_words(source: &Source) -> &'static str {
 
 impl Judge {
     /// The checks of the write on the stored rows `rows` as they are after it; `previous` is the value that the row of the
-    /// key held before.
-    fn run(&self, rows: &BTreeMap<String, Value>, previous: Option<&Value>) -> Result<Judged, AuthError> {
+    /// key held before. It gives the value that was in use before the write. The write runs it in its transaction, so it
+    /// does only what must be atomic with the rows.
+    fn check(&self, rows: &BTreeMap<String, Value>, previous: Option<&Value>) -> Result<Option<Value>, AuthError> {
         let Judge { config, key, entry, change } = self;
         if matches!(change, SettingChange::Set(value) if value.to_string().len() > MAX_SETTING_JSON) {
             let message = format!("the value of {key} has more than {MAX_SETTING_JSON} bytes of JSON");
             return Err(AuthError::new("invalid_value", 400, message));
         }
-        let layers = layers_with(config, rows);
+        let layers = section_layers(config, rows, &entry.section);
         self.check_deployment(&layers)?;
-        check(config, &entry.section, &layers)
-            .map_err(|_| AuthError::new("invalid_value", 400, format!("the setting {key} does not pass its check")))?;
-
         let mut before = rows.clone();
         match previous {
             Some(value) => before.insert(key.clone(), value.clone()),
             None => before.remove(key),
         };
+        if let Err(error) = check(config, &entry.section, &layers) {
+            // A DELETE in a section that fails already goes on: else two bad rows of one section would block each other.
+            let removes_from_a_bad_section = *change == SettingChange::Remove
+                && check(config, &entry.section, &section_layers(config, &before, &entry.section)).is_err();
+            if !removes_from_a_bad_section {
+                return Err(invalid_value(key, &error));
+            }
+        }
         let (old, _) = effective(config, &before, key).map_err(|error| storage(&error))?;
-        let (value, source) = effective(config, rows, key).map_err(|error| storage(&error))?;
-        let pending = match entry.applies {
-            Applies::Now => false,
-            Applies::Restart => value != value_in(config, &config.layers, key).map_err(|error| storage(&error))?.0,
-        };
+        Ok(Some(old).filter(|old| !old.is_null()))
+    }
+
+    /// The value of the key at the start, which `pending` compares with; `None` for a key that applies now.
+    fn start_value(&self) -> Result<Option<Value>, AuthError> {
+        match self.entry.applies {
+            Applies::Now => Ok(None),
+            Applies::Restart => {
+                let (value, _) = value_in(&self.config, &self.config.layers, &self.key).map_err(|error| storage(&error))?;
+                Ok(Some(value))
+            }
+        }
+    }
+
+    /// What the stored rows `rows` after the write give; `start` is [`Judge::start_value`].
+    fn outcome(&self, rows: &BTreeMap<String, Value>, start: Option<&Value>) -> Result<Outcome, AuthError> {
+        let Judge { config, key, entry, .. } = self;
+        let mut layers = section_layers(config, rows, &entry.section);
+        settle(config, &mut layers, &entry.section);
         let step_up = layers.raw(&config.registry, TOKEN_STEP_UP).and_then(|(raw, _)| token_step_up_of(&raw));
         let upgrades = match entry.section {
             CheckSection::Upgrades => Some(UpgradeSettings::resolve(&layers, &config.registry).map_err(|error| storage(&error))?),
             CheckSection::Api | CheckSection::Backup | CheckSection::Mail | CheckSection::Package(_) => None,
         };
-        Ok(Judged {
-            old: Some(old).filter(|old| !old.is_null()),
+        let (value, source) = value_in(config, &layers, key).map_err(|error| storage(&error))?;
+        Ok(Outcome {
             source,
-            pending,
+            pending: start.is_some_and(|start| value != *start),
             step_up: step_up.unwrap_or(TokenStepUp::Required),
             upgrades,
         })
@@ -329,12 +396,12 @@ pub(super) async fn setting(
     let judge = Arc::new(Judge { config, key: key.clone(), entry, change: change.clone() });
 
     let (checking, auth) = (judge.clone(), gated.caller.auth.clone());
-    let (previous, judged) = ferrobase_log::spawn_blocking(move || check_now(&checking, &auth))
+    let (previous, start, outcome) = ferrobase_log::spawn_blocking(move || check_now(&checking, &auth))
         .await
         .map_err(|error| stopped(&error, request_id))?
         .map_err(|error| auth_refusal(&error, request_id))?;
     if dry_run {
-        return Ok(answer(&key, &change, applies_at, &judged, previous.is_some(), true));
+        return Ok(answer(&key, &change, applies_at, &outcome, previous.is_some(), true));
     }
 
     let need_of_step_up = if key == TOKEN_STEP_UP { StepUpNeed::SessionOnly } else { StepUpNeed::Grantable };
@@ -343,52 +410,59 @@ pub(super) async fn setting(
     let upgrades = service.upgrades.clone();
     let sets_step_up = key == TOKEN_STEP_UP;
     // The live values change on the thread of the write: a client that goes away cannot stop it between the two.
-    let (judged, removed) = run_held(place, move || {
+    let (outcome, removed) = run_held(place, move || {
         let seen = Arc::new(OnceLock::new());
-        let found = seen.clone();
+        let (found, checking) = (seen.clone(), judge.clone());
         let check: SettingCheck = Box::new(move |rows, previous| {
-            let judged = judge.run(rows, previous)?;
-            let old = judged.old.clone();
+            let old = checking.check(rows, previous)?;
             // The check runs one time, so the cell is empty.
-            let _ = found.set(judged);
+            let _ = found.set(rows.clone());
             Ok(old)
         });
         let written = auth.operator_setting_write(&caller, &actor, write, check, &source)?;
-        let judged = Arc::into_inner(seen).and_then(OnceLock::into_inner).ok_or_else(|| AuthError::storage("the write ran no check"))?;
+        // The rest runs off the writer, on the rows of the transaction; `written.order` keeps the live values in the
+        // order of the commits.
+        let rows = seen.get().ok_or_else(|| AuthError::storage("the write ran no check"))?;
+        let outcome = judge.outcome(rows, start.as_ref())?;
         if sets_step_up {
-            auth.set_token_step_up(written.order, judged.step_up);
+            auth.set_token_step_up(written.order, outcome.step_up);
         }
-        if let (Some(cell), Some(value)) = (upgrades, judged.upgrades.clone()) {
+        if let (Some(cell), Some(value)) = (upgrades, outcome.upgrades.clone()) {
             send_upgrades(&cell, written.order, value);
         }
-        Ok((judged, written.removed))
+        Ok((outcome, written.removed))
     })
     .await
     .map_err(|error| stopped(&error, request_id))?
     .map_err(|error: AuthError| auth_refusal(&error, request_id))?;
-    Ok(answer(&key, &change, applies_at, &judged, removed, false))
+    Ok(answer(&key, &change, applies_at, &outcome, removed, false))
 }
 
-/// The check of the write on the rows as they are now: the value that the row of the key has, and what the check found.
-fn check_now(judge: &Judge, auth: &Auth) -> Result<(Option<Value>, Judged), AuthError> {
+/// The value that the row of the key has, the start value and what the write does.
+type Checked = (Option<Value>, Option<Value>, Outcome);
+
+/// The check of the write on the rows as they are now.
+fn check_now(judge: &Judge, auth: &Auth) -> Result<Checked, AuthError> {
     let mut rows = auth.operator_setting_rows()?;
     let previous = match &judge.change {
         SettingChange::Set(value) => rows.insert(judge.key.clone(), value.clone()),
         SettingChange::Remove => rows.remove(&judge.key),
     };
-    let judged = judge.run(&rows, previous.as_ref())?;
-    Ok((previous, judged))
+    judge.check(&rows, previous.as_ref())?;
+    let start = judge.start_value()?;
+    let outcome = judge.outcome(&rows, start.as_ref())?;
+    Ok((previous, start, outcome))
 }
 
-fn answer(key: &str, change: &SettingChange, applies_at: &str, judged: &Judged, removed: bool, dry_run: bool) -> Response {
-    let pending = judged.pending;
+fn answer(key: &str, change: &SettingChange, applies_at: &str, outcome: &Outcome, removed: bool, dry_run: bool) -> Response {
+    let pending = outcome.pending;
     match change {
         SettingChange::Set(value) => json_answer(&json!({
             "key": key, "value": value, "source": SourceKind::Database, "appliesAt": applies_at, "pending": pending,
             "dryRun": dry_run,
         })),
         SettingChange::Remove => json_answer(&json!({
-            "key": key, "removed": removed, "source": judged.source, "appliesAt": applies_at, "pending": pending,
+            "key": key, "removed": removed, "source": outcome.source, "appliesAt": applies_at, "pending": pending,
             "dryRun": dry_run,
         })),
     }
