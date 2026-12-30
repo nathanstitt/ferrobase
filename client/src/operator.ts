@@ -104,13 +104,17 @@ export interface BackupSet {
 
 /**
  * Why no caller can write a key: the deployment (a flag, the environment, `.env` or the configuration file) sets it, the
- * supervisor or the plan of a router sets it, or the key is not writable. `null` when there is no lock.
+ * supervisor or the plan of a router sets it, or the key is not writable. `null` when there is no lock: an entry can
+ * then still have `writable: false`, because this caller cannot write the key.
  */
 export type SettingLock = null | 'deployment' | 'supervisor' | 'notAllowed'
 
 /** The value of a key in the database. */
 export interface StoredSetting {
-    /** `null` for a secret. */
+    /**
+     * `null` for a secret, for a sensitive key that this caller cannot write, and for a row of a gone key that also has a
+     * stored secret.
+     */
     readonly value: unknown
     readonly updatedAt: number
     readonly updatedBy: string | null
@@ -120,7 +124,7 @@ export interface StoredSetting {
 
 export interface OperatorSetting {
     readonly key: string
-    /** `null` for a secret. */
+    /** `null` for a secret, for a sensitive key that this caller cannot write, and for a row of a gone key. */
     readonly value: unknown
     readonly secret: boolean
     readonly set: boolean

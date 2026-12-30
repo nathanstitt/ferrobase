@@ -348,13 +348,15 @@ The env name of a key is `FERROBASE_` and the parts of the key in capitals, with
 
 **Stored values.** The database can hold a value for these keys only:
 
-| Keys | Group of an operator | A change applies |
+| Keys | Who can write them | A change applies |
 |---|---|---|
-| `api.tokenStepUp` | `settings:api` | at once |
-| `upgrades.auto`, `upgrades.window`, `upgrades.timeZone` | `settings:upgrades` | at once |
-| `backup.schedule`, `backup.keep`, `backup.target`, `backup.s3.bucket`, `backup.s3.endpoint`, `backup.s3.region`, `backup.s3.prefix`, `backup.s3.pathStyle`, `backup.s3.accessKeyId` | `settings:backup` | after a restart |
-| `mail.from`, `mail.replyTo`, `mail.transport`, `mail.smtp.host`, `mail.smtp.port`, `mail.smtp.security`, `mail.smtp.username`, `mail.smtp.pool`, `mail.smtp.timeoutSeconds` | `settings:mail` | after a restart |
-| each setting `pkg.<package>.<key>` that an installed package declares | `settings:pkg.<package>` | after a restart |
+| `api.tokenStepUp` | a superuser in a session only | at once |
+| `upgrades.auto`, `upgrades.window`, `upgrades.timeZone` | `settings:upgrades` and `packages` | at once |
+| `backup.schedule`, `backup.keep` | `settings:backup` | after a restart |
+| `backup.target`, `backup.s3.bucket`, `backup.s3.endpoint`, `backup.s3.region`, `backup.s3.prefix`, `backup.s3.pathStyle`, `backup.s3.accessKeyId` | a superuser, or `settings:backup` and `secrets:backup` | after a restart |
+| `mail.from`, `mail.replyTo` | `settings:mail` | after a restart |
+| `mail.transport`, `mail.smtp.host`, `mail.smtp.port`, `mail.smtp.security`, `mail.smtp.username`, `mail.smtp.pool`, `mail.smtp.timeoutSeconds` | a superuser, or `settings:mail` and `secrets:mail` | after a restart |
+| each setting `pkg.<package>.<key>` that an installed package declares | a superuser, or `settings:pkg.<package>` and `secrets:pkg.<package>` | after a restart |
 
 The secrets `backup.s3.secretAccessKey`, `mail.smtp.password` and each secret of an installed package are on the list too. They are in the stored secrets, not in the stored values.
 
@@ -1764,7 +1766,7 @@ An app screen can call operator functions as a signed-in user. A script can call
   - `appliesAt` is `now` for `api.tokenStepUp`, `upgrades.auto`, `upgrades.window`, `upgrades.timeZone` and a secret that needs no restart. Else it is `restart`.
   - A `now` key shows the `value` and the `source` in use. A `restart` key shows those of the start.
   - `writable` is true when this caller can write the key: the key is writable, the caller has its groups (see "Settings writes"), `lock` is `null`, and the server is not an org of a shard. A screen can still get 400 `invalid_value` for a value, and must do a step-up.
-  - `lock` tells why no caller can write the key. A screen shows these labels:
+  - `lock` tells why no caller can write the key. It does not tell why this caller cannot: `writable: false` with `lock: null` means that this caller cannot write the key (a missing group, a token on `api.tokenStepUp`, or an org of a shard). A screen shows these labels:
     - `deployment`: "set by the deployment". A flag, the environment, `.env` or the configuration file sets the key. An endpoint key also has this lock while the environment or `.env` sets a secret of its section.
     - `supervisor`: the plan of a router or the supervisor of a shard sets the key.
     - `notAllowed`: the key is not writable.
@@ -1881,7 +1883,7 @@ await operator.setSetting('upgrades.timeZone', Intl.DateTimeFormat().resolvedOpt
 await operator.setSetting('upgrades.auto', 'on')
 ```
 
-The three keys apply at once. Before a screen shows the question, it reads `settings()`: an entry with `writable: false` has no control, and `lock` tells why. `setSetting` with `{ dryRun: true }` does the checks with no step-up. `SETTING_ERRORS` has the codes of a refused write of a setting. The `result` of a run with `fn` `auto_upgrade` has the type `AutoUpgradeResult`.
+The three keys apply at once. Before a screen shows the question, it reads `settings()`: an entry with `writable: false` has no control. A `lock` that is not `null` tells why no caller can write the key; with `lock: null`, this caller cannot write it. `setSetting` with `{ dryRun: true }` does the checks with no step-up. `SETTING_ERRORS` has the codes of a refused write of a setting. The `result` of a run with `fn` `auto_upgrade` has the type `AutoUpgradeResult`.
 
 ### Text from the server is data
 
