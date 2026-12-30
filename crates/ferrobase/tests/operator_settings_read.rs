@@ -27,7 +27,10 @@ const PERMISSIONS: &str = concat!(
     r#""pkgs":["settings:packages"]}"#
 );
 /// The roles of [`plain`]: `mailer` may not write an endpoint key of `mail`, and `mailadmin` may.
-const MAIL_PERMISSIONS: &str = r#"operator.permissions={"mailer":["settings:mail"],"mailadmin":["settings:mail","secrets:mail"]}"#;
+const MAIL_PERMISSIONS: &str = concat!(
+    r#"operator.permissions={"mailer":["settings:mail"],"mailadmin":["settings:mail","secrets:mail"],"#,
+    r#""gone":["settings:pkg.gone"]}"#
+);
 
 fn private_file(path: &Path, text: &str) {
     std::fs::write(path, text).expect("a write");
@@ -67,7 +70,7 @@ fn app() -> RemoteApp {
 /// A `serve` of `copy` on `data` with no value of a deployment but the roles, the permissions and those of `env`.
 fn serve_plain(copy: tempfile::TempDir, data: tempfile::TempDir, env: &[(&str, &str)]) -> RemoteApp {
     let mut command = serve_command(copy.path(), data.path());
-    command.args(["--set", "auth.roles=owner,member,mailer,mailadmin", "--set", MAIL_PERMISSIONS]);
+    command.args(["--set", "auth.roles=owner,member,mailer,mailadmin,gone", "--set", MAIL_PERMISSIONS]);
     command.envs(env.iter().copied());
     let server = start_command(&mut command);
     RemoteApp { app: copy, data, server }
@@ -433,8 +436,121 @@ fn a_restart_secret_written_after_the_start_is_pending() {
     drop(server);
     let server = common::start_test_server(copy.path(), data.path());
     let app = RemoteApp { app: copy, data, server };
-    let body = read(&app, &superuser(&app));
-    assert_eq!(row(&body, "pkg.fbtest.token")["pending"], json!(false), "the start read the secret");
+    let root = superuser(&app);
+    let pending = |app: &RemoteApp| row(&read(app, &root), "pkg.fbtest.token")["pending"].clone();
+    assert_eq!(pending(&app), json!(false), "the start read the secret");
+
+    // The start holds the secret, so its remove waits for a restart: the answer of the remove and the read agree.
+    let path = "/api/ferrobase/v1/operator/settings/pkg.fbtest.token";
+    let dry = request(app.url(), "DELETE", &format!("{path}?dryRun=true"), Some(&root), None).1;
+    assert_eq!((&dry["removed"], &dry["pending"]), (&json!(true), &json!(true)), "{dry}");
+    assert_eq!(pending(&app), json!(false), "a dry run removes nothing");
+    let removed = request(app.url(), "DELETE", path, Some(&root), None).1;
+    assert_eq!((&removed["removed"], &removed["pending"]), (&json!(true), &json!(true)), "{removed}");
+    assert_eq!(pending(&app), json!(true));
+    // There is no stored value to remove, and the restart is still due.
+    let again = request(app.url(), "DELETE", path, Some(&root), None).1;
+    assert_eq!((&again["removed"], &again["pending"]), (&json!(false), &json!(true)), "{again}");
+
+    // A start with no stored secret: a value that is written and removed leaves nothing to wait for.
+    let RemoteApp { app: copy, data, server } = app;
+    drop(server);
+    let server = common::start_test_server(copy.path(), data.path());
+    let app = RemoteApp { app: copy, data, server };
+    let root = superuser(&app);
+    put(&app, &root, "pkg.fbtest.token", json!("a-token"));
+    let removed = request(app.url(), "DELETE", path, Some(&root), None).1;
+    assert_eq!((&removed["removed"], &removed["pending"]), (&json!(true), &json!(false)), "{removed}");
+    assert_eq!(row(&read(&app, &root), "pkg.fbtest.token")["pending"], json!(false));
+}
+
+/// The start drops the stored rows of a section that fails its check. A later write can make the section pass: a dropped
+/// row is still not pending.
+#[test]
+fn an_ignored_row_is_never_pending() {
+    let RemoteApp { app: copy, data, server } = plain(&[]);
+    drop(server);
+    // `smtp` with no host passes no start.
+    insert_row(data.path(), "mail.from", r#""app@example.test""#);
+    insert_row(data.path(), "mail.transport", r#""smtp""#);
+    let app = serve_plain(copy, data, &[]);
+    let root = superuser(&app);
+    put(&app, &root, "mail.smtp.host", json!("localhost"));
+    let body = read(&app, &root);
+    for key in ["mail.from", "mail.transport"] {
+        let entry = row(&body, key);
+        assert_eq!((&entry["stored"]["ignored"], &entry["pending"]), (&json!(true), &json!(false)), "{entry}");
+    }
+    assert_eq!(row(&body, "mail.smtp.host")["pending"], json!(true));
+}
+
+#[test]
+fn a_row_of_a_gone_key_is_listed_and_can_be_removed() {
+    let RemoteApp { app: copy, data, server } = plain(&[]);
+    drop(server);
+    insert_row(data.path(), "pkg.gone.color", r#""red""#);
+    insert_row(data.path(), "pkg.gone.damaged", "not json");
+    insert_row(data.path(), "pkg.gone.token", r#""kept-out-of-the-answer""#);
+    database(data.path())
+        .execute("INSERT INTO _secrets (key, value, updated_at, updated_by) VALUES ('pkg.gone.token', x'00', 1, 'cli')", [])
+        .expect("a secret row");
+    let app = serve_plain(copy, data, &[]);
+    let holder = of_role(&app, "gone");
+    let other = of_role(&app, "mailer");
+    let root = superuser(&app);
+
+    let gone = |value: Value| {
+        json!({"key": "pkg.gone.color", "value": null, "secret": false, "set": false, "source": "default", "writable": false,
+            "lock": "notAllowed", "stored": {"value": value, "updatedAt": 1, "updatedBy": null, "ignored": true},
+            "pending": false, "appliesAt": "restart"})
+    };
+    for bearer in [&holder, &root] {
+        let body = read(&app, bearer);
+        assert_eq!(*row(&body, "pkg.gone.color"), gone(json!("red")));
+        assert_eq!(row(&body, "pkg.gone.damaged")["stored"]["value"], Value::Null);
+        // The key has a stored secret too: its value may be that secret.
+        assert_eq!(row(&body, "pkg.gone.token")["stored"]["value"], Value::Null);
+        assert!(!body.to_string().contains("kept-out-of-the-answer"), "{body}");
+    }
+    assert!(!keys(&read(&app, &other)).iter().any(|key| key.starts_with("pkg.gone.")));
+
+    let path = "/api/ferrobase/v1/operator/settings/pkg.gone.color";
+    let call = |method: &str, path: &str, bearer: &str, body: Option<&Value>| {
+        let (status, answer) = request(app.url(), method, path, Some(bearer), body);
+        (status, answer)
+    };
+    let (status, answer) = call("PUT", path, &root, Some(&json!({"value": "blue"})));
+    assert_eq!((status, &answer["error"]["code"]), (404, &json!("unknown_setting")), "{answer}");
+    let (status, answer) = call("DELETE", path, &other, None);
+    assert_eq!((status, &answer["error"]["code"]), (403, &json!("forbidden")), "{answer}");
+    let removed = |dry_run: bool| {
+        json!({"key": "pkg.gone.color", "removed": true, "source": "default", "appliesAt": "restart", "pending": false,
+            "dryRun": dry_run})
+    };
+    assert_eq!(call("DELETE", &format!("{path}?dryRun=true"), &holder, None), (200, removed(true)));
+    assert!(keys(&read(&app, &holder)).contains("pkg.gone.color"), "a dry run removes nothing");
+    assert_eq!(call("DELETE", path, &holder, None), (200, removed(false)));
+    assert!(!keys(&read(&app, &holder)).contains("pkg.gone.color"));
+    let (status, answer) = call("DELETE", path, &holder, None);
+    assert_eq!((status, &answer["error"]["code"]), (404, &json!("unknown_setting")), "{answer}");
+    // A row that is no JSON goes too.
+    let damaged = "/api/ferrobase/v1/operator/settings/pkg.gone.damaged";
+    assert_eq!(call("DELETE", damaged, &holder, None).1["removed"], json!(true));
+    assert!(!keys(&read(&app, &holder)).contains("pkg.gone.damaged"));
+
+    let conn = database(app.data.path());
+    let mut statement =
+        conn.prepare("SELECT detail FROM _auth_events WHERE event = 'operator.settings.removed' ORDER BY id").expect("a statement");
+    let events: Vec<Value> = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .expect("the events")
+        .map(|detail| serde_json::from_str(&detail.expect("a detail")).expect("JSON"))
+        .collect();
+    // The refusal of the caller with no group, then the two removes. No event holds a value.
+    let done: Vec<Value> = events.into_iter().filter(|detail| detail["outcome"] == "ok").collect();
+    let wanted = ["pkg.gone.color", "pkg.gone.damaged"]
+        .map(|key| json!({"group": "settings:pkg.gone", "fn": "remove", "outcome": "ok", "key": key}));
+    assert_eq!(done, wanted);
 }
 
 /// An org of a shard: a value that the supervisor or the plan of the router sets has the source and the lock

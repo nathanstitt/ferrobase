@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::reads::unavailable;
-use super::settings_write::{deployment_source, effective_all, needs};
+use super::settings_write::{deployment_source, effective_all, needs, secret_pending, section_of, value_pending};
 use super::{OperatorCaller, OperatorService, auth_refusal, stopped};
 use crate::config_view::{ConfigSnapshot, KeyView, SourceKind, key_views, secret_view};
 use crate::data_http::{Refusal, json_answer, run_held};
@@ -115,6 +115,15 @@ impl View<'_> {
         for secret in secrets.iter().filter(|secret| !secret.unknown && holds(groups, &secret.key, true)) {
             keys.push(self.secret_key(secret));
         }
+        // What is left has no entry of its own: a row whose key the server does not have, such as one of a package that
+        // went, is listed so that a screen can remove it.
+        for (key, row) in rows.rows {
+            if self.config.registry.spec(&key).is_none() && holds(groups, &key, false) {
+                // A key with a stored secret: the value of its row may be that secret.
+                let hidden = stored_secrets.contains(&key);
+                keys.push(self.gone_key(key, row, hidden));
+            }
+        }
         keys.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(keys)
     }
@@ -124,19 +133,15 @@ impl View<'_> {
     fn value_key(&self, start: KeyView, live: Option<(Value, SourceKind)>, row: Option<StoredRow>) -> Setting {
         let entry = allow_entry(&start.key, &self.config.registry);
         let now = entry.as_ref().is_some_and(|entry| entry.applies == Applies::Now);
+        let ignored = row.as_ref().is_some_and(|row| self.ignored(&start.key, row.updated_at));
         let (value, source, pending) = match live {
             Some((value, source)) if now => (Some(value), source, false),
             live => {
-                let pending = live.is_some_and(|(value, _)| Some(value) != start.value);
+                let pending = start.value.as_ref().zip(live).is_some_and(|(start, (after, _))| value_pending(start, &after, ignored));
                 (start.value, start.source, pending)
             }
         };
-        let stored = row.map(|row| Stored {
-            ignored: self.ignored(&start.key, row.updated_at),
-            value: row.value,
-            updated_at: row.updated_at,
-            updated_by: row.updated_by,
-        });
+        let stored = row.map(|row| Stored { ignored, value: row.value, updated_at: row.updated_at, updated_by: row.updated_by });
         let mut setting = Setting {
             value,
             secret: false,
@@ -167,8 +172,7 @@ impl View<'_> {
             updated_by: secret.updated_by.clone(),
             ignored: self.ignored(&view.key, updated_at),
         });
-        // No value of a secret is compared: a stored one that is newer than the start is not in use yet.
-        let pending = secret.restart_needed && stored.as_ref().is_some_and(|stored| stored.updated_at > self.config.started_at);
+        let pending = secret_pending(self.config, &view.key, secret.restart_needed, stored.as_ref().map(|stored| stored.updated_at));
         Setting {
             value: None,
             secret: true,
@@ -178,6 +182,16 @@ impl View<'_> {
             pending,
             applies_at: if secret.restart_needed { "restart" } else { "now" },
             ..self.write_fields(view.key, entry.as_ref())
+        }
+    }
+
+    /// The entry of a stored row whose key the server does not have. No value is in use, and no start reads the row.
+    /// `hidden` keeps its value out of the answer. Who sees the entry holds `settings:<section>`, who may remove it.
+    fn gone_key(&self, key: String, row: StoredRow, hidden: bool) -> Setting {
+        let value = if hidden { Value::Null } else { row.value };
+        Setting {
+            stored: Some(Stored { value, updated_at: row.updated_at, updated_by: row.updated_by, ignored: true }),
+            ..self.write_fields(key, None)
         }
     }
 
@@ -214,12 +228,7 @@ impl View<'_> {
 /// True when `groups` holds the group of the section of `key`: `settings:<section>`, or `secrets:<section>` for a secret.
 /// A key of no section, such as `http.port`, is in no answer.
 fn holds(groups: &GroupSet, key: &str, secret: bool) -> bool {
-    let mut parts = key.split('.');
-    let section = match (parts.next(), parts.next()) {
-        (Some("pkg"), Some(package)) => format!("pkg.{package}"),
-        (Some(first), _) => first.to_string(),
-        (None, _) => return false,
-    };
+    let Some(section) = section_of(key) else { return false };
     let family = if secret { "secrets" } else { "settings" };
     OperatorGroup::parse(&format!("{family}:{section}")).is_some_and(|group| groups.holds(&group))
 }

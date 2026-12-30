@@ -32,8 +32,8 @@ use crate::config_view::{ConfigSnapshot, SourceKind};
 use crate::data_http::errors::ApiError;
 use crate::data_http::{DataApi, Refusal, json_answer, run_held};
 use crate::stored_settings::{
-    AllowEntry, Applies, CheckContext, CheckError, CheckSection, TOKEN_STEP_UP, allow_entry, check_section, raw_of, sections_to_drop,
-    token_step_up_of,
+    AllowEntry, Applies, CheckContext, CheckError, CheckSection, TOKEN_STEP_UP, allow_entry, check_section, raw_of, rows_in,
+    sections_to_drop, token_step_up_of,
 };
 use crate::upgrade_settings::UpgradeSettings;
 
@@ -75,6 +75,35 @@ pub(crate) fn needs(key: &str, entry: &AllowEntry) -> WriteNeed {
     } else {
         WriteNeed::Groups(groups(&[settings]))
     }
+}
+
+/// The section of `key`, as the operator groups name it: `pkg.<package>`, else the first part.
+pub(super) fn section_of(key: &str) -> Option<String> {
+    let mut parts = key.split('.');
+    match (parts.next(), parts.next()) {
+        (Some("pkg"), Some(package)) => Some(format!("pkg.{package}")),
+        (first, _) => first.map(str::to_string),
+    }
+}
+
+/// True when a restart gives a key that is not a secret another value: `start` is its value of the start and `after` the
+/// one with the stored rows of now. A stored row that the start did not use (`ignored`) is never pending. `pending` of
+/// the read and of each write answer comes from here or from [`secret_pending`], so that they agree.
+pub(super) fn value_pending(start: &Value, after: &Value, ignored: bool) -> bool {
+    !ignored && start != after
+}
+
+/// True when a restart gives the secret `key` another value. `restart` is true for a secret that the start reads, and
+/// `stored_at` is the time of its stored value of now, `None` for none. No value is compared: a value that was written
+/// after the start is pending, and so is the remove of a value that the start used.
+pub(super) fn secret_pending(config: &ConfigSnapshot, key: &str, restart: bool, stored_at: Option<i64>) -> bool {
+    // A value of the deployment is in use, whatever is stored.
+    restart
+        && config.layers.secret_source(&config.registry, key).is_none()
+        && match stored_at {
+            Some(at) => at > config.started_at,
+            None => config.stored_secrets.contains(key) && !config.layers.stored_ignored.contains_key(key),
+        }
 }
 
 /// The source above the stored values that locks `key`, in `bare`, the layers of the start with no stored row. For an
@@ -327,7 +356,8 @@ impl Judge {
         let (value, source) = value_in(config, &layers, key).map_err(|error| storage(&error))?;
         Ok(Outcome {
             source,
-            pending: start.is_some_and(|start| value != *start),
+            // The row of the key is the written one or gone: the start dropped neither.
+            pending: start.is_some_and(|start| value_pending(start, &value, false)),
             step_up: step_up.unwrap_or(TokenStepUp::Required),
             upgrades,
         })
@@ -412,7 +442,11 @@ pub(super) async fn setting(
     let Some(config) = service.config.clone() else { return Err(unavailable()) };
     let key = key_of(parts.uri.path())?;
     if config.registry.spec(&key).is_none() {
-        return Err(refusal(404, "unknown_setting", "the server has no setting of this key"));
+        // A stored row whose key went can be removed, and nothing else.
+        if route != OpRoute::SettingsRemove {
+            return Err(unknown_setting());
+        }
+        return remove_gone(api, checked, key, parts, body, (request_id, logged)).await;
     }
     let not_writable = || refusal(403, "setting_not_writable", "no write of this setting is possible");
     let Some(entry) = allow_entry(&key, &config.registry) else { return Err(not_writable()) };
@@ -496,6 +530,65 @@ pub(super) async fn setting(
     Ok(answer(&key, &change, applies_at, &outcome, removed, false))
 }
 
+fn unknown_setting() -> Refusal {
+    refusal(404, "unknown_setting", "the server has no setting of this key")
+}
+
+/// `DELETE operator/settings/{key}` of a stored row whose key the server does not have, such as a key of a package that
+/// went: its `settings:<section>` group (and `packages` for `upgrades`), the dry run or the step-up check, then the
+/// remove. No value was in use, so the answer and the event have none.
+async fn remove_gone(
+    api: &DataApi,
+    checked: OperatorCaller,
+    key: String,
+    parts: &Parts,
+    body: &mut Option<Body>,
+    (request_id, logged): (&str, &mut Logged),
+) -> Result<Response, Refusal> {
+    let Some(call_group) = section_of(&key).and_then(|section| OperatorGroup::parse(&format!("settings:{section}"))) else {
+        return Err(unknown_setting());
+    };
+    let mut groups = vec![call_group.clone()];
+    if section_of(&key).as_deref() == Some("upgrades") {
+        groups.push(OperatorGroup::Packages);
+    }
+    let need = WriteNeed::Groups(groups);
+
+    let (auth, wanted) = (checked.auth.clone(), key.clone());
+    let found = ferrobase_log::spawn_blocking(move || {
+        let rows = auth.database().auth_read(rows_in).map_err(|error| storage(&error.into()))?;
+        Ok(rows.rows.contains_key(&wanted) || rows.not_json.contains_key(&wanted))
+    })
+    .await
+    .map_err(|error| stopped(&error, request_id))?
+    .map_err(|error: AuthError| auth_refusal(&error, request_id))?;
+    if !found {
+        return Err(unknown_setting());
+    }
+
+    let kind = "operator.settings.removed";
+    let group = GateGroup::Before { need: need.clone(), call_group: call_group.clone(), event: kind, function: "remove" };
+    let gated = gate::open(api, checked, OpRoute::SettingsRemove, parts, body, group, logged).await?;
+    let dry_run = dry_run_of(parts)?;
+    let answer = |removed: bool| {
+        json_answer(&json!({
+            "key": key, "removed": removed, "source": SourceKind::Default, "appliesAt": "restart", "pending": false,
+            "dryRun": dry_run,
+        }))
+    };
+    if dry_run {
+        return Ok(answer(true));
+    }
+    let (OperatorCaller { auth, caller, actor, source, place, .. }, _) =
+        gated.step_up(&parts.headers, StepUpNeed::Grantable, request_id).await?;
+    let write = SettingWrite { key: key.clone(), change: SettingChange::Remove, need, call_group, sensitive: false, kind };
+    let written = run_held(place, move || auth.operator_setting_write(&caller, &actor, write, Box::new(|_, _, _| Ok(None)), &source))
+        .await
+        .map_err(|error| stopped(&error, request_id))?
+        .map_err(|error| auth_refusal(&error, request_id))?;
+    Ok(answer(written.removed))
+}
+
 /// The secret that a request writes.
 struct SecretTarget {
     config: Arc<ConfigSnapshot>,
@@ -565,32 +658,39 @@ async fn secret(
     .map_err(|error: AuthError| auth_refusal(&error, request_id))?;
     let key = target.key.clone();
     let restart = stored.restart_needed;
+    let config = target.config.clone();
+    let answer = |removed: Option<bool>, stored_at: Option<i64>, dry_run: bool| {
+        secret_answer(&key, restart, secret_pending(&config, &key, restart, stored_at), removed, dry_run)
+    };
     if dry_run {
         let removed = removes.then(|| stored.source == Some(SecretSource::Database));
-        return Ok(secret_answer(&key, restart, removed, true));
+        // A value of a dry run would be newer than the start.
+        return Ok(answer(removed, (!removes).then_some(i64::MAX), true));
     }
 
     let (OperatorCaller { auth, caller, actor, source, place, .. }, _) =
         gated.step_up(&parts.headers, StepUpNeed::Grantable, request_id).await?;
-    let removed = run_held(place, move || match value {
-        Some(value) => auth.secrets().operator_set(&auth, &actor, caller.kind, &target.key, value, &need, &source).map(|_| None),
+    let (removed, stored_at) = run_held(place, move || match value {
+        Some(value) => auth
+            .secrets()
+            .operator_set(&auth, &actor, caller.kind, &target.key, value, &need, &source)
+            .map(|written| (None, written.updated_at)),
         None => {
             let writing = target.clone();
             let check: SecretCheck = Box::new(move |rows, stored| check_secret_remove(&writing, rows, stored));
-            auth.secrets().operator_remove(&auth, &actor, caller.kind, &target.key, &need, check, &source).map(Some)
+            auth.secrets().operator_remove(&auth, &actor, caller.kind, &target.key, &need, check, &source).map(|gone| (Some(gone), None))
         }
     })
     .await
     .map_err(|error| stopped(&error, request_id))?
     .map_err(|error: AuthError| auth_refusal(&error, request_id))?;
-    Ok(secret_answer(&key, restart, removed, false))
+    Ok(answer(removed, stored_at, false))
 }
 
 /// The answer of a write of a secret, with no value. `removed` is `None` for a `PUT`, and for a `DELETE` it is true when
-/// there was a stored value. A secret that needs a restart is pending after each change of its stored value.
-fn secret_answer(key: &str, restart: bool, removed: Option<bool>, dry_run: bool) -> Response {
+/// there was a stored value. `pending` is that of [`secret_pending`].
+fn secret_answer(key: &str, restart: bool, pending: bool, removed: Option<bool>, dry_run: bool) -> Response {
     let applies_at = if restart { "restart" } else { "now" };
-    let pending = restart && removed != Some(false);
     let answer = match removed {
         None => json!({"key": key, "source": SourceKind::Database, "appliesAt": applies_at, "pending": pending, "dryRun": dry_run}),
         // A remove that the deployment does not refuse leaves no source.
@@ -685,16 +785,5 @@ mod tests {
         send_upgrades(&cell, 2, on.clone());
         send_upgrades(&cell, 1, UpgradeSettings::default());
         assert_eq!(*cell.borrow(), (2, on));
-    }
-
-    /// A secret that a Rust package requires needs a restart; no app of the process tests has one.
-    #[tokio::test]
-    async fn a_required_secret_of_a_package_applies_at_the_restart() {
-        for (removed, pending) in [(None, true), (Some(true), true), (Some(false), false)] {
-            let answer = secret_answer("pkg.demo.token", true, removed, false);
-            let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX).await.expect("a body");
-            let body: Value = serde_json::from_slice(&bytes).expect("JSON");
-            assert_eq!((&body["appliesAt"], &body["pending"]), (&json!("restart"), &json!(pending)), "{body}");
-        }
     }
 }

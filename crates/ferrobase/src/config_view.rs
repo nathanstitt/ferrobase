@@ -1,5 +1,6 @@
 //! The settings of a start with the source of each value, for `GET operator/settings` (plan G16 PR 2, ruling 20). The
 //! values come from the code of `config show`. It reads the layers and the registry that the start used.
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use ferrobase_auth::config_secrets::{SecretSource, SecretView};
@@ -22,6 +23,8 @@ pub struct ConfigSnapshot {
     pub(crate) packages: Vec<Package>,
     /// The time of the start on the clock of auth, in ms.
     pub(crate) started_at: i64,
+    /// The keys that had a stored secret at the start: `pending` of a secret that the start reads follows from them.
+    pub(crate) stored_secrets: BTreeSet<String>,
 }
 
 /// Where a value comes from.
@@ -81,7 +84,7 @@ pub struct KeyView {
 /// # Errors
 /// A value of the layers that does not fit its key.
 pub fn key_views(snapshot: &ConfigSnapshot) -> anyhow::Result<Vec<KeyView>> {
-    let ConfigSnapshot { layers, registry, data, auth, packages, started_at: _ } = snapshot;
+    let ConfigSnapshot { layers, registry, data, auth, packages, started_at: _, stored_secrets: _ } = snapshot;
     let entries = entries_in_use(layers, registry, data, auth.clone(), packages)?;
     Ok(entries
         .into_iter()

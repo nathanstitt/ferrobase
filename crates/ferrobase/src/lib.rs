@@ -2060,6 +2060,8 @@ async fn start(
         auth: auth_inputs.settings.clone(),
         packages: inputs.app.packages.clone(),
         started_at,
+        // No request has written yet: these are the secrets that the start read.
+        stored_secrets: auth.operator_secret_keys()?,
     });
     // Each set names the schema version of the current generation (fact C30): an operation changes it.
     if let Some(service) = &backup_open {
