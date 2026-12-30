@@ -288,6 +288,17 @@ async fn a_refused_plan_marks_the_set_refused() {
     assert_eq!(ops.count("run_set"), 0);
 }
 
+/// A package with no stored range fails the same way in each window: the set is refused, so no night repeats it.
+#[tokio::test]
+async fn a_package_with_no_stored_range_marks_the_set_refused() {
+    let scene = scene().await;
+    let ops = FakeOps::upgrades(ONE);
+    ops.script().dry_set.push_back(Err(error("npm_range_missing")));
+    let outcome = scene.run(&ops).await;
+    assert_eq!(state(&outcome), (RunState::Failed, Some("npm_range_missing")));
+    assert_eq!(scene.set(&[("crm", "1.1.0")]), Some(SetState::Refused));
+}
+
 /// An attempt of the set `crm@1.1.0` in a later window; it must upgrade.
 async fn upgrades_in_a_later_window(scene: &Scene, step: &str) {
     scene.clock.advance(Duration::from_millis(u64::try_from(2 * HOUR).expect("positive")));

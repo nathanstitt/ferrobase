@@ -2037,7 +2037,7 @@ async fn start(
                 Err(error)
                     if s3(&settings.backup)
                         && auth.secrets().deployment_source(backup_settings::S3_SECRET_KEY).is_none()
-                        && stored_settings::has_secret_row(data, backup_settings::S3_SECRET_KEY) =>
+                        && auth.operator_secret_keys().is_ok_and(|keys| keys.contains(backup_settings::S3_SECRET_KEY)) =>
                 {
                     let cause = backup_service::open_failure_kind(&error);
                     stored_settings::reject_stored_secret(&mut package_layers, backup_settings::S3_SECRET_KEY, cause);

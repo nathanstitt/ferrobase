@@ -471,11 +471,6 @@ pub(crate) fn drop_after_probe(layers: &mut Layers, registry: &Registry, cause: 
     in_use
 }
 
-/// True when the database of `data` holds a stored secret for `key`.
-pub(crate) fn has_secret_row(data: &Path, key: &str) -> bool {
-    secret_rows(data).contains(key)
-}
-
 /// Records that the start does not use the stored secret `key`, with one `error` line. The row stays in the table.
 pub(crate) fn reject_stored_secret(layers: &mut Layers, key: &str, cause: &'static str) {
     tracing::error!(

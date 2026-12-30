@@ -28,12 +28,22 @@ pub const MAX_SETTING_JSON: usize = 16 * 1024;
 pub const EVENT_VALUE_BYTES: usize = 1024;
 
 /// What a write does to the stored row of a key.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum SettingChange {
     /// Stores this value.
     Set(Value),
     /// Deletes the row.
     Remove,
+}
+
+/// No value: a sensitive one would come into a log line through the `Debug` of a write (I12).
+impl std::fmt::Debug for SettingChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SettingChange::Set(_) => f.write_str("Set(..)"),
+            SettingChange::Remove => f.write_str("Remove"),
+        }
+    }
 }
 
 /// Who may do a write.

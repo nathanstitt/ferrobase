@@ -253,10 +253,6 @@ struct Outcome {
     source: SourceKind,
     /// A restart key whose value after the write is not the value of the start.
     pending: bool,
-    /// `api.tokenStepUp` after the write.
-    step_up: TokenStepUp,
-    /// `upgrades.*` after the write, for a key of them.
-    upgrades: Option<UpgradeSettings>,
 }
 
 /// One write of a key, and the checks of its value.
@@ -344,24 +340,33 @@ impl Judge {
         }
     }
 
-    /// What the stored rows `rows` after the write give; `start` is [`Judge::start_value`].
-    fn outcome(&self, rows: &BTreeMap<String, Value>, secrets: &BTreeSet<String>, start: Option<&Value>) -> Result<Outcome, AuthError> {
-        let Judge { config, key, entry, .. } = self;
-        let mut layers = section_layers(config, rows, &entry.section);
-        settle(config, &mut layers, &entry.section, secrets);
+    /// The layers that the stored rows `rows` after the write give.
+    fn written_layers(&self, rows: &BTreeMap<String, Value>, secrets: &BTreeSet<String>) -> Layers {
+        let mut layers = section_layers(&self.config, rows, &self.entry.section);
+        settle(&self.config, &mut layers, &self.entry.section, secrets);
+        layers
+    }
+
+    /// The live values of `layers`: `api.tokenStepUp`, and `upgrades.*` for a key of them. This cannot fail, so a write
+    /// that is committed always reaches them.
+    fn live_values(&self, layers: &Layers) -> (TokenStepUp, Option<UpgradeSettings>) {
+        let Judge { config, entry, .. } = self;
         let step_up = layers.raw(&config.registry, TOKEN_STEP_UP).and_then(|(raw, _)| token_step_up_of(&raw));
         let upgrades = match entry.section {
             // A deployment value that does not resolve leaves the live settings as they are.
-            CheckSection::Upgrades => UpgradeSettings::resolve(&layers, &config.registry).ok(),
+            CheckSection::Upgrades => UpgradeSettings::resolve(layers, &config.registry).ok(),
             CheckSection::Api | CheckSection::Backup | CheckSection::Mail | CheckSection::Package(_) => None,
         };
-        let (value, source) = value_in(config, &layers, key).map_err(|error| storage(&error))?;
+        (step_up.unwrap_or(TokenStepUp::Required), upgrades)
+    }
+
+    /// The answer for `layers` after the write; `start` is [`Judge::start_value`].
+    fn outcome(&self, layers: &Layers, start: Option<&Value>) -> Result<Outcome, AuthError> {
+        let (value, source) = value_in(&self.config, layers, &self.key).map_err(|error| storage(&error))?;
         Ok(Outcome {
             source,
             // The row of the key is the written one or gone: the start dropped neither.
             pending: start.is_some_and(|start| value_pending(start, &value, false)),
-            step_up: step_up.unwrap_or(TokenStepUp::Required),
-            upgrades,
         })
     }
 
@@ -519,17 +524,18 @@ pub(super) async fn setting(
         // The rest runs off the writer, on the rows of the transaction; `written.order` keeps the live values in the
         // order of the commits.
         let (rows, secrets) = seen.get().ok_or_else(|| AuthError::storage("the write ran no check"))?;
-        let outcome = judge.outcome(rows, secrets, start.as_ref())?;
+        let layers = judge.written_layers(rows, secrets);
+        let (step_up, live_upgrades) = judge.live_values(&layers);
         if sets_step_up {
-            auth.set_token_step_up(written.order, outcome.step_up);
+            auth.set_token_step_up(written.order, step_up);
         }
-        if let (Some(value), Some(reason)) = (&outcome.upgrades, no_scheduler) {
+        if let (Some(value), Some(reason)) = (&live_upgrades, no_scheduler) {
             crate::upgrades::warn_not_here(value, reason);
         }
-        if let (Some(cell), Some(value)) = (upgrades, outcome.upgrades.clone()) {
+        if let (Some(cell), Some(value)) = (upgrades, live_upgrades) {
             send_upgrades(&cell, written.order, value);
         }
-        Ok((outcome, written.removed))
+        Ok((judge.outcome(&layers, start.as_ref())?, written.removed))
     })
     .await
     .map_err(|error| stopped(&error, request_id))?
@@ -723,7 +729,7 @@ fn check_now(judge: &Judge, auth: &Auth) -> Result<Checked, AuthError> {
     let secrets = auth.operator_secret_keys()?;
     judge.check(&rows, previous.as_ref(), &secrets)?;
     let start = judge.start_value()?;
-    let outcome = judge.outcome(&rows, &secrets, start.as_ref())?;
+    let outcome = judge.outcome(&judge.written_layers(&rows, &secrets), start.as_ref())?;
     Ok((previous, start, outcome))
 }
 

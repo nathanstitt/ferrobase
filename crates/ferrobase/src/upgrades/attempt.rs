@@ -252,6 +252,7 @@ static PLAN_CODES: &[&str] = &[
     "npm_no_version",
     "npm_not_found",
     "npm_peer_conflict",
+    "npm_range_missing",
     "npm_platform",
     "npm_too_large",
     // The manifests.

@@ -60,6 +60,14 @@ fn group(name: &str) -> OperatorGroup {
     OperatorGroup::parse(name).expect("a group")
 }
 
+/// A sensitive value must not come into a log line through the `Debug` of a write (I12).
+#[test]
+fn the_debug_of_a_write_holds_no_value() {
+    let write = write_of("mail.smtp.host", SettingChange::Set(json!("the-private-host")));
+    let shown = format!("{write:?}");
+    assert!(shown.contains("mail.smtp.host") && !shown.contains("the-private-host"), "{shown}");
+}
+
 /// A write of `key` with the need and the group `settings:backup`.
 fn write_of(key: &str, change: SettingChange) -> SettingWrite {
     let kind = match change {
