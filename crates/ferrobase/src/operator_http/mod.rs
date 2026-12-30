@@ -4,7 +4,8 @@
 //! First, each request runs the checks of `access::checked`. These are the throttle, the rule of plain HTTP, the
 //! bearer and the limit of the credential. Then the scopes of a token, the refusal of an impersonation or package
 //! session, the actor and the group need. Next come the body, the work on a blocking thread, and one log line. The server reads
-//! no body byte before these checks pass. A change also runs `Auth::operator_step_up` after its group check.
+//! no body byte before these checks pass. A change also runs `Auth::operator_step_up` after its group check, on the
+//! change gate (`gate`).
 //!
 //! The run routes (`runs`) give the runs of long operator work: a long-poll on one run and a list. The [`RunBoard`]
 //! wakes the polls.
@@ -12,10 +13,12 @@
 //! The log line has the target `ferrobase::operator_api` and the event `operator_api`. It never holds a body, a header
 //! value, a grant or a key value. An error line of the same target has the event `operator_api_error`.
 mod access;
+mod gate;
 mod grants;
 mod reads;
 mod runs;
 mod settings_read;
+mod settings_write;
 #[cfg(feature = "test-support")]
 mod test_routes;
 
@@ -127,7 +130,7 @@ pub(crate) fn routes() -> Router<Arc<DataApi>> {
         .route(&at("packages/ops"), get(packages_ops).fallback(other_method_get))
         .route(&at("packages/{name}/grants"), get(packages_grants).fallback(other_method_get))
         .route(&at("backups"), get(backups_list).fallback(other_method_get))
-        .route(&at("mfa"), get(mfa_read).fallback(other_method_get))
+        .route(&at("mfa"), get(mfa_read).put(mfa_set).fallback(other_method_mfa))
         .route(&at("settings"), get(settings).fallback(other_method_get))
         .route(&at("{*rest}"), any(unknown));
     #[cfg(feature = "test-support")]
@@ -160,6 +163,8 @@ pub(crate) enum OpRoute {
     BackupsList,
     /// `GET mfa`.
     MfaRead,
+    /// `PUT mfa`.
+    MfaSet,
     /// `GET settings`.
     SettingsRead,
     /// `POST _test/runs` and `POST _test/runs/{id}` (only with `test-support`).
@@ -168,6 +173,9 @@ pub(crate) enum OpRoute {
     /// `POST _test/change` (only with `test-support`).
     #[cfg(feature = "test-support")]
     TestChange,
+    /// `POST _test/session-change` (only with `test-support`).
+    #[cfg(feature = "test-support")]
+    TestSessionChange,
     /// A path that the operator API does not have.
     Unknown,
     /// A path of the operator API with another method; the value is the `Allow` header.
@@ -212,11 +220,14 @@ impl OpRoute {
             OpRoute::PackagesGrants => "packages.grants",
             OpRoute::BackupsList => "backups.list",
             OpRoute::MfaRead => "mfa.read",
+            OpRoute::MfaSet => "mfa.set",
             OpRoute::SettingsRead => "settings.read",
             #[cfg(feature = "test-support")]
             OpRoute::TestRuns => "test.runs",
             #[cfg(feature = "test-support")]
             OpRoute::TestChange => "test.change",
+            #[cfg(feature = "test-support")]
+            OpRoute::TestSessionChange => "test.session_change",
             OpRoute::Unknown => "unknown",
             OpRoute::Method(_) => "method",
         }
@@ -238,6 +249,9 @@ impl OpRoute {
             OpRoute::GrantsCreate => need(false, GroupNeed::Any, Some("operator.grant.created")),
             #[cfg(feature = "test-support")]
             OpRoute::TestChange => need(false, GroupNeed::Any, None),
+            #[cfg(feature = "test-support")]
+            OpRoute::TestSessionChange => need(false, GroupNeed::Any, None),
+            OpRoute::MfaSet => need(false, GroupNeed::Any, Some("operator.mfa.set")),
             OpRoute::Unknown | OpRoute::Method(_) => None,
         }
     }
@@ -296,6 +310,10 @@ async fn mfa_read(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInf
     serve(&api, OpRoute::MfaRead, peer, request).await
 }
 
+async fn mfa_set(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::MfaSet, peer, request).await
+}
+
 async fn settings(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
     serve(&api, OpRoute::SettingsRead, peer, request).await
 }
@@ -306,6 +324,10 @@ async fn unknown(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo
 
 async fn other_method_get(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
     serve(&api, OpRoute::Method("GET, HEAD"), peer, request).await
+}
+
+async fn other_method_mfa(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::Method("GET, HEAD, PUT"), peer, request).await
 }
 
 async fn other_method_grants(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
@@ -360,11 +382,14 @@ async fn answer(
         OpRoute::PackagesGrants => reads::package_grants(checked, &parts.uri, request_id).await,
         OpRoute::BackupsList => reads::backups(service, checked, &parts.uri, request_id).await,
         OpRoute::MfaRead => reads::mfa(checked, request_id).await,
+        OpRoute::MfaSet => settings_write::mfa_set(api, checked, parts, body, request_id, logged).await,
         OpRoute::SettingsRead => settings_read::settings(service, checked, request_id).await,
         #[cfg(feature = "test-support")]
         OpRoute::TestRuns => test_routes::runs(api, service, checked, parts, body, request_id).await,
         #[cfg(feature = "test-support")]
         OpRoute::TestChange => test_routes::change(api, checked, parts, body, request_id, logged).await,
+        #[cfg(feature = "test-support")]
+        OpRoute::TestSessionChange => test_routes::session_change(api, checked, parts, body, request_id, logged).await,
         // `access::checked` refuses each of these before it gives a caller.
         OpRoute::Unknown | OpRoute::Method(_) => Err(no_route(route)),
     }

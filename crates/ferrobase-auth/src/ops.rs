@@ -2238,6 +2238,16 @@ pub fn settings_set(auth: &Auth, actor: &Actor, key: &str, value: Value) -> Auth
     org_setting_write(auth, actor, key, value, None)
 }
 
+/// The check of [`operator_mfa_set`] that a dry run also needs: `requireMfa` is not a held key of an org of a shard.
+/// The caller checks the group of the actor first.
+///
+/// # Errors
+///
+/// `shard_level_key`.
+pub fn operator_mfa_check(auth: &Auth) -> AuthResult<()> {
+    auth.refuse_held_key("requireMfa")
+}
+
 /// `requireMfa` by an operator (the settings screen of an app): [`settings_set`] for a user who holds the group `mfa`,
 /// read again in the write, with the event `operator.mfa.set` beside `mfa.required_changed`.
 ///

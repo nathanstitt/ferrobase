@@ -160,6 +160,7 @@ mod operator_api;
 mod operator_reads;
 mod operator_runs;
 mod operator_settings_read;
+mod operator_settings_write;
 mod optimize_open;
 mod org_logs;
 mod ota_command;

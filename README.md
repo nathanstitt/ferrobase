@@ -1715,7 +1715,7 @@ The errors have the form `{"error": {"code", "message", "field"?, "reason"?, "re
 |---|---|
 | 400 | `invalid_request`, `invalid_cursor`, `invalid_expression`, `invalid_order`, `invalid_aggregate`, `invalid_code` (a call), `upload_cut` (`POST files`: the body ended before its end) |
 | 401 | `unauthenticated` (no bearer), `invalid_token`, `token_expired`, `session_ended` (a call or a `POST files` whose caller ended while it ran; the upload keeps no file) |
-| 403 | `insufficient_scope`, `insecure_transport`, `rule_denied` (also for a field that the user cannot write), `package_scope`, `sql_not_a_peer`, `not_allowed` (`POST files` from an impersonation session, and each operator route from an impersonation session or a package session), `forbidden` (an operator route: the user lacks the group, or a token of a user who is not a superuser now), `reauth_required` (an operator change with no valid step-up; with `reason` when a grant, or the lack of one, caused it) |
+| 403 | `insufficient_scope`, `insecure_transport`, `rule_denied` (also for a field that the user cannot write), `package_scope`, `sql_not_a_peer`, `not_allowed` (`POST files` from an impersonation session, and each operator route from an impersonation session or a package session), `forbidden` (an operator route: the user lacks the group, or a token of a user who is not a superuser now), `reauth_required` (an operator change with no valid step-up; with `reason` when a grant, or the lack of one, caused it), `shard_level_key` (`PUT operator/mfa` in an org of a shard whose supervisor holds `requireMfa`) |
 | 404 | `not_found` (also an unknown path), `unknown_collection`, `unknown_function`, `package_not_installed` (`GET operator/packages/<name>/grants`) |
 | 405 | `method_not_allowed`, with `Allow` |
 | 408 | `request_timeout`, `upload_idle` (`POST files`) |
@@ -1745,6 +1745,7 @@ An app screen can call operator functions as a signed-in user. A script can call
 | `GET packages/<name>/grants` | `grants` or `packages` | The answer of `ferrobase package grants <name> --json` |
 | `GET backups?from=target\|pre-migration` | `backups` | `{sets: [{id, kind, at, bytes, blobs}]}`; `target` is the default |
 | `GET mfa` | `mfa` | `{requireMfa}` |
+| `PUT mfa` with `{requireMfa, dryRun?}` | `mfa`; see "Write of `requireMfa`" | `{requireMfa, dryRun}` |
 | `GET settings` | a `settings:` or `secrets:` group | `{keys: [{key, value, secret, set, source, writable, appliesAt}]}`, in key order; see "Settings" |
 
 - **Reads.** A read needs no step-up, and no answer holds a secret. `build` is the identity of the build of the server code, and `server.version` is the version of the binary. `before` takes an operation id, and `next` is the `before` of the next page, or `null`. A server that does not have a read answers 503 `unavailable_here`. `dev` does not give the backup reads or the settings read.
@@ -1756,6 +1757,12 @@ An app screen can call operator functions as a signed-in user. A script can call
   - `source` is `flag`, `supervisor`, `env`, `dotenv`, `file`, `packageJson`, `database` or `default`.
   - `supervisor` is a value of the plan of a router or of the supervisor of a shard.
   - `writable` is `false` for each key. `appliesAt` is `restart`, or `now` for a secret that needs no restart.
+- **Write of `requireMfa`.** `PUT mfa` sets the org setting `requireMfa`. It applies at once.
+  - The server checks the group `mfa` before it reads the body. A body with another key or another type is 400 `invalid_request`.
+  - In an org of a shard, when the supervisor holds `requireMfa`, the answer is 403 `shard_level_key`.
+  - With `dryRun: true`, the server does these checks and then answers. It needs no step-up, writes nothing and writes no event.
+  - Else the change needs a step-up. A grant for it has the group `mfa`, with no `fn` or with the `fn` `set`.
+  - A write makes the auth events `mfa.required_changed` and `operator.mfa.set`. A `forbidden` makes `operator.mfa.set` with the outcome `forbidden`, with the same bound as a refused `POST grants`.
 
 - **Groups.** A route needs an operator group (see "Operator groups" in "Auth"). A superuser holds each group. Each request reads the groups again from the users row, so a change of role applies at once.
 - **The checks.** Each request runs these checks in this order. The server reads no body byte before checks 1 to 6 pass. A route whose body names a group checks that group after the body.
@@ -1777,7 +1784,7 @@ An app screen can call operator functions as a signed-in user. A script can call
 
   A stale session proof is `reauth_required` with no `reason`.
 - **Events.** A new grant, each use and each revoke write the auth events `operator.grant.created`, `operator.grant.used` and `operator.grant.revoked`. They have no secret. A `forbidden` of `POST grants` writes `operator.grant.created` with the outcome `forbidden`. When it comes before the body, the row has no group. Each user has a bound on refused rows, as for failed sign-ins (`auth.throttle.accountFailures`). Past the bound, the newest row counts the rest.
-- **The log line.** The server writes one line at `info` for each operator request. Its target is `ferrobase::operator_api`, and its event is `operator_api`. Its fields are `request_id`, `user`, `credential`, `route`, `group`, `status`, `code` and `ms`. `credential` is `token:<public id>` or `session:<id>`. `route` is a fixed name: `me`, `grants.create`, `grants.list`, `grants.revoke`, `runs.get`, `runs.list`, `packages.list`, `packages.ops`, `packages.grants`, `backups.list`, `mfa.read`, `settings.read`, `unknown` or `method`. `unknown` is an unknown path, and `method` is a method that the path does not take. `group` is the group that the route checked, or empty. The line has no body, header value, grant or key value. An error line of the same target has the event `operator_api_error`.
+- **The log line.** The server writes one line at `info` for each operator request. Its target is `ferrobase::operator_api`, and its event is `operator_api`. Its fields are `request_id`, `user`, `credential`, `route`, `group`, `status`, `code` and `ms`. `credential` is `token:<public id>` or `session:<id>`. `route` is a fixed name: `me`, `grants.create`, `grants.list`, `grants.revoke`, `runs.get`, `runs.list`, `packages.list`, `packages.ops`, `packages.grants`, `backups.list`, `mfa.read`, `mfa.set`, `settings.read`, `unknown` or `method`. `unknown` is an unknown path, and `method` is a method that the path does not take. `group` is the group that the route checked, or empty. The line has no body, header value, grant or key value. An error line of the same target has the event `operator_api_error`.
 
 #### Runs
 
