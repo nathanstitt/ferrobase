@@ -103,8 +103,13 @@ impl Scopes {
 /// What a connection is bound to: the end of it closes the connection.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Binding {
-    /// A session id.
-    Session(String),
+    /// A session id, and the generation of the token that bound the connection (G114).
+    Session {
+        /// The session id.
+        id: String,
+        /// The `gen` of the access token.
+        generation: i64,
+    },
     /// An API token id.
     ApiToken(String),
 }

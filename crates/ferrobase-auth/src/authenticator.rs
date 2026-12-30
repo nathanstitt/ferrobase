@@ -164,8 +164,15 @@ fn end_at_limit(auth: &Arc<Auth>, id: &str, now: i64) -> AuthRefusal {
 /// The identity of the session `sid` from its row now (spec 9.2): the session must not be in the ended-session set, and
 /// one read gives the session row and the user row. The role is the one of now. The use counts for `last_used_at` (plan
 /// Correction 18). `claimed` is the user and the kind that an access token names: the row must have them. A recheck of a
-/// connection gives `None`: the row of its binding decides.
-fn session_identity(auth: &Arc<Auth>, sid: &str, claimed: Option<(&str, &str)>, now: i64) -> Result<Identity, AuthRefusal> {
+/// connection gives `None`: the row of its binding decides. `generation` is the one of the token that binds the
+/// connection (G114): the identity keeps it in its binding.
+fn session_identity(
+    auth: &Arc<Auth>,
+    sid: &str,
+    generation: i64,
+    claimed: Option<(&str, &str)>,
+    now: i64,
+) -> Result<Identity, AuthRefusal> {
     if auth.is_ended(sid) {
         return Err(AuthRefusal::SessionEnded);
     }
@@ -211,7 +218,7 @@ fn session_identity(auth: &Arc<Auth>, sid: &str, claimed: Option<(&str, &str)>, 
         // A package session never proves a second factor, whatever its row holds (as the hub and `session_user` do).
         mfa: row.mfa && kind != SessionKind::Package,
         scopes: None,
-        binding: Binding::Session(sid.to_string()),
+        binding: Binding::Session { id: sid.to_string(), generation },
         expires_at,
         mark,
         user_tag: row.user_tag.filter(|_| kind != SessionKind::Impersonation),
@@ -237,7 +244,7 @@ impl Authenticator for AuthAuthenticator {
             },
             other => other,
         }?;
-        session_identity(auth, &claims.sid, Some((&claims.sub, &claims.knd)), now)
+        session_identity(auth, &claims.sid, claims.generation, Some((&claims.sub, &claims.knd)), now)
     }
 
     /// The recheck of a connection (spec 2d 8.2 step 6): the row of its binding, read as `authenticate` reads it after the
@@ -247,7 +254,7 @@ impl Authenticator for AuthAuthenticator {
     fn recheck(&self, binding: &Binding) -> Result<Identity, AuthRefusal> {
         let auth = &self.0;
         match binding {
-            Binding::Session(sid) => session_identity(auth, sid, None, auth.timer.now_ms()),
+            Binding::Session { id, generation } => session_identity(auth, id, *generation, None, auth.timer.now_ms()),
             Binding::ApiToken(id) => auth.api_token_recheck(id),
         }
     }
@@ -269,9 +276,11 @@ impl Authenticator for AuthAuthenticator {
 
     /// The `token` frame (spec 9.2, D11): a new access token for a live session of kind `user` or `package`. It is signed on the
     /// writer, in the transaction that raises `tokens_until` (spec 9.4), so an end of the session that commits first
-    /// refuses it, and one that commits after it sees the new `exp`. No refresh token rotates.
+    /// refuses it, and one that commits after it sees the new `exp`. No refresh token rotates. The token has the
+    /// generation of the binding, never the one of the row, so a socket that proved one pair proves no later one (G114).
     fn access_token(&self, binding: &Binding) -> Result<(String, i64), AuthRefusal> {
-        let Binding::Session(sid) = binding else { return Err(AuthRefusal::InvalidToken) };
+        let Binding::Session { id: sid, generation } = binding else { return Err(AuthRefusal::InvalidToken) };
+        let generation = *generation;
         let auth = self.0.clone();
         if auth.is_ended(sid) {
             return Err(AuthRefusal::SessionEnded);
@@ -298,7 +307,7 @@ impl Authenticator for AuthAuthenticator {
                         return Ok((Err(AuthRefusal::InvalidToken), Vec::new()));
                     }
                 };
-                let (token, expires_at) = service.access_token_within(&row.user, &id, kind, now, row.expires_at);
+                let (token, expires_at) = service.access_token_within(&row.user, &id, kind, generation, now, row.expires_at);
                 tx.execute("UPDATE _sessions SET tokens_until = max(tokens_until, ?1) WHERE id = ?2", rusqlite::params![expires_at, id])?;
                 Ok((Ok((token, expires_at)), Vec::new()))
             })

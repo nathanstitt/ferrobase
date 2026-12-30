@@ -49,6 +49,7 @@ async fn access_token_claims() {
         aud: aud.to_string(),
         sub: user.id.clone(),
         sid: signed.session.clone(),
+        generation: 0,
         knd: "user".to_string(),
         iat: now,
         exp,
@@ -230,6 +231,39 @@ async fn hello_for_a_disabled_user() {
     assert_eq!(open.close_before_pong().await, Some(4003), "the open socket closes");
     let (client, answer) = auth.socket(&signed.access_token).await;
     assert_refused(client, &answer, "session_ended", 4003).await;
+}
+
+/// The `gen` claim of `access`, read from its middle part.
+fn generation_of(access: &str) -> Option<i64> {
+    let claims = access.split('.').nth(1).expect("the claims part");
+    let claims: Value = serde_json::from_slice(&BASE64URL_NOPAD.decode(claims.as_bytes()).expect("b64")).expect("json");
+    claims["gen"].as_i64()
+}
+
+/// G114 (spec 4.1, test 23): the token of a `token` frame has the generation of the token that bound the socket, never
+/// the generation of the row, so a socket that proved only one pair cannot prove a later one.
+#[tokio::test]
+async fn token_frame_keeps_socket_generation() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let first = auth.http().post("/api/auth/refresh", &json!({"refreshToken": signed.refresh_token})).await;
+    assert_eq!(first.status, 200, "{first:?}");
+    let access = first.json()["accessToken"].as_str().expect("accessToken").to_string();
+    let (mut client, answer) = auth.socket(&access).await;
+    assert_ready(&answer, &user.id);
+    let second = auth.http().post("/api/auth/refresh", &json!({"refreshToken": first.json()["refreshToken"]})).await;
+    assert_eq!(second.status, 200, "{second:?}");
+    let session = signed.session.clone();
+    let generation: i64 = auth
+        .database()
+        .auth_read(move |conn| conn.query_row("SELECT generation FROM _sessions WHERE id = ?1", [session], |row| row.get(0)))
+        .expect("the session row");
+    assert_eq!(generation, 2);
+    client.send(json!({"t": "token", "id": "t1"})).await;
+    let answer = client.next().await;
+    assert_eq!((answer["t"].as_str(), answer["id"].as_str()), (Some("token"), Some("t1")), "{answer}");
+    assert_eq!(generation_of(answer["token"].as_str().expect("a token")), Some(1));
 }
 
 /// Spec 9.2 (D11): the `token` frame gives a new access token of the session, which passes `GET /me`. It does not

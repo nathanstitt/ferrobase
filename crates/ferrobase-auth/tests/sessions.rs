@@ -402,6 +402,61 @@ fn signed_token(auth: &TestAuth, header: &Value, claims: &Value) -> String {
     format!("{input}.{}", BASE64URL_NOPAD.encode(&signature))
 }
 
+/// The `gen` claim of `access`, read from its middle part.
+fn generation_of(access: &str) -> Option<i64> {
+    let claims = access.split('.').nth(1).expect("the claims part");
+    let claims: Value = serde_json::from_slice(&BASE64URL_NOPAD.decode(claims.as_bytes()).expect("b64")).expect("json");
+    claims["gen"].as_i64()
+}
+
+/// G114 (spec test 26): a token that the server's keys signed with the claims of a good token but no `gen` is
+/// `invalid_token`, over HTTP and on the socket. So is a `gen` below 0. The positive control is `gen` 0.
+#[tokio::test]
+async fn access_token_without_gen_refused() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let now = auth.clock().now_ms() / 1000;
+    let header = json!({"alg": "EdDSA", "typ": "at+jwt", "kid": auth.auth().keys().signer_kid()});
+    let without = json!({
+        "iss": TEST_PUBLIC_URL,
+        "aud": auth.database().database_id().expect("the id").to_string(),
+        "sub": user.id,
+        "sid": signed.session,
+        "knd": "user",
+        "iat": now,
+        "exp": now + 600,
+    });
+    let token = signed_token(&auth, &header, &without);
+    let reply = whoami(&auth, &token).await;
+    assert_eq!(reply.status, 401, "no gen: {reply:?}");
+    assert_eq!(code(&reply), "invalid_token");
+    let (mut client, answer) = auth.socket(&token).await;
+    assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some("invalid_token")), "{answer}");
+    assert_eq!(client.close_code().await, Some(4002));
+    let mut claims = without;
+    claims["gen"] = json!(-1);
+    let reply = whoami(&auth, &signed_token(&auth, &header, &claims)).await;
+    assert_eq!(reply.status, 401, "gen -1: {reply:?}");
+    assert_eq!(code(&reply), "invalid_token");
+    claims["gen"] = json!(0);
+    let reply = whoami(&auth, &signed_token(&auth, &header, &claims)).await;
+    assert_eq!(reply.status, 200, "gen 0: {reply:?}");
+}
+
+/// G114 (spec 4.1): the access token of a sign-in has the generation 0, and the one of a rotation has the new one.
+#[tokio::test]
+async fn access_tokens_carry_the_pair_generation() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    assert_eq!(generation_of(&signed.access_token), Some(0));
+    let reply = refresh(&auth, &signed.refresh_token).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let access = reply.json()["accessToken"].as_str().expect("accessToken").to_string();
+    assert_eq!(generation_of(&access), Some(1));
+}
+
 /// Spec 7.1 and spec 28 `access_token_claims` (the HTTP part): each token that another server, another algorithm or a
 /// change made is `invalid_token`, and a past `exp` is `token_expired`. The positive control is a right token.
 #[tokio::test]
@@ -422,6 +477,7 @@ async fn access_token_claims() {
         aud: aud.to_string(),
         sub: user.id.clone(),
         sid: signed.session.clone(),
+        generation: 0,
         knd: "user".to_string(),
         iat: now,
         exp,
@@ -529,6 +585,7 @@ async fn unknown_kid_reloads_keys() {
         aud: database_id,
         sub: user.id.clone(),
         sid: signed.session.clone(),
+        generation: 0,
         knd: "user".to_string(),
         iat: now,
         exp: now + 600,
@@ -715,6 +772,7 @@ fn access_of_kind(auth: &TestAuth, user: &str, session: &str, kind: &str) -> Str
         aud: auth.database().database_id().expect("the id").to_string(),
         sub: user.to_string(),
         sid: session.to_string(),
+        generation: 0,
         knd: kind.to_string(),
         iat: now,
         exp: now + 600,
@@ -732,9 +790,9 @@ async fn a_session_row_of_an_unknown_kind_is_refused() {
     let authenticator = AuthAuthenticator::new(auth.auth().clone());
     // The positive control: a row of kind `user`, written the same way, gives an identity.
     let good = write_session(&auth, &user.id, "user", None, None);
-    assert!(authenticator.recheck(&Binding::Session(good)).is_ok(), "a row of kind user");
+    assert!(authenticator.recheck(&Binding::Session { id: good, generation: 0 }).is_ok(), "a row of kind user");
     let bogus = write_session(&auth, &user.id, "bogus", None, None);
-    let rechecked = authenticator.recheck(&Binding::Session(bogus.clone())).map(|identity| identity.kind);
+    let rechecked = authenticator.recheck(&Binding::Session { id: bogus.clone(), generation: 0 }).map(|identity| identity.kind);
     assert_eq!(rechecked, Err(AuthRefusal::InvalidToken), "the recheck of a row of an unknown kind");
     let token = access_of_kind(&auth, &user.id, &bogus, "bogus");
     let authenticated = authenticator.authenticate(&token).map(|identity| identity.kind);
@@ -753,7 +811,8 @@ fn assert_package_identity(auth: &TestAuth, user: &str, session: &str) {
         package: Some("demo".to_string()),
         reason: Some("demo visit".to_string()),
     };
-    let rechecked = authenticator.recheck(&Binding::Session(session.to_string())).expect("the recheck of a package row");
+    let rechecked =
+        authenticator.recheck(&Binding::Session { id: session.to_string(), generation: 0 }).expect("the recheck of a package row");
     assert_eq!((rechecked.kind, rechecked.mfa), (SessionKind::Package, false));
     assert_eq!(rechecked.user.session, wanted, "the recheck");
     assert_eq!(rechecked.user.id.as_str(), user);
@@ -783,7 +842,8 @@ async fn a_package_row_gives_the_kind_package() {
             Ok::<(), WriteError>(())
         })
         .expect("the mfa mark");
-    let rechecked = AuthAuthenticator::new(auth.auth().clone()).recheck(&Binding::Session(session)).expect("the recheck");
+    let rechecked =
+        AuthAuthenticator::new(auth.auth().clone()).recheck(&Binding::Session { id: session, generation: 0 }).expect("the recheck");
     assert_eq!((rechecked.mfa, rechecked.user.session.mfa), (false, false), "a package row with mfa_at");
 }
 

@@ -272,7 +272,9 @@ impl Authenticator for TestAuthenticator {
         }
         let (scopes, binding) = match kind {
             SessionKind::ApiToken => (Some(token_scopes), Binding::ApiToken(token.to_string())),
-            SessionKind::User | SessionKind::Impersonation | SessionKind::Package => (None, Binding::Session(token.to_string())),
+            SessionKind::User | SessionKind::Impersonation | SessionKind::Package => {
+                (None, Binding::Session { id: token.to_string(), generation: 0 })
+            }
         };
         let (package, reason) = package.map_or((None, None), |(package, reason)| (Some(package.to_string()), Some(reason.to_string())));
         // The sync tests have no auth guard, so a test identity carries no commit mark (a marked write needs the guard),
@@ -289,7 +291,7 @@ impl Authenticator for TestAuthenticator {
     /// The binding of a test token is the token text, so its row is the state of that text.
     fn recheck(&self, binding: &Binding) -> Result<Identity, AuthRefusal> {
         match binding {
-            Binding::Session(token) | Binding::ApiToken(token) => self.authenticate(token),
+            Binding::Session { id: token, .. } | Binding::ApiToken(token) => self.authenticate(token),
         }
     }
 
@@ -300,7 +302,7 @@ impl Authenticator for TestAuthenticator {
     fn access_token(&self, binding: &Binding) -> Result<(String, i64), AuthRefusal> {
         let mut state = self.state();
         let id = match binding {
-            Binding::Session(id) | Binding::ApiToken(id) => id,
+            Binding::Session { id, .. } | Binding::ApiToken(id) => id,
         };
         if let Some(refusal) = state.refusals.get(id) {
             return Err(refusal.clone());

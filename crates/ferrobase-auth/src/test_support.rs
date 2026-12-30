@@ -953,7 +953,7 @@ impl TestAuth {
         let now = self.clock.now_ms();
         let session = data_encoding::BASE64URL_NOPAD.encode(&crate::random::bytes::<16>().expect("random bytes"));
         let (access_token, expires_at) =
-            self.auth.access_token_of(&target.id, &session, ferrobase_sync::auth::SessionKind::Impersonation, now);
+            self.auth.access_token_of(&target.id, &session, ferrobase_sync::auth::SessionKind::Impersonation, 0, now);
         let (id, user, by) = (session.clone(), target.id.clone(), actor.id.clone());
         let database = self.database.clone();
         ferrobase_spawn::spawn_blocking(move || {

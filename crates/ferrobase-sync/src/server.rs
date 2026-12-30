@@ -621,7 +621,7 @@ impl Index {
     fn insert(&mut self, id: u64, feed: Feed) {
         if let Some((user, binding)) = &feed.holder {
             match binding {
-                Binding::Session(session) => {
+                Binding::Session { id: session, .. } => {
                     self.by_session.entry(session.clone()).or_default().insert(id);
                 }
                 Binding::ApiToken(token) => {
@@ -639,7 +639,7 @@ impl Index {
         feed.dropped.store(true, Ordering::SeqCst);
         if let Some((user, binding)) = &feed.holder {
             match binding {
-                Binding::Session(session) => unlink(&mut self.by_session, session, id),
+                Binding::Session { id: session, .. } => unlink(&mut self.by_session, session, id),
                 Binding::ApiToken(token) => unlink(&mut self.by_token, token, id),
             }
             unlink(&mut self.by_user, user, id);
@@ -4199,7 +4199,7 @@ impl Connection {
     /// 4003.
     async fn token(&mut self, id: String) -> Vec<ServerMessage> {
         let binding = match self.session.as_ref().map(|session| (session.kind, &session.binding)) {
-            Some((SessionKind::User | SessionKind::Package, binding @ Binding::Session(_))) => binding.clone(),
+            Some((SessionKind::User | SessionKind::Package, binding @ Binding::Session { .. })) => binding.clone(),
             _ => {
                 let message = "this connection cannot get a new access token: only a signed-in session can";
                 tracing::debug!(code = "not_allowed", "refused");
