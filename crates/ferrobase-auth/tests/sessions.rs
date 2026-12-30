@@ -19,7 +19,10 @@ use ferrobase_auth::{
     token::{AccessClaims, sign_access},
 };
 use ferrobase_data::{Clock as _, SessionKindValue, SessionValues, WriteError, replace_database_id};
-use ferrobase_sync::auth::{AuthRefusal, Authenticator as _, Binding, SessionKind};
+use ferrobase_sync::{
+    auth::{AuthRefusal, Authenticator as _, Binding, Identity, SessionKind},
+    test_support::HANG_GUARD,
+};
 use hmac::{Hmac, Mac as _};
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -221,7 +224,6 @@ async fn grace_replays_per_channel() {
         assert_eq!(tab.status, 200, "{tab:?}");
         assert_eq!(cookie_value(tab).as_deref(), Some(cookie_b.as_str()), "the same pair: {tab:?}");
         assert_eq!(tab.json()["accessToken"], tab_1.json()["accessToken"]);
-        assert_eq!(whoami(&auth, tab.json()["accessToken"].as_str().expect("accessToken")).await.status, 200);
     }
     // Replays 3 to 5 of the cookie work too; the sixth gets a new pair.
     for _ in 3..=5 {
@@ -231,6 +233,10 @@ async fn grace_replays_per_channel() {
     let sixth = with_cookie(&cookie_a).post(REFRESH, &json!({})).await;
     assert_eq!(sixth.status, 200, "{sixth:?}");
     assert_ne!(cookie_value(&sixth).expect("a cookie"), cookie_b, "a new pair");
+    // The access token of B works, and its use confirms B (G114 R4): it comes after the replays, because from then on
+    // cookie A is a late copy.
+    assert_eq!(whoami(&auth, &access_of(&tab_1)).await.status, 200);
+    assert_superseded(&with_cookie(&cookie_a).post(REFRESH, &json!({})).await);
     // The body channel: one replay works; the second makes a new pair.
     let native = auth.sign_in(&user).await;
     let b = refresh_token_of(&refresh(&auth, &native.refresh_token).await);
@@ -1327,6 +1333,199 @@ async fn parallel_anchor_uses_one_reissue() {
     let (one, two) = tokio::join!(refresh(&auth, &signed.refresh_token), refresh(&auth, &signed.refresh_token));
     assert_eq!(refresh_token_of(&one), refresh_token_of(&two));
     assert_eq!(events_of(&auth, "session.reissue").len(), 1);
+}
+
+/// What a data route does with `access`: `AuthAuthenticator::authenticate`.
+fn data_route(auth: &TestAuth, access: &str) -> Result<Identity, AuthRefusal> {
+    AuthAuthenticator::new(auth.auth().clone()).authenticate(access)
+}
+
+/// Waits until one more confirmation write was attempted.
+async fn attempted(attempts: &mut tokio::sync::watch::Receiver<u64>) {
+    tokio::time::timeout(HANG_GUARD, attempts.changed()).await.expect("a confirmation write is attempted").expect("the service runs");
+}
+
+/// The `anchor_generation` of a session row: null once a candidate is confirmed.
+fn anchor_of(auth: &TestAuth, session: &str) -> Option<i64> {
+    let session = session.to_string();
+    auth.database()
+        .auth_read(move |conn| conn.query_row("SELECT anchor_generation FROM _sessions WHERE id = ?1", [session], |row| row.get(0)))
+        .expect("the session row")
+}
+
+/// The binding of a socket that the access token `access` of `session` opened.
+fn binding_of(session: &str, access: &str) -> Binding {
+    Binding::Session { id: session.to_string(), generation: generation_of(access).expect("gen") }
+}
+
+/// A rotation whose answer is lost and a reissue after it: the candidates B and C, as (refresh, access).
+async fn two_candidates(auth: &TestAuth, anchor: &str) -> [(String, String); 2] {
+    let first = refresh(auth, anchor).await;
+    let b = (refresh_token_of(&first), access_of(&first));
+    let second = after(auth, 61, anchor).await;
+    [b, (refresh_token_of(&second), access_of(&second))]
+}
+
+/// Each path of an access token refuses `access` of `session` as `invalid_token`.
+async fn assert_access_refused(auth: &TestAuth, session: &str, access: &str) {
+    assert_eq!(data_route(auth, access).map(|identity| identity.binding), Err(AuthRefusal::InvalidToken), "a data route");
+    let recheck = AuthAuthenticator::new(auth.auth().clone()).recheck(&binding_of(session, access));
+    assert_eq!(recheck.map(|identity| identity.binding), Err(AuthRefusal::InvalidToken), "a socket recheck");
+    let (mut socket, answer) = auth.socket(access).await;
+    assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some("invalid_token")), "a socket bind: {answer}");
+    assert_eq!(socket.close_code().await, Some(4002));
+    let reply = whoami(auth, access).await;
+    assert_eq!((reply.status, code(&reply).as_str()), (401, "invalid_token"), "bearer: {reply:?}");
+}
+
+/// G114 test 4: the first candidate that is used wins, whichever it is.
+#[tokio::test]
+async fn first_confirmed_wins() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let mut attempts = auth.auth().confirmation_attempts_for_tests();
+    for winner in [0, 1] {
+        let signed = auth.sign_in(&user).await;
+        let candidates = two_candidates(&auth, &signed.refresh_token).await;
+        let (won, lost) = (&candidates[winner], &candidates[1 - winner]);
+        assert!(data_route(&auth, &won.1).is_ok(), "the winner's access token works");
+        attempted(&mut attempts).await;
+        let refused = whoami(&auth, &lost.1).await;
+        assert_eq!((refused.status, code(&refused).as_str()), (401, "invalid_token"), "{refused:?}");
+        assert_eq!(data_route(&auth, &lost.1).map(|identity| identity.binding), Err(AuthRefusal::InvalidToken));
+        assert_reuse(&refresh(&auth, &lost.0).await);
+        assert_eq!(reuse_causes(&auth).last(), Some(&(signed.session.clone(), "dead_pair".to_string())));
+    }
+}
+
+/// G114 test 6: a use of a candidate's access token confirms it, on each path.
+#[tokio::test]
+async fn access_use_confirms() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let mut attempts = auth.auth().confirmation_attempts_for_tests();
+    for path in ["a data route", "a socket bind", "bearer"] {
+        let signed = auth.sign_in(&user).await;
+        let access = access_of(&refresh(&auth, &signed.refresh_token).await);
+        assert_eq!(anchor_of(&auth, &signed.session), Some(0), "{path}");
+        match path {
+            "a data route" => assert!(data_route(&auth, &access).is_ok()),
+            "a socket bind" => assert_eq!(auth.socket(&access).await.1["t"], "ready"),
+            _ => assert_eq!(whoami(&auth, &access).await.status, 200),
+        }
+        attempted(&mut attempts).await;
+        assert_eq!(anchor_of(&auth, &signed.session), None, "{path}");
+        assert_superseded(&refresh(&auth, &signed.refresh_token).await);
+        assert_eq!(whoami(&auth, &access).await.status, 200, "the session lives: {path}");
+        assert_reuse(&after(&auth, 60, &signed.refresh_token).await);
+        assert_eq!(reuse_causes(&auth).last(), Some(&(signed.session.clone(), "after_confirm".to_string())), "{path}");
+    }
+}
+
+/// G114 test 7: the access token of a dead pair is refused on each path.
+#[tokio::test]
+async fn dead_pair_access_refused() {
+    let (auth, _, signed) = started(SettingsPatch::default()).await;
+    let mut attempts = auth.auth().confirmation_attempts_for_tests();
+    let [b, c] = two_candidates(&auth, &signed.refresh_token).await;
+    assert!(data_route(&auth, &b.1).is_ok());
+    attempted(&mut attempts).await;
+    assert_access_refused(&auth, &signed.session, &c.1).await;
+    assert_eq!(auth.socket(&b.1).await.1["t"], "ready", "the positive control");
+    assert_eq!(whoami(&auth, &b.1).await.status, 200, "the positive control");
+}
+
+/// G114 test 10 (R3): the access token of the anchor's pair confirms nothing, so the anchor stays open.
+#[tokio::test]
+async fn old_access_token_confirms_nothing() {
+    let (auth, _, signed) = started(SettingsPatch::default()).await;
+    refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
+    assert_eq!(whoami(&auth, &signed.access_token).await.status, 200);
+    assert!(data_route(&auth, &signed.access_token).is_ok());
+    refresh_token_of(&after(&auth, 61, &signed.refresh_token).await);
+    assert_eq!(generations_of_row(&auth, &signed.session), (2, 2, Some(1)), "a reissue: the anchor is open");
+}
+
+/// G114 test 18 (4.4, 11): a restart keeps the state: the late window, the dead pairs, and the open candidates that
+/// `bearer` knows.
+#[tokio::test]
+async fn restart_keeps_state() {
+    let (auth, user, signed) = started(SettingsPatch::default()).await;
+    let mut attempts = auth.auth().confirmation_attempts_for_tests();
+    let [b, c] = two_candidates(&auth, &signed.refresh_token).await;
+    assert!(data_route(&auth, &b.1).is_ok());
+    attempted(&mut attempts).await;
+    drop(attempts);
+    assert_superseded(&refresh(&auth, &signed.refresh_token).await);
+    let open = auth.sign_in(&user).await;
+    let open_access = access_of(&refresh(&auth, &open.refresh_token).await);
+    let auth = auth.restart().await;
+    assert_superseded(&refresh(&auth, &signed.refresh_token).await);
+    assert_access_refused(&auth, &signed.session, &c.1).await;
+    let mut attempts = auth.auth().confirmation_attempts_for_tests();
+    assert_eq!(anchor_of(&auth, &open.session), Some(0));
+    assert_eq!(whoami(&auth, &open_access).await.status, 200);
+    attempted(&mut attempts).await;
+    assert_eq!(anchor_of(&auth, &open.session), None, "bearer knows the candidates after a restart");
+}
+
+/// G114 test 19 (R4): while the confirmation write is held, a refresh reads the pending confirmation first.
+#[tokio::test]
+async fn pending_confirmation_counts() {
+    let (auth, _, signed) = started(SettingsPatch::default()).await;
+    let mut attempts = auth.auth().confirmation_attempts_for_tests();
+    let access = access_of(&refresh(&auth, &signed.refresh_token).await);
+    let (reached, release) = auth.auth().hold_confirmation();
+    assert_eq!(whoami(&auth, &access).await.status, 200, "the answer does not wait for the write");
+    ferrobase_spawn::spawn_blocking(move || reached.recv_timeout(HANG_GUARD)).await.expect("the wait ends").expect("the write is held");
+    assert_eq!(anchor_of(&auth, &signed.session), Some(0), "nothing is written yet");
+    assert_superseded(&refresh(&auth, &signed.refresh_token).await);
+    assert_eq!(anchor_of(&auth, &signed.session), None);
+    release.send(()).expect("the write waits");
+    attempted(&mut attempts).await;
+}
+
+/// G114 test 19a (M7): a write that fails leaves no pending entry, and the next use confirms.
+#[tokio::test]
+async fn failed_confirmation_write_retries() {
+    let (auth, _, signed) = started(SettingsPatch::default()).await;
+    let mut attempts = auth.auth().confirmation_attempts_for_tests();
+    let access = access_of(&refresh(&auth, &signed.refresh_token).await);
+    auth.auth().fail_next_confirmation();
+    assert_eq!(whoami(&auth, &access).await.status, 200);
+    attempted(&mut attempts).await;
+    assert_eq!(anchor_of(&auth, &signed.session), Some(0), "the write failed");
+    assert_eq!(whoami(&auth, &access).await.status, 200);
+    attempted(&mut attempts).await;
+    assert_eq!(anchor_of(&auth, &signed.session), None, "the next use confirms");
+}
+
+/// The columns of a session row that a confirmation writes.
+fn confirmation_of(auth: &TestAuth, session: &str) -> (i64, Vec<u8>, Option<i64>, Option<i64>, Option<i64>) {
+    let session = session.to_string();
+    auth.database()
+        .auth_read(move |conn| {
+            conn.query_row(
+                "SELECT generation, refresh_hash, anchor_generation, late1_until, late2_until FROM _sessions WHERE id = ?1",
+                [session],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+        })
+        .expect("the session row")
+}
+
+/// G114 test 20: the loser's use after the winner's confirmation changes nothing.
+#[tokio::test]
+async fn confirmation_after_loss_ignored() {
+    let (auth, _, signed) = started(SettingsPatch::default()).await;
+    let mut attempts = auth.auth().confirmation_attempts_for_tests();
+    let [b, c] = two_candidates(&auth, &signed.refresh_token).await;
+    assert!(data_route(&auth, &b.1).is_ok());
+    attempted(&mut attempts).await;
+    let confirmed = confirmation_of(&auth, &signed.session);
+    assert_eq!(data_route(&auth, &c.1).map(|identity| identity.binding), Err(AuthRefusal::InvalidToken));
+    assert_eq!(confirmation_of(&auth, &signed.session), confirmed);
+    assert_eq!(count(&auth, "SELECT count(*) FROM _session_dead_pairs WHERE session = ?1 AND low = 2 AND high = 2", &signed.session), 1);
 }
 
 /// G114 test 29: a sign-out with the refresh token of any candidate, live or dead, or of the anchor ends the session.

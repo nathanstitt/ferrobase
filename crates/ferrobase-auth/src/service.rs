@@ -3,7 +3,7 @@
 //! ended-session set from `_sessions` (spec 9.4) before the server listens. It starts the three timers of a session
 //! (spec 8, 10): the trim, the write of `last_used_at`, and the reload of the keys.
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     fmt,
     net::IpAddr,
     path::PathBuf,
@@ -26,6 +26,7 @@ use crate::{
     AuthError, AuthResult,
     config_secrets::Secrets,
     events::{EventFields, Source, record_in},
+    generations::GenerationMap,
     keys::SigningKeys,
     mail::{Mail, MailDraft, MailKind, Mailer},
     password::Hasher,
@@ -401,6 +402,20 @@ pub struct Auth {
     /// The count of the ends of sessions (`after_end`), for a test that waits for an end that it cannot hold.
     #[cfg(feature = "test-support")]
     pub(crate) session_ends: tokio::sync::watch::Sender<u64>,
+    /// The candidates and the dead generations that [`Auth::bearer`] checks (G114 4.4): it reads no session row.
+    pub(crate) generations: Mutex<GenerationMap>,
+    /// The confirmations of a candidate that were asked for and whose write did not end yet (G114 R4), as (session,
+    /// generation).
+    pub(crate) pending_confirmations: Mutex<HashSet<(String, i64)>>,
+    /// The held step of the tests before the next confirmation write.
+    #[cfg(feature = "test-support")]
+    confirmation_hold: Mutex<Option<HeldStep>>,
+    /// Set by a test: the next confirmation write fails.
+    #[cfg(feature = "test-support")]
+    confirmation_failure: std::sync::atomic::AtomicBool,
+    /// The count of the attempts of a confirmation write.
+    #[cfg(feature = "test-support")]
+    pub(crate) confirmation_attempts: tokio::sync::watch::Sender<u64>,
 }
 
 impl Drop for Auth {
@@ -600,13 +615,57 @@ impl Auth {
             user_change_failure: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "test-support")]
             session_ends: tokio::sync::watch::Sender::new(0),
+            generations: Mutex::default(),
+            pending_confirmations: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            confirmation_hold: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            confirmation_failure: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "test-support")]
+            confirmation_attempts: tokio::sync::watch::Sender::new(0),
         });
         // The reader of a user of the record audit log has the one rule of the reader of the auth event log.
         auth.db.attach_audit_reader(crate::events_read::audit_reader_check(auth.settings.clone()));
         crate::mail_queue::MailQueue::start_workers(&auth.outbox, &Arc::downgrade(&auth))?;
         auth.fill_ended_set()?;
+        auth.fill_generations()?;
         auth.start_timers()?;
         Ok(auth)
+    }
+
+    /// Holds the next confirmation write (G114 R4) before its write. The first value says that the write reached that
+    /// step; a send on the second releases it.
+    #[cfg(feature = "test-support")]
+    pub fn hold_confirmation(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        *self.confirmation_hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(HeldStep { reached, release });
+        (reached_rx, release_tx)
+    }
+
+    /// The next confirmation write fails, as a failure of the database would.
+    #[cfg(feature = "test-support")]
+    pub fn fail_next_confirmation(&self) {
+        self.confirmation_failure.store(true, Ordering::SeqCst);
+    }
+
+    /// A watch that moves after each attempt of a confirmation write.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn confirmation_attempts_for_tests(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.confirmation_attempts.subscribe()
+    }
+
+    /// The held step of the confirmation write, once.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn take_confirmation_hold(&self) -> Option<HeldStep> {
+        self.confirmation_hold.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// True once after [`Auth::fail_next_confirmation`].
+    #[cfg(feature = "test-support")]
+    pub(crate) fn take_confirmation_failure(&self) -> bool {
+        self.confirmation_failure.swap(false, Ordering::SeqCst)
     }
 
     /// A watch that moves after each commit that ended sessions, once their ids are in the ended-session set (a test

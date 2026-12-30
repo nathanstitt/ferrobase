@@ -12,7 +12,7 @@ use rusqlite::{OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use subtle::ConstantTimeEq as _;
 
 use zeroize::{Zeroize as _, Zeroizing};
@@ -20,7 +20,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 use crate::{
     AuthError, AuthResult,
     events::{EventFields, Source, record_in},
-    generations::{self, Anchor, Generations, LateSlot, Step, Windows},
+    generations::{self, Anchor, Change, Generations, LateSlot, Step, Windows},
     http::address::{limit_key, stored},
     mfa, names, package_sessions,
     password::{QueueKeys, Verified},
@@ -507,7 +507,7 @@ fn generation_secret(family: &[u8], generation: i64) -> AuthResult<Zeroizing<Str
 
 /// The refresh token of `session` and its `generation`, from the session's family key: the text and its hash. The text
 /// is `fb_rt_<session>.<generation>.<the secret of the generation>`.
-fn new_refresh(family: &[u8], session: &str, generation: i64) -> AuthResult<(Zeroizing<String>, [u8; 32])> {
+pub(crate) fn new_refresh(family: &[u8], session: &str, generation: i64) -> AuthResult<(Zeroizing<String>, [u8; 32])> {
     let secret = generation_secret(family, generation)?;
     let mut token = Zeroizing::new(String::with_capacity(REFRESH_TOKEN_BYTES));
     token.push_str(&format!("{REFRESH_PREFIX}{session}.{generation}."));
@@ -537,7 +537,7 @@ fn named_in(token: &str) -> Option<(&str, i64, &str)> {
 }
 
 /// The table of the sessions: the associated data of a sealed grace pair, with the session id.
-const SESSIONS: &str = "_sessions";
+pub(crate) const SESSIONS: &str = "_sessions";
 
 /// The pair of tokens of the latest rotation or reissue of a session, kept sealed for the grace time (review 9,
 /// item 2).
@@ -745,6 +745,13 @@ impl Auth {
         }
         let ids: Vec<String> = ended.iter().map(|session| session.id.clone()).collect();
         self.ended.add(ended.into_iter().map(|session| (session.id, session.forget_after)), self.timer.now_ms());
+        {
+            let mut map = self.generation_map();
+            for id in &ids {
+                map.forget(id);
+            }
+        }
+        self.pending_confirmations.lock().unwrap_or_else(PoisonError::into_inner).retain(|(id, _)| !ids.contains(id));
         self.sockets.end_sessions(&ids);
         #[cfg(feature = "test-support")]
         self.session_ends.send_modify(|count| *count += 1);
@@ -846,6 +853,7 @@ impl Auth {
         if self.is_ended(&claims.sid) {
             return Err(refusal(&AuthRefusal::SessionEnded));
         }
+        self.check_generation(&claims.sid, claims.generation, None).map_err(|error| refusal(&error))?;
         // The kind of a session never changes, so the token carries it and no row of the session is read (spec 7.1, 9.4).
         // An unknown kind is refused (fail closed); `verify_access` refuses it first.
         let kind = SessionKind::parse(&claims.knd).ok_or_else(|| refusal(&AuthRefusal::InvalidToken))?;
@@ -1069,6 +1077,9 @@ impl Auth {
         let idle_ms = i64::from(self.settings.session_idle_days) * day_ms;
         let grace_ms = i64::from(self.settings.refresh_grace_seconds) * 1000;
         let windows = Windows { grace_ms, previous_max_ms: i64::from(self.settings.refresh_previous_max_seconds) * 1000 };
+        // What the transaction changed of the generations, for after its commit.
+        let changes = Arc::new(Mutex::new(Vec::new()));
+        let changed = changes.clone();
         let (_, outcome) = self
             .db
             .system_write(Vec::new(), move |tx| -> Result<Refreshed, WriteError> {
@@ -1078,6 +1089,16 @@ impl Auth {
                 let master = auth.master();
                 // A grace pair past its time is no longer kept (review 9, item 2).
                 tx.execute("UPDATE _sessions SET grace_pair = NULL WHERE grace_pair IS NOT NULL AND prev_until <= ?1", [now])?;
+                let note = |change| changed.lock().unwrap_or_else(PoisonError::into_inner).push(change);
+                // A pending confirmation counts at once (G114 R4), before the row is read.
+                for k in auth.pending_confirmations_of(&id) {
+                    if let Some(confirmed) = auth.confirm_candidate_in(tx, &id, k, now, &source)? {
+                        note(confirmed.change);
+                        if !confirmed.ended.is_empty() {
+                            return Ok(Refreshed::Refused { refused: invalid_refresh().into(), ended: confirmed.ended });
+                        }
+                    }
+                }
                 let Some(row) = refresh_row(tx, &id, &hash)? else { return refused(invalid_refresh()) };
                 let RefreshRow {
                     user: user_id,
@@ -1239,14 +1260,16 @@ impl Auth {
                         )?;
                         let reissues = state.reissues.saturating_add(1);
                         event("session.reissue", json!({"session": id, "generation": next, "reissues": reissues, "cause": cause}))?;
+                        let low = state.anchor.as_ref().map(|anchor| anchor.low);
+                        note(Change { session: id.clone(), high: next, low, dead: Vec::new(), until: now });
                         answer(&minted.pair, user, session)
                     }
                     Step::Rotate | Step::ConfirmAndRotate => {
                         if matches!(step, Step::ConfirmAndRotate) {
-                            let (_, hash) = new_refresh(&family, &id, presented).map_err(sealing)?;
-                            let Some(confirmed) = auth.confirm_in(tx, &id, presented, &hash, now, &source)? else {
+                            let Some(confirmed) = auth.confirm_candidate_in(tx, &id, presented, now, &source)? else {
                                 return Err(WriteError::Storage("a candidate of the session was not confirmed".into()));
                             };
+                            note(confirmed.change);
                             if !confirmed.ended.is_empty() {
                                 return Ok(Refreshed::Refused { refused: invalid_refresh().into(), ended: confirmed.ended });
                             }
@@ -1269,11 +1292,16 @@ impl Auth {
                                 next
                             ],
                         )?;
+                        note(Change { session: id.clone(), high: next, low: Some(next), dead: Vec::new(), until: now });
                         answer(&minted.pair, user, session)
                     }
                 }
             })
             .map_err(storage)?;
+        let changes = std::mem::take(&mut *changes.lock().unwrap_or_else(PoisonError::into_inner));
+        for change in changes {
+            self.after_change(change);
+        }
         match outcome {
             Refreshed::Refused { refused, ended } => {
                 self.after_end(ended);

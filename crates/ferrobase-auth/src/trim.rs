@@ -244,6 +244,7 @@ impl Auth {
                 Ok((report, ended))
             })
             .map_err(storage)?;
+        self.generation_map().drop_expired(now);
         self.after_end(ended);
         report.keys_deleted = self.keys.remove_retired(&self.db)?;
         Ok(report)

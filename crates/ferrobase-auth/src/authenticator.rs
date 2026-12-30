@@ -9,6 +9,7 @@ use serde_json::json;
 
 use crate::{
     events::{EventFields, Source, record_in},
+    generations::GenerationState,
     service::{Actor, Auth},
     sessions::{Ended, Which},
     token::verify_access,
@@ -51,37 +52,50 @@ struct SessionRow {
     reason: Option<String>,
     /// The tag of the user.
     user_tag: Option<UserTag>,
+    /// The candidates and the dead generations of the session (G114).
+    generations: GenerationState,
 }
 
-/// The session `id`, its user and its actor, with one read.
+/// The session `id`, its user and its actor, and then its dead generations.
 fn read_session(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<SessionRow>> {
-    conn.query_row(
-        "SELECT s.user, s.kind, s.mfa_at IS NOT NULL, s.ended_at IS NOT NULL, s.expires_at, s.last_used_at, u.role, \
-         u.disabled, s.actor, a.superuser = 1 AND a.disabled = 0, s.package, s.reason, g.tag FROM _sessions s \
+    let row = conn
+        .query_row(
+            "SELECT s.user, s.kind, s.mfa_at IS NOT NULL, s.ended_at IS NOT NULL, s.expires_at, s.last_used_at, u.role, \
+         u.disabled, s.actor, a.superuser = 1 AND a.disabled = 0, s.package, s.reason, g.tag, \
+         iif(s.anchor_generation IS NULL, NULL, s.anchor_low), s.high_generation FROM _sessions s \
          LEFT JOIN users u ON u.id = s.user LEFT JOIN users a ON a.id = s.actor LEFT JOIN _user_tags g ON g.user = s.user \
          WHERE s.id = ?1",
-        [id],
-        |row| {
-            let role: Option<String> = row.get(6)?;
-            let disabled: Option<bool> = row.get(7)?;
-            let actor_may_act: Option<bool> = row.get(9)?;
-            Ok(SessionRow {
-                actor_may_act: actor_may_act == Some(true),
-                user: row.get(0)?,
-                kind: row.get(1)?,
-                mfa: row.get(2)?,
-                ended: row.get(3)?,
-                expires_at: row.get(4)?,
-                last_used_at: row.get(5)?,
-                account: role.map(|role| (role, disabled.unwrap_or(true))),
-                actor: row.get(8)?,
-                package: row.get(10)?,
-                reason: row.get(11)?,
-                user_tag: row.get::<_, Option<String>>(12)?.map(UserTag::new),
-            })
-        },
-    )
-    .optional()
+            [id],
+            |row| {
+                let role: Option<String> = row.get(6)?;
+                let disabled: Option<bool> = row.get(7)?;
+                let actor_may_act: Option<bool> = row.get(9)?;
+                let (low, high): (Option<i64>, i64) = (row.get(13)?, row.get(14)?);
+                Ok(SessionRow {
+                    generations: GenerationState { candidates: low.map(|low| (low, high)), dead: Vec::new() },
+                    actor_may_act: actor_may_act == Some(true),
+                    user: row.get(0)?,
+                    kind: row.get(1)?,
+                    mfa: row.get(2)?,
+                    ended: row.get(3)?,
+                    expires_at: row.get(4)?,
+                    last_used_at: row.get(5)?,
+                    account: role.map(|role| (role, disabled.unwrap_or(true))),
+                    actor: row.get(8)?,
+                    package: row.get(10)?,
+                    reason: row.get(11)?,
+                    user_tag: row.get::<_, Option<String>>(12)?.map(UserTag::new),
+                })
+            },
+        )
+        .optional()?;
+    let Some(mut row) = row else { return Ok(None) };
+    // After the row: a confirmation that commits between the two reads only refuses more.
+    row.generations.dead = conn
+        .prepare("SELECT low, high FROM _session_dead_pairs WHERE session = ?1")?
+        .query_map([id], |dead| Ok((dead.get(0)?, dead.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Some(row))
 }
 
 /// The limit that a live session row is at, with the order of refresh: `idle`, then `absolute`. The last use is the
@@ -197,6 +211,7 @@ fn session_identity(
         Err(Refused::AtLimit) => return Err(end_at_limit(auth, sid, now)),
         Err(Refused::Other(refusal)) => return Err(refusal),
     };
+    auth.check_generation(sid, generation, Some(&row.generations))?;
     auth.note_use(sid, now);
     // The socket ends at the session's absolute limit (review 15, item 5): the end of an impersonation session, or
     // the 180 days of a user session. The idle limit moves with each use: the trim ends an idle session.
@@ -287,6 +302,8 @@ impl Authenticator for AuthAuthenticator {
         }
         let now = auth.timer.now_ms();
         let (service, id) = (auth.clone(), sid.clone());
+        // The write runs on a thread with no runtime, and the check of a candidate starts its confirmation on one.
+        let runtime = tokio::runtime::Handle::try_current().ok();
         type Outcome = (Result<(String, i64), AuthRefusal>, Ended);
         let (_, (outcome, ended)) = auth
             .db
@@ -307,6 +324,11 @@ impl Authenticator for AuthAuthenticator {
                         return Ok((Err(AuthRefusal::InvalidToken), Vec::new()));
                     }
                 };
+                // In this write, so no dead generation is signed (G114 section 11).
+                let _runtime = runtime.as_ref().map(tokio::runtime::Handle::enter);
+                if let Err(refusal) = service.check_generation(&id, generation, Some(&row.generations)) {
+                    return Ok((Err(refusal), Vec::new()));
+                }
                 let (token, expires_at) = service.access_token_within(&row.user, &id, kind, generation, now, row.expires_at);
                 tx.execute("UPDATE _sessions SET tokens_until = max(tokens_until, ?1) WHERE id = ?2", rusqlite::params![expires_at, id])?;
                 Ok((Ok((token, expires_at)), Vec::new()))

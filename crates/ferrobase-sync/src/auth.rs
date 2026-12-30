@@ -250,6 +250,9 @@ pub trait Sockets: Send + Sync {
     fn refresh_user(&self, user: &UserId);
     /// Closes the connections of these sessions with 4004.
     fn refresh_sessions(&self, sessions: &[String]);
+    /// Closes with 4002 each connection of a session whose binding generation is in `low..=high` (G114, R2): the client
+    /// gets a new token by its refresh.
+    fn refuse_generations(&self, dead: &[(String, i64, i64)]);
 }
 
 /// [`Sockets`] that does nothing: the CLI with no server, where no socket is open.
@@ -263,6 +266,7 @@ impl Sockets for NoSockets {
     fn end_user_api_tokens(&self, _user: &UserId) {}
     fn refresh_user(&self, _user: &UserId) {}
     fn refresh_sessions(&self, _sessions: &[String]) {}
+    fn refuse_generations(&self, _dead: &[(String, i64, i64)]) {}
 }
 
 /// The close code of a refused `hello` token (1c spec section 9.3).

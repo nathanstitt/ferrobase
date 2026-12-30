@@ -545,6 +545,9 @@ const END: HubClose = HubClose { code: CLOSE_SESSION_ENDED, reason: "session_end
 /// The close of a changed role or MFA state: the client connects again.
 const REFRESH: HubClose = HubClose { code: CLOSE_SESSION_CHANGED, reason: "session_changed" };
 
+/// The close of a connection whose token is of a dead pair (G114 R2): the client refreshes.
+const INVALID: HubClose = HubClose { code: CLOSE_AUTH, reason: "invalid_token" };
+
 /// The close of a client whose build is not the current generation.
 const GENERATION_CHANGED: HubClose = HubClose { code: CLOSE_GENERATION_CHANGED, reason: "generation_changed" };
 
@@ -1807,6 +1810,22 @@ impl Sockets for Hub {
     fn refresh_sessions(&self, sessions: &[String]) {
         self.close_where(REFRESH, |index| sessions.iter().flat_map(|id| ids_of(&index.by_session, id.as_str())).collect());
     }
+
+    fn refuse_generations(&self, dead: &[(String, i64, i64)]) {
+        self.close_where(INVALID, |index| {
+            let of_range = |(session, low, high): &(String, i64, i64)| {
+                let mut ids = ids_of(&index.by_session, session.as_str());
+                ids.retain(|id| {
+                    matches!(
+                        index.feeds.get(id).and_then(|feed| feed.holder.as_ref()),
+                        Some((_, Binding::Session { generation, .. })) if (*low..=*high).contains(generation)
+                    )
+                });
+                ids
+            };
+            dead.iter().flat_map(of_range).collect()
+        });
+    }
 }
 
 /// The hub held weakly. The auth service holds its `Sockets` so: the hub holds the authenticator, which holds the auth
@@ -1845,6 +1864,12 @@ impl Sockets for std::sync::Weak<Hub> {
     fn refresh_sessions(&self, sessions: &[String]) {
         if let Some(hub) = self.upgrade() {
             hub.refresh_sessions(sessions);
+        }
+    }
+
+    fn refuse_generations(&self, dead: &[(String, i64, i64)]) {
+        if let Some(hub) = self.upgrade() {
+            hub.refuse_generations(dead);
         }
     }
 }

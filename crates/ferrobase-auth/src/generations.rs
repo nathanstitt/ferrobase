@@ -4,14 +4,20 @@
 //! An **anchor** is the refresh token that the last rotation used. The **candidates** are the pairs made from it:
 //! generations `anchor_low ..= high_generation`. The first candidate that the server sees wins; the others are **dead**.
 use ferrobase_data::WriteError;
+use ferrobase_sync::auth::AuthRefusal;
 use rusqlite::{OptionalExtension as _, Transaction, params};
 use serde_json::json;
-use std::ops::RangeInclusive;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, MutexGuard, PoisonError},
+};
 
 use crate::{
+    AuthError, AuthResult,
     events::{EventFields, Source, record_in},
+    secrets::WrapLabel,
     service::Auth,
-    sessions::{Channel, Ended, Which},
+    sessions::{Channel, Ended, SESSIONS, Which, new_refresh},
 };
 
 /// The reissues from one anchor (G114 R9 and R11): one more need is reuse.
@@ -19,6 +25,232 @@ pub(crate) const REISSUE_LIMIT: i64 = 3;
 
 /// The dead rows of a session whose access tokens can still live (G114 section 10): one more ends the session.
 pub(crate) const LIVE_DEAD_ROWS_LIMIT: i64 = 8;
+
+/// What a check of the `gen` of an access token needs of its session ([`Auth::check_generation`]).
+pub(crate) struct GenerationState {
+    /// The first and the last generation of the candidates of the open anchor.
+    pub(crate) candidates: Option<(i64, i64)>,
+    /// The dead ranges, as (low, high).
+    pub(crate) dead: Vec<(i64, i64)>,
+}
+
+/// What [`Auth::bearer`] knows of the generations of each session, as it reads no session row (G114 4.4).
+#[derive(Default)]
+pub(crate) struct GenerationMap {
+    sessions: HashMap<String, Known>,
+}
+
+#[derive(Default)]
+struct Known {
+    /// The highest generation that a change told of.
+    high: i64,
+    /// The first candidate of the open anchor.
+    low: Option<i64>,
+    /// The dead ranges, as (low, high, until).
+    dead: Vec<(i64, i64, i64)>,
+}
+
+impl GenerationMap {
+    /// Sets the candidates of `session`: `low..=high`, or none with `low` null. Two changes can get here out of the order
+    /// of their commits. A mint raises `high` and a confirmation closes the anchor at the same `high`, so an older change
+    /// is the one with the lower pair (`high`, closed), and it changes nothing.
+    fn set_candidates(&mut self, session: &str, high: i64, low: Option<i64>) {
+        let known = self.sessions.entry(session.to_string()).or_default();
+        if (high, low.is_none()) >= (known.high, known.low.is_none()) {
+            (known.high, known.low) = (high, low);
+        }
+    }
+
+    fn add_dead(&mut self, session: &str, dead: &[(i64, i64)], until: i64) {
+        if !dead.is_empty() {
+            let known = self.sessions.entry(session.to_string()).or_default();
+            known.dead.extend(dead.iter().map(|&(low, high)| (low, high, until)));
+        }
+    }
+
+    pub(crate) fn forget(&mut self, session: &str) {
+        self.sessions.remove(session);
+    }
+
+    /// Forgets the dead ranges whose access tokens all expired.
+    pub(crate) fn drop_expired(&mut self, now: i64) {
+        for known in self.sessions.values_mut() {
+            known.dead.retain(|&(_, _, until)| until > now);
+        }
+    }
+
+    fn state(&self, session: &str) -> Option<GenerationState> {
+        self.sessions.get(session).map(|known| GenerationState {
+            candidates: known.low.map(|low| (low, known.high)),
+            dead: known.dead.iter().map(|&(low, high, _)| (low, high)).collect(),
+        })
+    }
+}
+
+/// A committed change of the generations of a session.
+pub(crate) struct Change {
+    pub(crate) session: String,
+    /// The highest generation ever minted.
+    pub(crate) high: i64,
+    /// The first candidate of the open anchor; `None` after a confirmation.
+    pub(crate) low: Option<i64>,
+    /// The ranges that are dead now, as (low, high).
+    pub(crate) dead: Vec<(i64, i64)>,
+    /// Until when an access token of a dead range can live.
+    pub(crate) until: i64,
+}
+
+impl Auth {
+    /// The only check of the `gen` of an access token (G114 R1), with the state that the caller read from the database,
+    /// or with `None` the state of the map. A dead generation is refused. A candidate is confirmed, and the caller does
+    /// not wait for that write (R4). Each other generation passes and confirms nothing (R3).
+    ///
+    /// # Errors
+    ///
+    /// [`AuthRefusal::InvalidToken`] for a dead generation.
+    pub(crate) fn check_generation(&self, sid: &str, generation: i64, state: Option<&GenerationState>) -> Result<(), AuthRefusal> {
+        let mapped;
+        let state = match state {
+            Some(state) => Some(state),
+            None => {
+                mapped = self.generation_map().state(sid);
+                mapped.as_ref()
+            }
+        };
+        let Some(state) = state else { return Ok(()) };
+        if state.dead.iter().any(|&(low, high)| (low..=high).contains(&generation)) {
+            return Err(AuthRefusal::InvalidToken);
+        }
+        if state.candidates.is_some_and(|(low, high)| (low..=high).contains(&generation)) {
+            self.confirm_soon(sid, generation);
+        }
+        Ok(())
+    }
+
+    /// Asks for the confirmation of candidate `k` in a write of its own, at most one pending for each (session, k)
+    /// (G114 R4). With no runtime nothing is written: the caller can hold the writer, so there is no write inline.
+    fn confirm_soon(&self, session: &str, k: i64) {
+        let key = (session.to_string(), k);
+        if !self.pending().insert(key.clone()) {
+            return;
+        }
+        let (Ok(runtime), Ok(auth)) = (tokio::runtime::Handle::try_current(), self.arc()) else {
+            self.pending().remove(&key);
+            tracing::warn!("a confirmation of a candidate has no runtime to run on; the next use tries again");
+            return;
+        };
+        drop(ferrobase_spawn::spawn_blocking_on(&runtime, move || auth.write_confirmation(key)));
+    }
+
+    fn write_confirmation(self: &Arc<Self>, key: (String, i64)) {
+        #[cfg(feature = "test-support")]
+        if let Some(step) = self.take_confirmation_hold() {
+            step.wait();
+        }
+        #[cfg(feature = "test-support")]
+        let fail = self.take_confirmation_failure();
+        #[cfg(not(feature = "test-support"))]
+        let fail = false;
+        let now = self.timer.now_ms();
+        let (auth, id, k) = (self.clone(), key.0.clone(), key.1);
+        let written = self.db.system_write(Vec::new(), move |tx| {
+            if fail {
+                return Err(WriteError::Storage("a test failed the confirmation".into()));
+            }
+            auth.confirm_candidate_in(tx, &id, k, now, &Source::default())
+        });
+        match written {
+            Ok((_, Some(confirmed))) => {
+                self.after_change(confirmed.change);
+                self.after_end(confirmed.ended);
+            }
+            Ok((_, None)) => {}
+            Err(error) => tracing::warn!(%error, "a confirmation of a candidate was not written; the next use tries again"),
+        }
+        // Also after an error (M7).
+        self.pending().remove(&key);
+        #[cfg(feature = "test-support")]
+        self.confirmation_attempts.send_modify(|count| *count += 1);
+    }
+
+    /// The generations of `session` whose confirmation is pending.
+    pub(crate) fn pending_confirmations_of(&self, session: &str) -> Vec<i64> {
+        self.pending().iter().filter(|(id, _)| id == session).map(|&(_, k)| k).collect()
+    }
+
+    fn pending(&self) -> MutexGuard<'_, HashSet<(String, i64)>> {
+        self.pending_confirmations.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn generation_map(&self) -> MutexGuard<'_, GenerationMap> {
+        self.generations.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// After the commit of a change: the map, then the sockets of the dead ranges (G114 R2).
+    pub(crate) fn after_change(&self, change: Change) {
+        {
+            let mut map = self.generation_map();
+            map.set_candidates(&change.session, change.high, change.low);
+            map.add_dead(&change.session, &change.dead, change.until);
+        }
+        if !change.dead.is_empty() {
+            let dead: Vec<_> = change.dead.iter().map(|&(low, high)| (change.session.clone(), low, high)).collect();
+            self.sockets.refuse_generations(&dead);
+        }
+    }
+
+    /// Fills the map from the database at the start (G114 4.4 and 11).
+    pub(crate) fn fill_generations(&self) -> AuthResult<()> {
+        let now = self.timer.now_ms();
+        type Open = (String, i64, i64);
+        type Dead = (String, i64, i64, i64);
+        let (open, dead): (Vec<Open>, Vec<Dead>) = self
+            .db
+            .auth_read(move |conn| {
+                let open = conn
+                    .prepare(
+                        "SELECT id, anchor_low, high_generation FROM _sessions \
+                         WHERE anchor_generation IS NOT NULL AND ended_at IS NULL",
+                    )?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let dead = conn
+                    .prepare("SELECT session, low, high, until FROM _session_dead_pairs WHERE until > ?1")?
+                    .query_map([now], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok((open, dead))
+            })
+            .map_err(|error| AuthError::storage(format!("the generations of the sessions cannot be read: {error}")))?;
+        let mut map = self.generation_map();
+        for (session, low, high) in open {
+            map.set_candidates(&session, high, Some(low));
+        }
+        for (session, low, high, until) in dead {
+            map.add_dead(&session, &[(low, high)], until);
+        }
+        Ok(())
+    }
+
+    /// [`Auth::confirm_in`] with the refresh token hash of candidate `k`, made from the session's family key. `Ok(None)`
+    /// also for an ended session.
+    pub(crate) fn confirm_candidate_in(
+        &self,
+        tx: &Transaction<'_>,
+        session: &str,
+        k: i64,
+        now: i64,
+        source: &Source,
+    ) -> Result<Option<Confirmed>, WriteError> {
+        let family_key: Option<Option<Vec<u8>>> =
+            tx.query_row("SELECT family_key FROM _sessions WHERE id = ?1 AND ended_at IS NULL", [session], |row| row.get(0)).optional()?;
+        let Some(family_key) = family_key.flatten() else { return Ok(None) };
+        let sealing = |error: AuthError| WriteError::Storage(error.message);
+        // Read on the writer, where a master key rotation swaps it (spec 10).
+        let family = self.master().wrap_key(WrapLabel::RefreshFamily).open(SESSIONS, session.as_bytes(), &family_key).map_err(sealing)?;
+        let (_, hash) = new_refresh(&family, session, k).map_err(sealing)?;
+        self.confirm_in(tx, session, k, &hash, now, source)
+    }
+}
 
 /// The open anchor of a session (G114 spec 4.2).
 pub(crate) struct Anchor {
@@ -143,12 +375,8 @@ pub(crate) fn step(
 
 /// A confirmation that closed an open anchor.
 pub(crate) struct Confirmed {
-    /// The session.
-    #[expect(dead_code, reason = "the confirmation by an access token reads it after the commit (G114 R2)")]
-    pub(crate) session: String,
-    /// The generations that are dead now.
-    #[expect(dead_code, reason = "the confirmation by an access token reads it after the commit (G114 R2)")]
-    pub(crate) dead: Vec<RangeInclusive<i64>>,
+    /// What the confirmation changed, for [`Auth::after_change`].
+    pub(crate) change: Change,
     /// The sessions that the limit of the dead rows ended; the caller calls `Auth::after_end` after the commit.
     pub(crate) ended: Ended,
 }
@@ -194,16 +422,16 @@ impl Auth {
         )?;
         let mut dead = Vec::new();
         if k > low {
-            dead.push(low..=k - 1);
+            dead.push((low, k - 1));
         }
         if k < high {
-            dead.push(k + 1..=high);
+            dead.push((k + 1, high));
         }
         let until = tokens_until.max(now.saturating_add(access_ms));
-        for range in &dead {
+        for (from, to) in &dead {
             tx.execute(
                 "INSERT INTO _session_dead_pairs (session, low, high, until) VALUES (?1, ?2, ?3, ?4)",
-                params![session, range.start(), range.end(), until],
+                params![session, from, to, until],
             )?;
         }
         let live: i64 =
@@ -224,6 +452,6 @@ impl Auth {
             };
             record_in(tx, "session.reuse", fields)?;
         }
-        Ok(Some(Confirmed { session: session.to_string(), dead, ended }))
+        Ok(Some(Confirmed { change: Change { session: session.to_string(), high, low: None, dead, until }, ended }))
     }
 }
