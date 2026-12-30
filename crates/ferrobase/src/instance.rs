@@ -354,6 +354,7 @@ impl Instance {
             calls,
             config,
             user_changes,
+            unfinished,
         } = crate::start(app_dir, data, listen, source_maps, prebuilt, settings, parts).await?;
         let listener_port = match &embedding {
             Embedding::Standalone { .. } | Embedding::Supervised { .. } => {
@@ -728,6 +729,7 @@ impl Instance {
             org_log,
             lock,
         };
+        unfinished.done();
         Ok(Opened { instance, ready })
     }
 

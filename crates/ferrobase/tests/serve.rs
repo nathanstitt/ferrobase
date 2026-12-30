@@ -1705,6 +1705,21 @@ fn env_values_that_are_not_utf8() {
     drop(start_command(serve_command(Path::new(EXAMPLE), data.path()).env("OTHER_PROGRAM_VALUE", not_utf8)));
 }
 
+/// A start that fails after the database opened stops its backend in order: no line tells of a dead Yjs writer. A taken
+/// port fails the last step of the start.
+#[test]
+fn a_failed_start_writes_no_writer_error() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let data = ferrobase_testlog::private_tempdir();
+    let args = ["serve", "--app", EXAMPLE, "--data", data.path().to_str().unwrap(), "--port", &port, "--public-url", PUBLIC_URL];
+    let output = exit_output(&mut ferrobase(&args));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("cannot listen on"), "{stderr}");
+    assert!(!stderr.contains("the Yjs writer task ended"), "{stderr}");
+}
+
 /// Settings review 7: the start, under the lock of the data directory, removes the temporary key files that a crash
 /// left, and no other file.
 #[test]

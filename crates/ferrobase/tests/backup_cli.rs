@@ -440,6 +440,8 @@ async fn a_refused_probe_of_a_stored_target_drops_the_stored_rows() {
     let refused = exit_output(&mut command);
     assert_eq!(refused.status.code(), Some(1), "{}", all_output(&refused));
     assert!(all_output(&refused).contains("backup_target_refused"), "{}", all_output(&refused));
+    // A failed start is no death of the Yjs writer.
+    assert!(!all_output(&refused).contains("the Yjs writer task ended"), "{}", all_output(&refused));
 
     let data = ferrobase_testlog::private_tempdir();
     common::seed_owner(data.path());

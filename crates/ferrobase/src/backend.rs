@@ -658,6 +658,29 @@ impl Backend {
     }
 }
 
+/// The hub of a start that is not complete. A drop before [`UnfinishedStart::done`] (a refused step, or a start that a
+/// signal gives up) stops the Yjs writer: the runtime then ends while its tasks still hold the rooms.
+pub(crate) struct UnfinishedStart(Option<Arc<Hub>>);
+
+impl UnfinishedStart {
+    pub(crate) fn new(hub: Arc<Hub>) -> UnfinishedStart {
+        UnfinishedStart(Some(hub))
+    }
+
+    /// The start is complete: the writer goes on.
+    pub(crate) fn done(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for UnfinishedStart {
+    fn drop(&mut self) {
+        if let Some(hub) = &self.0 {
+            hub.stop_writer();
+        }
+    }
+}
+
 /// What `shutdown_within` waits on: the end of the thread that stops the database.
 type ShutdownEnd = std::sync::mpsc::Receiver<Result<(), WriterPanicked>>;
 
@@ -1274,6 +1297,7 @@ pub(crate) fn finish_backend(
         }
         Err(failure) => {
             // The hub can hold the pool, and the pool the database: neither is used again.
+            hub.stop_writer();
             hub.attach_server_code(Arc::new(ferrobase_data::NoServerCode));
             drop(pool);
             match shutdown_within(database, |end| end.recv_timeout(STOP_LIMIT)) {
