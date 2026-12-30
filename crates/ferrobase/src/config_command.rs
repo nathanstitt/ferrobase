@@ -29,6 +29,7 @@ use crate::{
     push_settings::{PushSettings, PushTransport},
     serve_settings::{self, ServeGiven, ServeValues},
     tls_settings::TlsSettings,
+    upgrade_settings::UpgradeSettings,
 };
 
 /// The subcommands of `ferrobase config`.
@@ -447,6 +448,7 @@ struct Defaults {
     log: LogSettings,
     backup: BackupSettings,
     tls: TlsSettings,
+    upgrades: UpgradeSettings,
     /// The default of `backup.dir`, whatever the target is.
     backup_dir: std::path::PathBuf,
 }
@@ -518,9 +520,10 @@ pub(crate) fn entries_of(
     let log = LogSettings::resolve(layers, registry)?;
     let backup = BackupSettings::resolve(layers, registry, data)?;
     let tls = TlsSettings::resolve(layers, registry)?;
+    let upgrades = UpgradeSettings::resolve(layers, registry)?;
     let backup_dir = BackupSettings::default_dir(data);
     let pool = code.pool();
-    let defaults = Defaults { serve, code, pool, auth, files, mail, push, log, backup, tls, backup_dir };
+    let defaults = Defaults { serve, code, pool, auth, files, mail, push, log, backup, tls, upgrades, backup_dir };
     let mut entries: Vec<Entry> = registry.keys().map(|spec| entry(spec, layers, registry, &defaults, packages)).collect();
     entries.extend(provider_secrets(layers, registry));
     Ok(entries)
@@ -617,7 +620,7 @@ fn level_name(level: tracing::level_filters::LevelFilter) -> &'static str {
 
 /// The value of a key that no layer gives, and whether the server derives it from other settings.
 fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
-    let Defaults { serve, code, pool, auth, files, mail, push, log, backup, tls, backup_dir } = defaults;
+    let Defaults { serve, code, pool, auth, files, mail, push, log, backup, tls, upgrades, backup_dir } = defaults;
     let derived = |value: Value| (value, true);
     let plain = |value: Value| (value, false);
     match key {
@@ -772,10 +775,10 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "log.keepDays" => plain(json!(log.keep_days)),
         "audit.keepDays" => plain(json!(crate::audit_settings::DEFAULT_KEEP_DAYS)),
         "audit.maxPerRecord" => plain(json!(crate::audit_settings::DEFAULT_MAX_PER_RECORD)),
-        "upgrades.auto" => plain(json!("off")),
-        "upgrades.window" => plain(json!("03:00-05:00")),
-        "upgrades.timeZone" => plain(json!("UTC")),
-        "upgrades.resultJob" => plain(Value::Null),
+        "upgrades.auto" => plain(json!(if upgrades.auto { "on" } else { "off" })),
+        "upgrades.window" => plain(json!(upgrades.window.to_string())),
+        "upgrades.timeZone" => plain(json!(upgrades.zone.name())),
+        "upgrades.resultJob" => plain(json!(upgrades.result_job.as_ref().map(|result| format!("{}.{}", result.package, result.job)))),
         "log.sentry.environment" => plain(json!(log.sentry_environment)),
         "log.sentry.sampleRate" => plain(json!(log.sentry_sample_rate)),
         "backup.schedule" => plain(json!(backup.schedule)),

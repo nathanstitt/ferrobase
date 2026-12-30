@@ -137,6 +137,7 @@ fn each_value_parses_from_each_source() {
 
 #[test]
 fn a_wrong_value_is_invalid_config_and_names_no_value() {
+    let too_long = format!("crm.{}", "a".repeat(65));
     let wrong = [
         ("auto", "yes"),
         ("window", "03:00-03:00"),
@@ -146,8 +147,9 @@ fn a_wrong_value_is_invalid_config_and_names_no_value() {
         ("timeZone", "Mars/Base"),
         ("resultJob", "crm"),
         ("resultJob", "Bad.x"),
-        ("resultJob", "crm.x-y"),
+        ("resultJob", "crm.Done"),
         ("resultJob", "crm."),
+        ("resultJob", &too_long),
     ];
     for (name, value) in wrong {
         let key = format!("upgrades.{name}");
@@ -165,6 +167,17 @@ fn a_wrong_value_is_invalid_config_and_names_no_value() {
     assert!(error.contains("ferrobase.upgrades.nope") && !error.contains("secret-text"), "{error}");
     let error = Scene::new(Some(serde_json::json!("secret-text"))).refusal();
     assert!(error.contains("ferrobase.upgrades") && !error.contains("secret-text"), "{error}");
+}
+
+/// The job part is a job name of the registry, and it can hold dots: the value splits at the first one.
+#[test]
+fn a_result_job_has_the_name_rule_of_a_job() {
+    let longest = "a".repeat(64);
+    for job in ["sync-done", "a.b", "a:b_2", &longest] {
+        let read = Scene::new(Some(serde_json::json!({ "resultJob": format!("crm.{job}") }))).read();
+        let expected = ResultJob { package: "crm".into(), job: job.into() };
+        assert_eq!(read.map(|upgrades| upgrades.result_job).map_err(|error| error.to_string()), Ok(Some(expected)), "{job}");
+    }
 }
 
 #[test]

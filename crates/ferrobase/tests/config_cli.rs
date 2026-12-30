@@ -397,6 +397,33 @@ fn x9_a_package_json_value_is_escaped_for_the_terminal() {
     assert!(stdout.contains("auth.issuerName = \"My\\u202EApp\\u200B\"  # "), "{stdout}");
 }
 
+/// `config show` refuses the `upgrades` settings that `serve` refuses, and gives the defaults of the four keys.
+#[test]
+fn x9_show_refuses_the_upgrades_settings_that_serve_refuses() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let app = dir.path().join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    let extra = ["--app", app.to_str().unwrap()];
+    for (upgrades, named) in [(r#"{"window":"3-5"}"#, "upgrades.window"), (r#"{"nope":"x"}"#, "ferrobase.upgrades.nope")] {
+        std::fs::write(app.join("package.json"), format!("{{\"ferrobase\":{{\"upgrades\":{upgrades}}}}}")).unwrap();
+        let output = show_with(&data, &extra, &[]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{upgrades}: {stderr}");
+        assert!(stderr.contains(named), "{upgrades}: {stderr}");
+    }
+    let stdout = String::from_utf8(show(&data, &[]).stdout).unwrap();
+    for line in [
+        "upgrades.auto = \"off\"  # the default",
+        "upgrades.resultJob = null  # the default",
+        "upgrades.timeZone = \"UTC\"  # the default",
+        "upgrades.window = \"03:00-05:00\"  # the default",
+    ] {
+        assert!(stdout.lines().any(|shown| shown == line), "{line}: {stdout}");
+    }
+}
+
 /// M5: a `--data` that does not exist is said on stderr; the exit code stays 0 and nothing is made.
 #[test]
 fn x10_a_missing_data_directory_is_noted() {

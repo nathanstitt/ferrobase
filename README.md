@@ -356,6 +356,8 @@ The env name of a key is `FERROBASE_` and the parts of the key in capitals, with
 | `upgrades.timeZone` | the IANA name of the time zone of the window, such as `Europe/Berlin` | `UTC` |
 | `upgrades.resultJob` | `<package>.<job>`: the job of that package that gets the result | not set |
 
+The job name has the form of each job name (`[a-z][a-z0-9_.:-]*`, at most 64 bytes). The first dot of `upgrades.resultJob` ends the package name, so the job name can hold dots.
+
 The hours of a window are `00` to `23` and the minutes are `00` to `59`. The two times must be different. A window whose end is before its start passes midnight (`22:00-02:00`). On the day of a change to summer time, a start that the zone skips moves to the first minute after the gap. On the day of the change back, a start that occurs two times uses the first one. The window keeps its length on these days.
 
 Each key takes its value from the sources above, also from `package.json` (`"ferrobase": {"upgrades": {"auto": "on"}}`). A wrong value stops the start of `serve` and of `ferrobase dev`, also a member of `ferrobase.upgrades` that is not a key. The message names the key and its source, not the value. An `on` from `package.json` or from a stored value writes one `warn` line at the start (`auto_upgrades_on`).

@@ -1,9 +1,12 @@
 //! The settings of the upgrades on a schedule (lane D): the keys `upgrades.*` and the windows that they name. Each key
 //! has a place in `package.json`. A refusal names the key and its source, never the value.
+use std::fmt;
+
 use anyhow::{anyhow, bail};
 use chrono::{DateTime, NaiveDate, TimeDelta, TimeZone as _, Utc};
 use ferrobase_config::{AppKey, KeySpec, Layers, Level, Place, Raw, Registry, Source, app_key};
 use ferrobase_data::PackageName;
+use ferrobase_js::job_name_ok;
 
 use crate::serve_settings::scalar;
 
@@ -52,6 +55,14 @@ impl Window {
     }
 }
 
+/// The text `HH:MM-HH:MM`.
+impl fmt::Display for Window {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Window { start, end } = *self;
+        write!(f, "{:02}:{:02}-{:02}:{:02}", start / 60, start % 60, end / 60, end % 60)
+    }
+}
+
 /// `upgrades.resultJob`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResultJob {
@@ -62,14 +73,11 @@ pub struct ResultJob {
 }
 
 impl ResultJob {
-    /// The job of `<package>.<job>`.
+    /// The job of `<package>.<job>`, split at the first dot: a job name can hold dots, a package name cannot.
     fn parse(text: &str) -> Option<ResultJob> {
         let (package, job) = text.split_once('.')?;
         PackageName::parse(package).ok()?;
-        let mut letters = job.chars();
-        let named =
-            letters.next().is_some_and(|first| first.is_ascii_alphabetic()) && letters.all(|c| c.is_ascii_alphanumeric() || c == '_');
-        named.then(|| ResultJob { package: package.to_string(), job: job.to_string() })
+        job_name_ok(job).then(|| ResultJob { package: package.to_string(), job: job.to_string() })
     }
 }
 

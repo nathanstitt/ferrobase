@@ -133,7 +133,7 @@ pub use stack::{MAX_MAP_BYTES, StackMap};
 pub use table::{
     CronEntry, MAX_ADDRESS_BYTES, MAX_CRON_SPEC_BYTES, MAX_JOB_ATTEMPTS, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES,
     MAX_REGISTRATIONS, MIN_TRIGGER_DELAY_MS, RESERVED_PAGE_SEGMENTS, RawRegistration, Registration, RegistrationKind, Registrations,
-    RegistryEntry, after_fingerprint, yjs_field_of,
+    RegistryEntry, after_fingerprint, job_name_ok, yjs_field_of,
 };
 pub use tokens::{ByteSource, TokenKey, Verified, claimed_subject, digit_of, make_code, verify};
 pub use trace::TraceContext;
