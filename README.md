@@ -339,13 +339,26 @@ Part 1e-1 gives each setting of `serve` that an operator sets for a deployment o
 2. the process environment (`FERROBASE_SERVER_CODE_WRITE_RUNTIMES`);
 3. the file `<data>/.env`, or `--env-file <path>`;
 4. the configuration file;
-5. the key `"ferrobase"` of the `package.json` of the app (the app settings only: `auth`, `http.csp`, `seed`, `pkg`, `operator` and `api`);
+5. the key `"ferrobase"` of the `package.json` of the app (the app settings only: `auth`, `http.csp`, `seed`, `pkg`, `operator`, `api` and `upgrades`);
 6. for a secret key only: the stored secret (see below);
 7. the default.
 
 The env name of a key is `FERROBASE_` and the parts of the key in capitals, with `_` before each capital of a camel-case part. An env name that starts with the prefix of a section and names no key stops the start. A value changes at a restart. A secret changes at once.
 
 **API settings.** `api.tokenStepUp` is `required` (the default) or `off`. With `required`, an API token must send a step-up grant to make an operator change. With `off`, an API token with the scope `admin` needs no grant. Its user must still hold the operator group of the change. A session is not affected: it always needs a step-up. The key comes from a flag, the environment (`FERROBASE_API_TOKEN_STEP_UP`), `.env`, the configuration file or `package.json` (`"ferrobase": {"api": {"tokenStepUp": "off"}}`). An `off` from `package.json` writes one `warn` line at the start (`api_token_step_up_off`). A plan of the router can set the key or leave it to the org. The supervisor of a shard can do the same. When the plan sets the key, the plan's value wins over the org's own value (`package.json`). When the plan does not set the key, the org's own value applies. Each other value stops the start. Each `FERROBASE_API_*` name that is not a key also stops the start.
+
+**Automatic upgrades.** Four keys set the schedule of the automatic upgrades of packages:
+
+| Key | Value | Default |
+|---|---|---|
+| `upgrades.auto` | `off` or `on` | `off` |
+| `upgrades.window` | `HH:MM-HH:MM`, the time of each day in which an upgrade can start | `03:00-05:00` |
+| `upgrades.timeZone` | the IANA name of the time zone of the window, such as `Europe/Berlin` | `UTC` |
+| `upgrades.resultJob` | `<package>.<job>`: the job of that package that gets the result | not set |
+
+The hours of a window are `00` to `23` and the minutes are `00` to `59`. The two times must be different. A window whose end is before its start passes midnight (`22:00-02:00`). On the day of a change to summer time, a start that the zone skips moves to the first minute after the gap. On the day of the change back, a start that occurs two times uses the first one. The window keeps its length on these days.
+
+Each key takes its value from the sources above, also from `package.json` (`"ferrobase": {"upgrades": {"auto": "on"}}`). A wrong value stops the start of `serve` and of `ferrobase dev`, also a member of `ferrobase.upgrades` that is not a key. The message names the key and its source, not the value. An `on` from `package.json` or from a stored value writes one `warn` line at the start (`auto_upgrades_on`).
 
 **The file.** The configuration file is `--config <path>`, else `<data>/ferrobase.toml` when it exists. A `--config` path that does not exist stops the start. The format is TOML (`toml` 1.2.3, which reads TOML 1.1). A table is a section, and a dotted key is a key:
 

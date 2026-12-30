@@ -208,6 +208,10 @@ tls.httpPort Deployment Shard false - ignored
 tls.keyFile Deployment Shard false - ignored
 tls.mode Deployment Shard false - ignored
 tls.port Deployment Shard false - ignored
+upgrades.auto Start Org false - dev
+upgrades.resultJob Start Org false - dev
+upgrades.timeZone Start Org false - dev
+upgrades.window Start Org false - dev
 writes.maxChangeBytes Deployment Org false --writes-max-change-bytes ignored
 yjs.appendDelayMs Deployment Org false --yjs-append-delay-ms ignored
 yjs.applyBudgetBytes Deployment Org false --yjs-apply-budget-bytes ignored

@@ -104,14 +104,21 @@ const SERVE_KEY_GROUPS: &[&[KeySpec]] = &[
     ServerCodeSettings::KEYS,
     crate::shard_settings::KEYS,
     TlsSettings::KEYS,
+    crate::upgrade_settings::KEYS,
     crate::yjs_settings::KEYS,
 ];
 
 /// The groups of [`SERVE_KEY_GROUPS`] that `dev` reads too (plan 4b, ruling 24; plan 3c-2, ruling 4; plan 4d, rulings 13,
 /// 18, 46): `dev` binds the listeners of its active Rust packages and of its bundle, and `dev --seed` and `ferrobase seed`
-/// read the keys `seed.*`. It reads one key of server code, `serverCode.loadedMemoryMaxMb` (G148).
-const DEV_KEY_GROUPS: &[&[KeySpec]] =
-    &[listener_settings::KEYS, listener_settings::LIMIT_KEYS, crate::seed_settings::KEYS, crate::server_code_settings::DEV_KEYS];
+/// read the keys `seed.*`. It reads one key of server code, `serverCode.loadedMemoryMaxMb` (G148). It reads the keys
+/// `upgrades.*` to check them and to warn: it runs no schedule.
+const DEV_KEY_GROUPS: &[&[KeySpec]] = &[
+    listener_settings::KEYS,
+    listener_settings::LIMIT_KEYS,
+    crate::seed_settings::KEYS,
+    crate::server_code_settings::DEV_KEYS,
+    crate::upgrade_settings::KEYS,
+];
 
 /// The flags of the keys of `serve` that a module gives as a table, in the order of the module names.
 const FLAG_GROUPS: &[&[(&str, &str)]] =
@@ -202,7 +209,7 @@ pub struct StartRead {
 /// The one read of the settings of `serve` and `ferrobase-test serve`: the layers of `start`, the checks of
 /// [`check`], and each `resolve` and `fill_from` of the groups of keys (`http`, `sync`, `channels`, `retention`,
 /// `storage`, server code with the limits of the JS listeners, `files`, `mail`, `push`, `log`, `backup`, `audit`,
-/// `tls`). A key that no group reads is refused here, so a binary that calls this never starts with a dropped value.
+/// `tls`, `upgrades`). A key that no group reads is refused here, so a binary that calls this never starts with a dropped value.
 /// `sync` holds the limits that a flag or a test sets (the ping, the idle time, the aggregate interval and the row
 /// limits); the keys of `sync.*` and `http.allowOrigin` are set over it.
 ///
@@ -235,7 +242,10 @@ pub fn read(
     };
     let mut server_code = server_code_of(code, &layers, &registry)?;
     server_code.listeners = crate::listener_settings::ListenerSettings::resolve(&layers, &registry, server_code.places())?;
+    let upgrades = crate::upgrade_settings::UpgradeSettings::resolve(&layers, &registry)?;
+    upgrades.warn_at_start(&layers, &registry);
     let settings = crate::Settings {
+        upgrades,
         convert: values.convert,
         retention: values.retention,
         sync,

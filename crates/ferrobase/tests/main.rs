@@ -261,6 +261,7 @@ mod tls_serve;
 mod two_apps;
 mod types_command;
 mod types_packages;
+mod upgrade_settings;
 mod user_fields;
 mod utc_zone;
 mod yjs_api;

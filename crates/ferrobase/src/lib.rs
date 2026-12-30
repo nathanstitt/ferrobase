@@ -102,6 +102,7 @@ pub mod tls_http;
 pub mod tls_service;
 pub mod tls_settings;
 pub mod types_command;
+pub mod upgrade_settings;
 pub mod utc_zone;
 pub mod yjs_service;
 pub mod yjs_settings;
@@ -282,6 +283,8 @@ pub struct Settings {
     pub convert: ferrobase_convert::service::ConvertSettings,
     /// The retention of the audit log (`audit.*`).
     pub audit: audit_settings::AuditSettings,
+    /// The upgrades on a schedule (`upgrades.*`); `dev` reads them and runs no schedule.
+    pub upgrades: upgrade_settings::UpgradeSettings,
     /// The delivery of log lines that `serve` starts with; `None` for each other start. Its layer is on the subscriber
     /// from the first step of `main`, with its filter off until the start opens the log database. A supervised instance
     /// puts its own delivery here, from the `log_routes` of its embedding (`Instance::open`, plan 9-1, ruling 16).
