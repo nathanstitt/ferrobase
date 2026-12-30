@@ -51,6 +51,8 @@ pub struct TrimReport {
     pub marks_deleted: usize,
     /// The step-up grants that it deleted: each grant whose end is more than a day old.
     pub grants_deleted: usize,
+    /// The dead pairs whose access tokens all expired, that it deleted.
+    pub dead_pairs_deleted: usize,
 }
 
 /// One run of a timer of [`Auth::open`].
@@ -143,8 +145,8 @@ impl Auth {
     /// The trim (spec 8): it ends the live sessions past their idle or absolute limit (the event `session.expired`) and
     /// the live sessions whose user is gone or in the state "deleted" (the reason `deleted`; review 10, item 1; spec 6a), and deletes the sessions 30 days (`auth.sessionKeepDays`) after their end with their refresh token families,
     /// the expired rows of `_auth_tokens`, `_pending`, `_otp` and `_oauth_flows`, the API tokens 30 days after they
-    /// expired or were revoked, the old grace pairs, the retired signing keys, and the events and impersonation marks
-    /// older than `auth.eventKeepDays`. Each limit is by the clock now: a clock that went back deletes less, never
+    /// expired or were revoked, the old grace pairs, the dead pairs whose access tokens all expired, the retired signing
+    /// keys, and the events and impersonation marks older than `auth.eventKeepDays`. Each limit is by the clock now: a clock that went back deletes less, never
     /// more.
     ///
     /// # Errors
@@ -222,6 +224,8 @@ impl Auth {
                 ] {
                     report.tokens_deleted += tx.execute(sql, [now])?;
                 }
+                // A dead pair is kept while an access token of it can still be used (G114 spec 4.3).
+                report.dead_pairs_deleted = tx.execute("DELETE FROM _session_dead_pairs WHERE until <= ?1", [now])?;
                 // The devices of an expired API token go now: its row stays for some days more.
                 tx.execute("DELETE FROM _push_devices WHERE session IN (SELECT id FROM _api_tokens WHERE expires_at <= ?1)", [now])?;
                 // A row of a disable waits for the change worker, which closes its sockets and writes the revoke time

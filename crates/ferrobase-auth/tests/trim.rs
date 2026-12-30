@@ -55,6 +55,36 @@ fn count(auth: &TestAuth, sql: &'static str, value: &str) -> i64 {
     auth.database().auth_read(move |conn| conn.query_row(sql, [value], |row| row.get(0))).expect("the count")
 }
 
+/// G114 spec 4.3: the trim deletes each dead pair whose `until` passed, and keeps the others.
+#[tokio::test]
+async fn trim_deletes_expired_dead_pairs() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let now = auth.clock().now_ms();
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            // `now` is the edge: a pair whose `until` is now has expired.
+            for (session, until) in [("expired", now), ("after", now + 1)] {
+                tx.execute(
+                    "INSERT INTO _session_dead_pairs (session, low, high, until) VALUES (?1, 1, 1, ?2)",
+                    rusqlite::params![session, until],
+                )?;
+            }
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+        .expect("the dead pairs");
+    let report = auth.auth().trim().expect("the trim");
+    let left: Vec<String> = auth
+        .database()
+        .auth_read(|conn| {
+            conn.prepare("SELECT session FROM _session_dead_pairs ORDER BY session")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .expect("read");
+    assert_eq!(left, ["after"]);
+    assert_eq!(report.dead_pairs_deleted, 1);
+}
+
 /// Review 14, item 4: while the write of `last_used_at` waits (a held step between the read of the uses and the
 /// commit), a use that is only in memory still counts: a `hello` of a session whose row alone is at the idle limit gets
 /// `ready`. After the write, the row has the use.

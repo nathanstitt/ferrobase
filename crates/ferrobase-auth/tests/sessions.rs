@@ -600,6 +600,33 @@ async fn session_limits() {
     assert_eq!((refused.status, code(&refused).as_str()), (401, "invalid_refresh"), "after 180 days");
 }
 
+/// G114 spec 4.3: a session end deletes the dead pairs of the session, and those of no other session.
+#[tokio::test]
+async fn a_session_end_deletes_its_dead_pairs() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let ended = auth.sign_in(&user).await;
+    let live = auth.sign_in(&user).await;
+    let sessions = [ended.session.clone(), live.session.clone()];
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            for session in sessions {
+                tx.execute("INSERT INTO _session_dead_pairs (session, low, high, until) VALUES (?1, 1, 1, 1)", [session])?;
+            }
+            Ok::<(), WriteError>(())
+        })
+        .expect("the dead pairs");
+    let out = auth.http().with_bearer(&ended.access_token).post("/api/auth/sign-out", &json!({})).await;
+    assert_eq!(out.status, 204, "{out:?}");
+    let left: Vec<String> = auth
+        .database()
+        .auth_read(|conn| {
+            conn.prepare("SELECT session FROM _session_dead_pairs")?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .expect("read");
+    assert_eq!(left, [live.session]);
+}
+
 /// Spec 9.4 and spec 28 `ended_set_after_restart` (the HTTP part): a session ends, the server restarts, and the
 /// session's access token is refused before its `exp`. A session that did not end still works.
 #[tokio::test]

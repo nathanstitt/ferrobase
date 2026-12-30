@@ -161,6 +161,7 @@ fn install_makes_each_table() {
         "_acme_accounts",
         "_tls_names",
         "_operator_grants",
+        "_session_dead_pairs",
     ]);
     assert_eq!(listed, wanted_tables);
     assert_eq!(listed.len(), PRIVATE_TABLES.len(), "each private table is listed one time");
@@ -174,7 +175,8 @@ fn install_makes_each_table() {
         })
         .expect("read");
     assert!(usize::try_from(strict).is_ok_and(|strict| strict >= PRIVATE_TABLES.len()), "each private table is STRICT: {strict}");
-    let expected: [(&'static str, &[(bool, &str)]); 11] = [
+    let expected: [(&'static str, &[(bool, &str)]); 12] = [
+        ("_session_dead_pairs", &[(false, "until")]),
         ("_credentials", &[(true, "email"), (true, "username")]),
         (
             "_sessions",
@@ -348,6 +350,40 @@ fn an_older_sessions_table_stops_install() {
     install(&db).expect("a new database installs");
     let names: BTreeSet<String> = columns(&db, "_sessions").into_iter().map(|(name, _, _)| name).collect();
     assert!(names.contains("package") && names.contains("reason"), "{names:?}");
+}
+
+/// G114: a `_sessions` with no `high_generation` (the shape before the state of an open anchor) stops `install` with
+/// `storage`; no `ALTER TABLE` adds the column. The positive control: a new database installs and has the column.
+#[test]
+fn an_older_sessions_table_without_generations_stops_install() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (db, _) = open_bare(dir.path());
+    raw(
+        &db,
+        "CREATE TABLE \"_sessions\" (\"id\" TEXT PRIMARY KEY NOT NULL, \"user\" TEXT NOT NULL, \"kind\" TEXT NOT NULL, \
+         \"actor\" TEXT, \"actor_session\" TEXT, \"method\" TEXT NOT NULL, \"created_at\" INTEGER NOT NULL, \
+         \"last_used_at\" INTEGER NOT NULL, \"proved_at\" INTEGER NOT NULL, \"mfa_at\" INTEGER, \"refresh_hash\" BLOB, \
+         \"prev_hash\" BLOB, \"prev_until\" INTEGER, \"expires_at\" INTEGER NOT NULL, \"ended_at\" INTEGER, \
+         \"ended_reason\" TEXT, \"user_agent\" TEXT NOT NULL, \"ip\" TEXT NOT NULL, \"grace_pair\" BLOB, \
+         \"tokens_until\" INTEGER NOT NULL, \"grace_replays\" INTEGER NOT NULL DEFAULT 0, \
+         \"generation\" INTEGER NOT NULL DEFAULT 0, \"family_key\" BLOB, \"seq\" INTEGER NOT NULL, \"package\" TEXT, \
+         \"reason\" TEXT) STRICT"
+            .into(),
+    )
+    .expect("the older table");
+    let error = install(&db).expect_err("an older _sessions stops install");
+    assert_eq!(error.code, "storage", "{error:?}");
+    assert!(
+        error.message.contains("the table _sessions has an older shape (no high_generation); start with a new data directory"),
+        "{error:?}"
+    );
+    let shape = columns(&db, "_sessions");
+    assert!(!shape.iter().any(|(name, _, _)| name == "high_generation"), "no column is added: {shape:?}");
+    let fresh = ferrobase_testlog::private_tempdir();
+    let (db, _) = open_bare(fresh.path());
+    install(&db).expect("a new database installs");
+    let names: BTreeSet<String> = columns(&db, "_sessions").into_iter().map(|(name, _, _)| name).collect();
+    assert!(names.contains("high_generation"), "{names:?}");
 }
 
 /// The package-sessions plan, Task 1: a row of kind `package` has both a package and a reason, and a row of another
@@ -656,7 +692,8 @@ const USER_TABLES: &[(&str, &str, &str)] = &[
     user_table!("_operator_grants", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13"),
     user_table!(
         "_sessions",
-        "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26"
+        "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, \
+         ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37"
     ),
     user_table!("_oauth_flows", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13"),
     user_table!("_impersonation_commits", "?1, ?2, ?3, ?4, ?5"),
@@ -765,7 +802,7 @@ fn covers_each_private_table_with_a_user_column(trigger: &str) {
 /// sessions: a push device ends with the session that registered it. The refresh token family is the sealed family key
 /// of the session row (the ruling after Task 11), not rows of another table. A step-up grant names the session that
 /// made it. Its rows go by their `user` column (see [`USER_ROWS_DELETED`]).
-const SESSION_ROWS_DELETED: &[&str] = &["_push_devices", "_operator_grants"];
+const SESSION_ROWS_DELETED: &[&str] = &["_push_devices", "_operator_grants", "_session_dead_pairs"];
 
 /// The private tables with a `session` column whose rows stay after the user goes: history.
 const SESSION_ROWS_KEPT: &[&str] = &["_auth_events", "_impersonation_commits"];
@@ -810,6 +847,7 @@ fn covers_each_table_that_points_at_a_session(trigger: &str) {
                  VALUES (?1, ?2, 'ios', ?1, '', 'production', 0, 0, ?1)",
                 rusqlite::params![session, who],
             )?;
+            tx.execute("INSERT INTO _session_dead_pairs (session, low, high, until) VALUES (?1, 1, 1, 1)", [session])?;
         }
         Ok::<(), WriteError>(())
     })
@@ -829,6 +867,14 @@ fn covers_each_table_that_points_at_a_session(trigger: &str) {
     };
     assert_eq!(devices("session-gone"), 0, "{trigger}: the push device of a session of the gone user");
     assert_eq!(devices("session-stays"), 1, "{trigger}: the push device of another user stays");
+    let dead: Vec<String> = db
+        .auth_read(|conn| {
+            conn.prepare("SELECT session FROM _session_dead_pairs ORDER BY session")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .expect("read");
+    assert_eq!(dead, ["session-stays"], "{trigger}: the dead pairs of the gone user go, those of another user stay");
     let secrets = |session: &'static str| -> (bool, i64) {
         db.auth_read(move |conn| {
             conn.query_row(

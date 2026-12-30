@@ -44,9 +44,23 @@ pub const PRIVATE_TABLES: &[&str] = &[
     "_tls_names",
     "_operator_grants",
     "_user_tags",
+    "_session_dead_pairs",
 ];
 
 /// The tables, each `STRICT`, and their indexes (spec 5.2). Times are milliseconds.
+///
+/// The state of an open refresh anchor (G114 spec 4.2 and 4.3), in `_sessions`:
+///
+/// - `high_generation`: the highest generation ever minted. It never goes down.
+/// - `anchor_generation`: the generation of the anchor, null when no anchor is open (with `prev_hash`).
+/// - `anchor_low`: the first generation minted from the open anchor, null with `prev_hash`.
+/// - `rotated_at`: the time of the rotation from the anchor; the cap counts from it, and a reissue keeps it.
+/// - `reissues`: the reissues from the open anchor.
+/// - `late1_generation`, `late2_generation`: the anchors that the last two confirmations closed (two late slots).
+/// - `late1_until`, `late2_until`: the end of the late window of each slot.
+/// - `late1_seen`, `late2_seen`: the late copies seen in the window of each slot.
+///
+/// A row of `_session_dead_pairs` is a range `low..=high` of generations that are never live again, kept until `until`.
 const TABLES: &str = r#"
 CREATE TABLE IF NOT EXISTS "_credentials" (
     "user" TEXT PRIMARY KEY NOT NULL, "email" TEXT, "username" TEXT, "password" TEXT, "password_at" INTEGER NOT NULL,
@@ -61,6 +75,10 @@ CREATE TABLE IF NOT EXISTS "_sessions" (
     "ended_at" INTEGER, "ended_reason" TEXT, "user_agent" TEXT NOT NULL, "ip" TEXT NOT NULL, "grace_pair" BLOB,
     "tokens_until" INTEGER NOT NULL, "grace_replays" INTEGER NOT NULL DEFAULT 0, "generation" INTEGER NOT NULL DEFAULT 0,
     "family_key" BLOB, "seq" INTEGER NOT NULL, "package" TEXT, "reason" TEXT,
+    "high_generation" INTEGER NOT NULL DEFAULT 0, "anchor_generation" INTEGER, "anchor_low" INTEGER, "rotated_at" INTEGER,
+    "reissues" INTEGER NOT NULL DEFAULT 0, "late1_generation" INTEGER, "late1_until" INTEGER,
+    "late1_seen" INTEGER NOT NULL DEFAULT 0, "late2_generation" INTEGER, "late2_until" INTEGER,
+    "late2_seen" INTEGER NOT NULL DEFAULT 0,
     CHECK (("kind" = 'package') = ("package" IS NOT NULL) AND ("kind" = 'package') = ("reason" IS NOT NULL))
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS "_sessions_refresh_hash" ON "_sessions" ("refresh_hash");
@@ -69,6 +87,11 @@ CREATE INDEX IF NOT EXISTS "_sessions_user_ended_at" ON "_sessions" ("user", "en
 CREATE INDEX IF NOT EXISTS "_sessions_ended_at" ON "_sessions" ("ended_at");
 CREATE INDEX IF NOT EXISTS "_sessions_actor_session" ON "_sessions" ("actor_session");
 CREATE INDEX IF NOT EXISTS "_sessions_grace_pair" ON "_sessions" ("prev_until") WHERE "grace_pair" IS NOT NULL;
+CREATE TABLE IF NOT EXISTS "_session_dead_pairs" (
+    "session" TEXT NOT NULL, "low" INTEGER NOT NULL, "high" INTEGER NOT NULL, "until" INTEGER NOT NULL,
+    PRIMARY KEY ("session", "low")
+) STRICT;
+CREATE INDEX IF NOT EXISTS "_session_dead_pairs_until" ON "_session_dead_pairs" ("until");
 CREATE TABLE IF NOT EXISTS "_auth_tokens" (
     "hash" BLOB PRIMARY KEY NOT NULL, "kind" TEXT NOT NULL, "user" TEXT NOT NULL, "sent_to" TEXT NOT NULL, "new_email" TEXT,
     "created_by" TEXT, "created_at" INTEGER NOT NULL, "expires_at" INTEGER NOT NULL
@@ -287,6 +310,7 @@ BEGIN
  DELETE FROM "_push_devices" WHERE "user" = OLD."id";
  DELETE FROM "_operator_grants" WHERE "user" = OLD."id";
  DELETE FROM "_user_tags" WHERE "user" = OLD."id";
+ DELETE FROM "_session_dead_pairs" WHERE "session" IN (SELECT "id" FROM "_sessions" WHERE "user" = OLD."id");
  UPDATE "_sessions" SET "refresh_hash" = NULL, "prev_hash" = NULL, "prev_until" = NULL, "grace_pair" = NULL,
  "family_key" = NULL WHERE "user" = OLD."id";
 END"#,
@@ -310,6 +334,7 @@ BEGIN
  DELETE FROM "_push_devices" WHERE "user" = OLD."id";
  DELETE FROM "_operator_grants" WHERE "user" = OLD."id";
  DELETE FROM "_user_tags" WHERE "user" = OLD."id";
+ DELETE FROM "_session_dead_pairs" WHERE "session" IN (SELECT "id" FROM "_sessions" WHERE "user" = OLD."id");
  UPDATE "_sessions" SET "refresh_hash" = NULL, "prev_hash" = NULL, "prev_until" = NULL, "grace_pair" = NULL,
  "family_key" = NULL WHERE "user" = OLD."id";
 END"#,
@@ -489,6 +514,17 @@ pub fn install(db: &Database) -> AuthResult<()> {
         )?;
         if !packaged {
             return Err(WriteError::Storage("the table _sessions has an older shape (no package); start with a new data directory".into()));
+        }
+        // The state of an open refresh anchor (G114): each refresh reads it, so a table without it stops the start.
+        let generations: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_xinfo('_sessions') WHERE name = 'high_generation' AND type = 'INTEGER')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !generations {
+            return Err(WriteError::Storage(
+                "the table _sessions has an older shape (no high_generation); start with a new data directory".into(),
+            ));
         }
         // A user that a package made has no password and the mark `package_made_at`, which makes it no pending invite.
         let package_made: bool = tx.query_row(
