@@ -523,6 +523,18 @@ fn a_row_of_a_gone_key_is_listed_and_can_be_removed() {
     assert_eq!((status, &answer["error"]["code"]), (404, &json!("unknown_setting")), "{answer}");
     let (status, answer) = call("DELETE", path, &other, None);
     assert_eq!((status, &answer["error"]["code"]), (403, &json!("forbidden")), "{answer}");
+    // The group comes before the read of the row: a caller without it does not learn which rows exist.
+    let absent = "/api/ferrobase/v1/operator/settings/pkg.gone.absent";
+    let (status, answer) = call("DELETE", absent, &other, None);
+    assert_eq!((status, &answer["error"]["code"]), (403, &json!("forbidden")), "{answer}");
+    let (status, answer) = call("DELETE", absent, &holder, None);
+    assert_eq!((status, &answer["error"]["code"]), (404, &json!("unknown_setting")), "{answer}");
+    let refused: i64 = database(app.data.path())
+        .query_row("SELECT count(*) FROM _auth_events WHERE event = 'operator.settings.removed' AND detail LIKE '%forbidden%'", [], |row| {
+            row.get(0)
+        })
+        .expect("the events");
+    assert_eq!(refused, 2, "each refusal writes its event");
     let removed = |dry_run: bool| {
         json!({"key": "pkg.gone.color", "removed": true, "source": "default", "appliesAt": "restart", "pending": false,
             "dryRun": dry_run})

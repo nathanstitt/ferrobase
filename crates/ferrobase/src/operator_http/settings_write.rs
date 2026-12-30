@@ -554,7 +554,11 @@ async fn remove_gone(
     }
     let need = WriteNeed::Groups(groups);
 
-    let (auth, wanted) = (checked.auth.clone(), key.clone());
+    let kind = "operator.settings.removed";
+    let group = GateGroup::Before { need: need.clone(), call_group: call_group.clone(), event: kind, function: "remove" };
+    let gated = gate::open(api, checked, OpRoute::SettingsRemove, parts, body, group, logged).await?;
+    // The group comes first: a caller without it does not learn which rows exist.
+    let (auth, wanted) = (gated.caller.auth.clone(), key.clone());
     let found = ferrobase_log::spawn_blocking(move || {
         let rows = auth.database().auth_read(rows_in).map_err(|error| storage(&error.into()))?;
         Ok(rows.rows.contains_key(&wanted) || rows.not_json.contains_key(&wanted))
@@ -566,9 +570,6 @@ async fn remove_gone(
         return Err(unknown_setting());
     }
 
-    let kind = "operator.settings.removed";
-    let group = GateGroup::Before { need: need.clone(), call_group: call_group.clone(), event: kind, function: "remove" };
-    let gated = gate::open(api, checked, OpRoute::SettingsRemove, parts, body, group, logged).await?;
     let dry_run = dry_run_of(parts)?;
     let answer = |removed: bool| {
         json_answer(&json!({
