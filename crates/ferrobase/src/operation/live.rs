@@ -105,9 +105,9 @@ pub(crate) struct Operations {
     starting: tokio::sync::watch::Sender<usize>,
     /// The task of the operation that runs, or that ran last.
     task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// The id of each operation whose task is not over. A task adds its own id at its start and only that task takes it
-    /// out, after its last write and after the one-run mutex is free: `wait_end` ends on that, also when the row was not
-    /// written. Each change wakes `package.ops` with `wait`, which reads the row again.
+    /// The id of each operation of this process whose task is over. Only that task adds it, after its last write and after
+    /// the one-run mutex is free: `wait_end` and `package.ops` with `wait` end on that, also when the row was not written.
+    /// A set of the tasks that run would not do: a row is written a short time before its task starts.
     ends: tokio::sync::watch::Sender<BTreeSet<String>>,
 }
 
@@ -567,6 +567,15 @@ async fn row_of(database: Arc<Database>, id: String) -> Result<OpRow, AuthError>
         .ok_or_else(|| AuthError::new("operation_unknown", 404, format!("no operation has the id {id}")))
 }
 
+/// The row of an operation whose task is over: `operation_end_unrecorded` when it is still active.
+fn ended(row: OpRow) -> Result<OpRow, AuthError> {
+    if matches!(row.state, OpState::Planned | OpState::Running) {
+        let message = format!("the task of the operation {} is over, and the end of its row was not written", row.id);
+        return Err(AuthError::new("operation_end_unrecorded", 500, message));
+    }
+    Ok(row)
+}
+
 /// The answer of a refusal of a plan: `{refused: {code, message, details}}`. Its code is a code of the planner or of a
 /// step-1 check, which the CLI shows as it shows a refusal with no server.
 fn refusal(refused: &OpRefused) -> Value {
@@ -804,7 +813,8 @@ impl Operations {
         self.begin(request).await
     }
 
-    /// The row of the operation `id` when it ended: after its task too, so the one-run mutex of it is free.
+    /// The row of the operation `id` when it ended: after its task too, so the one-run mutex of it is free. `id` is an
+    /// operation that this process started (the answer of `run_system`).
     ///
     /// # Errors
     /// `operation_unknown`, a storage error, `operation_end_unrecorded` when the task is over and the row is still
@@ -814,17 +824,21 @@ impl Operations {
         let database = self.parts.database.upgrade().ok_or_else(stopping)?;
         let mut ends = self.ends.subscribe();
         let mut stop = self.stop.subscribe();
-        tokio::select! {
-            biased;
-            over = ends.wait_for(|running| !running.contains(id)) => { over.map_err(|_| stopping())?; }
-            _ = stop.wait_for(|stopped| *stopped) => return Err(stopping()),
+        loop {
+            // Read before the row: a task that was over then has made its last write.
+            let over = ends.borrow_and_update().contains(id);
+            let row = row_of(database.clone(), id.to_string()).await?;
+            if over {
+                return ended(row);
+            }
+            if *stop.borrow() {
+                return Err(stopping());
+            }
+            tokio::select! {
+                changed = ends.changed() => if changed.is_err() { return Err(stopping()) },
+                _ = stop.wait_for(|stopped| *stopped) => {}
+            }
         }
-        let row = row_of(database, id.to_string()).await?;
-        if matches!(row.state, OpState::Planned | OpState::Running) {
-            let message = format!("the task of the operation {id} is over, and the end of its row was not written");
-            return Err(AuthError::new("operation_end_unrecorded", 500, message));
-        }
-        Ok(row)
     }
 
     /// Steps 1 and 2 of one request, and the task of the other steps.
@@ -898,9 +912,6 @@ impl Operations {
     fn spawn_task(self: &Arc<Self>, task: Task, ended: Option<tokio::sync::oneshot::Sender<()>>) -> tokio::task::JoinHandle<()> {
         let this = self.clone();
         let (database, id) = (task.context.database.clone(), task.id.clone());
-        self.ends.send_modify(|running| {
-            running.insert(id.clone());
-        });
         ferrobase_log::spawn(async move {
             let run = std::panic::AssertUnwindSafe(this.run_task(task));
             if futures_util::FutureExt::catch_unwind(run).await.is_err() {
@@ -921,8 +932,8 @@ impl Operations {
                 }
             }
             // The task is over: its guard of the one-run mutex is dropped, and its last write was tried.
-            this.ends.send_modify(|running| {
-                running.remove(&id);
+            this.ends.send_modify(|over| {
+                over.insert(id);
             });
             if let Some(ended) = ended {
                 let _ = ended.send(());
@@ -1853,11 +1864,14 @@ impl Operations {
         let mut ends = self.ends.subscribe();
         let mut stop = self.stop.subscribe();
         loop {
-            ends.borrow_and_update();
+            let over = ends.borrow_and_update().contains(&id);
             let row = row_of(database.clone(), id.clone()).await?;
             let active = matches!(row.state, OpState::Planned | OpState::Running);
             if !wait || !active || *stop.borrow() {
                 return serde_json::to_value(row).map_err(storage);
+            }
+            if over {
+                return serde_json::to_value(ended(row)?).map_err(storage);
             }
             tokio::select! {
                 changed = ends.changed() => if changed.is_err() { return Err(stopping()) },

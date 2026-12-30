@@ -681,6 +681,21 @@ async fn an_unrecorded_end_ends_the_system_wait() {
     serving.wait_line(|line| line.contains("operation_end_unrecorded"));
 }
 
+/// The same for the command through the server, which waits with `package.ops`: it ends with the code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unrecorded_end_ends_the_wait_of_the_command() {
+    let OldCrm { registry, fixture, serving, .. } = OldCrm::start(&[]).await;
+    drop(serving);
+    let mut env = registry_env(&registry);
+    env.push(("FERROBASE_TEST_OP_FAULT", "end".to_string()));
+    let _serving = fixture.serve(&env);
+    let run = fixture.op_async(&["upgrade", "crm@^1"]).await;
+    // An error of a control op has its code at the start of the message, not in `code`.
+    let answer = run.json();
+    let message = answer["message"].as_str().unwrap_or_default();
+    assert!(run.code == Some(1) && message.starts_with("operation_end_unrecorded: "), "{}\n{}", run.stdout, run.stderr);
+}
+
 // ---- L1 ----
 
 /// L1: an npm install on a running server: the client gets 4005, and the route that imports `debug` answers with no
