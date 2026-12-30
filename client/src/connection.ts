@@ -64,6 +64,7 @@ import { type ChannelHandle, type ChannelHandlers, createChannels } from './chan
 import { createWatches, type WatchHandlers } from './watch.ts'
 import type { Auth } from './auth/index.ts'
 import { type AuthLink, authLinkOf, type TokenReason } from './auth/link.ts'
+import { sessionOfToken } from './auth/token-claims.ts'
 
 /**
  * What a subscription asks the server for. `orderBy` makes it an ordered subscription, a window
@@ -852,6 +853,8 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     let readyAuth: ReadyAuth | null = null
     // The server refused the last `hello` token (close 4002) and no `ready` came since: one more 4002 stops.
     let refusedOnce = false
+    // The session of the token that the current socket sent in its `hello`; null for a token with no `sid`.
+    let socketSession: string | null = null
     // Each token request of `open` has a number: an answer for an older one is dropped.
     let tokenAttempt = 0
     // The end of the wait for a sign-in, while the token source has no token (an `Auth` that is signed out).
@@ -2345,6 +2348,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         const ws = (options.webSocketFactory ?? ((url) => new WebSocket(url)))(options.url)
         ws.binaryType = 'arraybuffer'
         socket = ws
+        socketSession = sessionOfToken(token)
         ws.addEventListener('open', () => {
             if (socket === ws) {
                 armKeepalive(ws)
@@ -2393,7 +2397,8 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     // second 4002 in sequence stops as 4003 does. 4003, the session ended,
     // stops and signs out with no reconnect, and keeps the queue (ruling R-d). 4004, the role or the MFA state changed,
     // connects again after 0 to 1 s. 1009 and the frame that caused it: see `failRefusedFrame`. Every other code, 1013
-    // and 4000 too, is a reconnect with the back-off.
+    // and 4000 too, is a reconnect with the back-off. After `close()` or `signOut()` no code counts. A 4002 or 4003 of
+    // a session that is no longer current (`AuthLink.isCurrent`) is a normal close.
     // The token of the connection changes its user: an impersonation starts or ends (1c spec section 25). The socket
     // closes and the connection connects again at once with the new token; each subscription takes a snapshot of the
     // new user. A write with no answer ends with `closed`: it may be applied as the user before, and it must not go out
@@ -2437,6 +2442,8 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         stopWaiting?.()
         stopWaiting = null
         connectionUser = null
+        // A refusal of the token before is not "the one before" of a refusal of the new one.
+        refusedOnce = false
         open()
     }
 
@@ -2448,6 +2455,17 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         channels.socketClosed()
         yjs.sink()?.socketClosed()
         watches.socketClosed()
+        // The app closed the connection: a late close of its socket, whatever the code, says nothing about the session
+        // that is current now. Only the bookkeeping of the socket is left.
+        if (stopped) {
+            code = undefined
+        }
+        // The same for a session that a sign-in or the end of an impersonation replaced: a normal close, and the next
+        // socket takes the token of the current session.
+        if ((code === 4002 || code === 4003) && link !== null && !link.isCurrent(socketSession)) {
+            code = undefined
+            refusal = null
+        }
         if (code === 4001) {
             failPermanently(new FerrobaseError('unsupported_protocol', 'The server closed the connection: it does not serve this protocol version'))
             return
@@ -2463,7 +2481,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         }
         // 4003 of an impersonation session ends the impersonation only: the connection connects again with the own
         // session (1c spec section 21), through the identity change that the end reports.
-        if (code === 4003 && core === null && link !== null && link.impersonationEnded()) {
+        if (code === 4003 && core === null && link !== null && link.impersonationEnded(socketSession)) {
             refusal = null
         } else if (code === 4003) {
             stopSignedOut(refusal ?? new FerrobaseError('session_ended', 'The server ended the session of the connection'))
@@ -2640,7 +2658,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     function stopSignedOut(error: FerrobaseError) {
         stopEnded(error, 'The session ended; the write stays in the queue for the next sign-in of this user')
         if (link !== null) {
-            void link.sessionEnded()
+            void link.sessionEnded(socketSession)
         }
     }
 

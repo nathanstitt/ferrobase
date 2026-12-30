@@ -35,6 +35,8 @@ export interface Impersonation {
     stopImpersonation(): Promise<void>
     /** The impersonation token while it is live, else null (an expired one ends here). */
     token(): string | null
+    /** The session id of the live impersonation, or null. */
+    session(): string | null
     /** Ends the impersonation here, with no request (a sign-out, a close 4003). True when one was live. */
     drop(): boolean
     /** See `AuthLink.onIdentityChange`. */
@@ -116,6 +118,7 @@ export function impersonation(context: ImpersonationContext): Impersonation {
             }
             return live.accessToken
         },
+        session: () => live?.session.id ?? null,
         drop,
         onIdentityChange(listener) {
             listeners.add(listener)

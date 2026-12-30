@@ -1628,7 +1628,7 @@ describe('an account delete and the browser storage (G147)', () => {
             session.set(INFLIGHT_WRITES_KEY, inflight('u1', 'other'))
             // The server ends the sessions at a delete: the close of a socket can come before the answer.
             server.deleting = async () => {
-                await authLinkOf(auth)?.sessionEnded()
+                await authLinkOf(auth)?.sessionEnded(null)
             }
             await auth.deleteAccount()
             expect([...session.values()]).toEqual([inflight('other')])
@@ -1646,7 +1646,7 @@ describe('an account delete and the browser storage (G147)', () => {
             // No session answer came to this tab yet: the refresh of the delete brings the first one.
             const auth = tab()
             server.deleting = async () => {
-                await authLinkOf(auth)?.sessionEnded()
+                await authLinkOf(auth)?.sessionEnded(null)
             }
             await auth.deleteAccount()
             await written()
