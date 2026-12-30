@@ -12,6 +12,7 @@ use anyhow::Context as _;
 use ferrobase_auth::operator::TokenStepUp;
 use ferrobase_config::{EnvValues, Layers, Place, Raw, Registry, Source, shown_key};
 use ferrobase_data::connection;
+use rusqlite::Connection;
 use serde_json::Value;
 
 use crate::{
@@ -136,8 +137,8 @@ fn package_of(key: &str) -> Option<&str> {
 pub struct StoredRows {
     /// The rows whose value is JSON.
     pub rows: BTreeMap<String, StoredRow>,
-    /// The keys whose value is not JSON.
-    pub not_json: Vec<String>,
+    /// The rows whose value is not JSON; the value here is `null`.
+    pub not_json: BTreeMap<String, StoredRow>,
     /// The database could not be read, so the rows are not known.
     pub unread: bool,
 }
@@ -168,26 +169,26 @@ pub fn read_rows(data: &Path) -> StoredRows {
 }
 
 fn try_read(data: &Path) -> anyhow::Result<StoredRows> {
-    let mut stored = StoredRows::default();
-    let Some(file) = database_file(data)? else { return Ok(stored) };
+    let Some(file) = database_file(data)? else { return Ok(StoredRows::default()) };
     let conn = connection::open_unchanged(&file, false).with_context(|| format!("cannot open {} to read", file.display()))?;
     if !has_table(&conn, "_settings")? {
-        return Ok(stored);
+        return Ok(StoredRows::default());
     }
-    let mut statement = conn.prepare("SELECT key, value, updated_at, updated_by FROM _settings ORDER BY key")?;
+    Ok(rows_in(&conn)?)
+}
+
+/// The rows of `_settings` that are settings, on a connection of a database that has the table.
+pub(crate) fn rows_in(conn: &Connection) -> rusqlite::Result<StoredRows> {
+    let mut stored = StoredRows::default();
+    let mut statement = conn.prepare("SELECT key, value, updated_at, updated_by FROM _settings WHERE instr(key, '.') > 0")?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
-        let key: String = row.get(0)?;
-        if !key.contains('.') {
-            continue;
-        }
-        let text: String = row.get(1)?;
+        let (key, text): (String, String) = (row.get(0)?, row.get(1)?);
+        let (updated_at, updated_by) = (row.get(2)?, row.get(3)?);
         match ferrobase_json::from_str(&text) {
-            Ok(value) => {
-                stored.rows.insert(key, StoredRow { value, updated_at: row.get(2)?, updated_by: row.get(3)? });
-            }
-            Err(_) => stored.not_json.push(key),
-        }
+            Ok(value) => stored.rows.insert(key, StoredRow { value, updated_at, updated_by }),
+            Err(_) => stored.not_json.insert(key, StoredRow { value: Value::Null, updated_at, updated_by }),
+        };
     }
     Ok(stored)
 }
@@ -222,7 +223,7 @@ pub(crate) fn layer(data: &Path) -> (BTreeMap<String, Raw>, BTreeMap<String, Str
     let stored = read_rows(data);
     let (mut layer, mut ignored) = (BTreeMap::new(), BTreeMap::new());
     let values = stored.rows.into_iter().map(|(key, row)| (key, Some(raw_of(&row.value))));
-    for (key, raw) in values.chain(stored.not_json.into_iter().map(|key| (key, None))) {
+    for (key, raw) in values.chain(stored.not_json.into_keys().map(|key| (key, None))) {
         let known = core_entry(&key).is_some_and(|entry| !entry.secret) || package_of(&key).is_some();
         if !known {
             ignore(&mut ignored, &key, "off_allowlist");

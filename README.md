@@ -1748,7 +1748,7 @@ An app screen can call operator functions as a signed-in user. A script can call
 | `GET backups?from=target\|pre-migration` | `backups` | `{sets: [{id, kind, at, bytes, blobs}]}`; `target` is the default |
 | `GET mfa` | `mfa` | `{requireMfa}` |
 | `PUT mfa` with `{requireMfa, dryRun?}` | `mfa`; see "Write of `requireMfa`" | `{requireMfa, dryRun}` |
-| `GET settings` | a `settings:` or `secrets:` group | `{keys: [{key, value, secret, set, source, writable, appliesAt}]}`, in key order; see "Settings" |
+| `GET settings` | a `settings:` or `secrets:` group | `{keys: [{key, value, secret, set, source, writable, lock, stored, pending, appliesAt}]}`, in key order; see "Settings" |
 | `PUT settings/<key>` with `{value, dryRun?}` | by the key; see "Settings writes" | `{key, value, source, appliesAt, pending, dryRun}` |
 | `DELETE settings/<key>?dryRun=true\|false` | by the key; see "Settings writes" | `{key, removed, source, appliesAt, pending, dryRun}` |
 
@@ -1760,7 +1760,17 @@ An app screen can call operator functions as a signed-in user. A script can call
   - `value` of a secret is `null`. `set` is true when a source other than the default gives a value.
   - `source` is `flag`, `supervisor`, `env`, `dotenv`, `file`, `packageJson`, `database` or `default`.
   - `supervisor` is a value of the plan of a router or of the supervisor of a shard.
-  - `writable` is `false` for each key. `appliesAt` is `restart`, or `now` for a secret that needs no restart.
+  - `appliesAt` is `now` for `api.tokenStepUp`, `upgrades.auto`, `upgrades.window`, `upgrades.timeZone` and a secret that needs no restart. Else it is `restart`.
+  - A `now` key shows the `value` and the `source` in use. A `restart` key shows those of the start.
+  - `writable` is true when this caller can write the key: the key is writable, the caller has its groups (see "Settings writes"), `lock` is `null`, and the server is not an org of a shard. A screen can still get 400 `invalid_value` for a value, and must do a step-up.
+  - `lock` tells why no caller can write the key. A screen shows these labels:
+    - `deployment`: "set by the deployment". A flag, the environment, `.env` or the configuration file sets the key. An endpoint key also has this lock while the environment or `.env` sets a secret of its section.
+    - `supervisor`: the plan of a router or the supervisor of a shard sets the key.
+    - `notAllowed`: the key is not writable.
+    - `null`: there is no lock.
+  - `stored` is the value in the database now, or `null`: `{value, updatedAt, updatedBy, ignored}`. The `value` of a secret is `null`. A secret that the deployment also sets has `stored: null`. `ignored` is true for a value that the start did not use. An org of a shard has no stored settings, but it can have a stored secret.
+  - `pending` is true when a restart is necessary for the stored values: a `restart` key whose value with the stored values of now is not the value of the start, or a stored secret that needs a restart and is newer than the start. It is false after the removal of such a secret.
+  - The sensitive keys are `mail.smtp.username`, `mail.smtp.host`, `backup.s3.accessKeyId` and `backup.s3.endpoint`. A caller who does not have the groups to write one gets `null` as its `value` and as its stored `value`.
 - **Settings writes.** `PUT settings/<key>` stores a value in the database, and `DELETE settings/<key>` removes the stored value. A stored value is below a flag, the environment, `.env` and the configuration file, and above `package.json`. A secret has its own rules: see "Secrets" below.
   - **Keys.** These keys are writable: `api.tokenStepUp`; `upgrades.auto`, `upgrades.window` and `upgrades.timeZone`; `backup.schedule`, `backup.keep`, `backup.target` and `backup.s3.{bucket,endpoint,region,prefix,pathStyle,accessKeyId}`; `mail.from`, `mail.replyTo`, `mail.transport` and `mail.smtp.{host,port,security,username,pool,timeoutSeconds}`; and each declared key `pkg.<name>.<key>` of an installed package that is not a secret.
   - **Groups.** A key needs `settings:<section>`. An `upgrades.*` key needs `settings:upgrades` and `packages`. An endpoint key can send a secret of its section to another host: `mail.transport`, `mail.smtp.*`, `backup.target`, `backup.s3.*` and each `pkg.<name>.<key>`. It needs a superuser, or `settings:<section>` and `secrets:<section>`. Only a superuser in a session can write `api.tokenStepUp`; an API token gets 403 `reauth_required` with the `reason` `session_only`, also with a grant.

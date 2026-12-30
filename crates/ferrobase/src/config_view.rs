@@ -21,7 +21,6 @@ pub struct ConfigSnapshot {
     /// The installed set of the start: some defaults follow the packages.
     pub(crate) packages: Vec<Package>,
     /// The time of the start on the clock of auth, in ms.
-    #[expect(dead_code, reason = "GET operator/settings reads it for `pending` (plan G16 PR 3, ruling 16)")]
     pub(crate) started_at: i64,
 }
 

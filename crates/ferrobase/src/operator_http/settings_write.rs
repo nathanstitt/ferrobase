@@ -17,7 +17,7 @@ use ferrobase_auth::operator_grants::StepUpNeed;
 use ferrobase_auth::operator_settings::{MAX_SETTING_JSON, SecretCheck, SettingChange, SettingCheck, SettingWrite, WriteNeed};
 use ferrobase_auth::ops::{operator_mfa_check, operator_mfa_set};
 use ferrobase_auth::{Auth, AuthError};
-use ferrobase_config::{EnvValues, Layers, Place, Source};
+use ferrobase_config::{EnvValues, Layers, Place, Registry, Source};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -75,6 +75,26 @@ pub(crate) fn needs(key: &str, entry: &AllowEntry) -> WriteNeed {
     } else {
         WriteNeed::Groups(groups(&[settings]))
     }
+}
+
+/// The source above the stored values that locks `key`, in `bare`, the layers of the start with no stored row. For an
+/// endpoint key it can be the source of a secret of its section (C1): then the first value is the key of that secret.
+pub(super) fn deployment_source<'a>(
+    registry: &'a Registry,
+    bare: &Layers,
+    key: &str,
+    entry: Option<&AllowEntry>,
+) -> Option<(Option<&'a str>, Source)> {
+    let own = bare.secret_source(registry, key).or_else(|| bare.raw(registry, key).map(|(_, source)| source));
+    if let Some(source) = own.filter(|source| *source != Source::Package) {
+        return Some((None, source));
+    }
+    let entry = entry.filter(|entry| entry.endpoint)?;
+    let prefix = format!("{}.", entry.section.name());
+    registry
+        .keys()
+        .filter(|spec| spec.place == Place::Secret && spec.key.starts_with(&prefix))
+        .find_map(|spec| bare.secret_source(registry, spec.key).map(|source| (Some(spec.key), source)))
 }
 
 /// The layers of the start with the stored rows `rows` in place of those of the start. A row off the allowlist is in no
@@ -182,7 +202,6 @@ pub(crate) fn effective(
 ///
 /// # Errors
 /// As [`effective`].
-#[expect(dead_code, reason = "GET operator/settings reads it for `value` and `pending` (plan G16 PR 3, ruling 16)")]
 pub(crate) fn effective_all(
     snapshot: &ConfigSnapshot,
     rows: &BTreeMap<String, Value>,
@@ -320,22 +339,9 @@ impl Judge {
         let Judge { config, key, entry, .. } = self;
         let mut bare = layers.clone();
         bare.stored.clear();
-        if let Some((_, source)) = bare.raw(&config.registry, key)
-            && source != Source::Package
-        {
-            return Err(set_by_deployment(format!("the setting {key} is set by {}", source_words(&source))));
-        }
-        if !entry.endpoint {
-            return Ok(());
-        }
-        let prefix = format!("{}.", entry.section.name());
-        let secret = config
-            .registry
-            .keys()
-            .filter(|spec| spec.place == Place::Secret && spec.key.starts_with(&prefix))
-            .find_map(|spec| layers.secret_source(&config.registry, spec.key).map(|source| (spec.key.to_string(), source)));
-        match secret {
-            Some((secret, source)) => {
+        match deployment_source(&config.registry, &bare, key, Some(entry)) {
+            Some((None, source)) => Err(set_by_deployment(format!("the setting {key} is set by {}", source_words(&source)))),
+            Some((Some(secret), source)) => {
                 Err(set_by_deployment(format!("the setting {key} can send the secret {secret}, which is set by {}", source_words(&source))))
             }
             None => Ok(()),
