@@ -549,16 +549,23 @@ fn crm_answer(version: &str) -> (u16, String) {
 
 // ---- the system path of an automatic upgrade ----
 
-/// `POST operator/_test/system-op` as `ann`: the dry run, `{refused}`, or the row of the ended operation.
-async fn system_op(url: String, token: String, body: Value) -> Value {
+/// `POST operator/_test/system-op` as `ann`: the status and the body, which is the dry run, `{refused}`, the row of the
+/// ended operation or an error. `HANG_GUARD` bounds a wait that does not end.
+async fn system_op(url: String, token: String, body: Value) -> (u16, Value) {
     ferrobase_log::spawn_blocking(move || {
-        let request = ureq::post(&url).set("authorization", &format!("Bearer {token}")).set("content-type", "application/json");
-        let response = request.send_string(&body.to_string()).unwrap_or_else(|error| panic!("the system operation: {error}"));
-        serde_json::from_str(&response.into_string().unwrap()).unwrap()
+        let request =
+            ureq::post(&url).timeout(HANG_GUARD).set("authorization", &format!("Bearer {token}")).set("content-type", "application/json");
+        let response = match request.send_string(&body.to_string()) {
+            Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+            Err(error) => panic!("the system operation: {error}"),
+        };
+        (response.status(), serde_json::from_str(&response.into_string().unwrap()).unwrap())
     })
     .await
     .unwrap()
 }
+
+const SYSTEM_OP: &str = "/api/ferrobase/v1/operator/_test/system-op";
 
 /// A serve with `crm` 1.0.0 installed with the range `^1`, after which the registry has 1.1.0 and 2.0.0 too.
 struct OldCrm {
@@ -583,7 +590,9 @@ impl OldCrm {
     }
 
     async fn system(&self, body: Value) -> Value {
-        system_op(self.serving.url("/api/ferrobase/v1/operator/_test/system-op"), self.token.clone(), body).await
+        let (status, answer) = system_op(self.serving.url(SYSTEM_OP), self.token.clone(), body).await;
+        assert_eq!(status, 200, "{answer}");
+        answer
     }
 
     /// The stored version and range of `crm`.
@@ -654,6 +663,22 @@ async fn the_upgrade_only_fault_spares_the_downgrade() {
     let back = crm.system(json!({"kind": "downgrade", "specs": ["crm@1.0.0"], "keepRange": true, "expectFrom": {"crm": "1.1.0"}})).await;
     assert_eq!(back["state"], "done", "{back}");
     assert_eq!(crm.stored(), stored("1.0.0", "^1"));
+}
+
+/// An operation whose end is not written keeps its row `running`: the wait for it ends with an error when its task is
+/// over, and does not go on for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unrecorded_end_ends_the_system_wait() {
+    // The install runs on a server with no fault, then a server with the fault takes the upgrade.
+    let OldCrm { registry, fixture, serving, token } = OldCrm::start(&[]).await;
+    drop(serving);
+    let mut env = registry_env(&registry);
+    env.push(("FERROBASE_TEST_OP_FAULT", "end".to_string()));
+    let mut serving = fixture.serve(&env);
+    let body = json!({"kind": "upgrade", "specs": ["crm@=1.1.0"], "keepRange": true});
+    let (status, answer) = system_op(serving.url(SYSTEM_OP), token, body).await;
+    assert_eq!(status, 500, "{answer}");
+    serving.wait_line(|line| line.contains("operation_end_unrecorded"));
 }
 
 // ---- L1 ----

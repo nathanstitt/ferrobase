@@ -97,7 +97,7 @@ pub(super) async fn system_op(
         "downgrade" => OpKind::Downgrade,
         _ => return Err(invalid()),
     };
-    let Some(operations) = service.operations.clone() else {
+    let Some(operations) = service.operations.as_ref().and_then(std::sync::Weak::upgrade) else {
         return Err(Box::new(ApiError::new(503, "unavailable_here", "this server runs no package operations").response()));
     };
     // The wait of an operation holds no place of a request in flight.

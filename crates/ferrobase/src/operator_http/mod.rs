@@ -24,7 +24,7 @@ mod test_routes;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -71,7 +71,7 @@ pub struct OperatorService {
     /// True in an org of a shard, whose supervisor owns the settings.
     supervised: bool,
     /// The package operations of `serve`; `None` in `dev` and in the test server.
-    operations: Option<Arc<Operations>>,
+    operations: Option<Weak<Operations>>,
 }
 
 impl OperatorService {
@@ -93,7 +93,7 @@ impl OperatorService {
 
     /// The service with the package operations of the server.
     #[must_use]
-    pub(crate) fn with_operations(mut self, operations: Arc<Operations>) -> OperatorService {
+    pub(crate) fn with_operations(mut self, operations: Weak<Operations>) -> OperatorService {
         self.operations = Some(operations);
         self
     }

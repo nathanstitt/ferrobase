@@ -603,7 +603,7 @@ impl Instance {
             .with_upgrades(upgrades)
             .with_supervised(supervised);
         let operator = match &operations {
-            Some(operations) => operator.with_operations(operations.clone()),
+            Some(operations) => operator.with_operations(Arc::downgrade(operations)),
             None => operator,
         };
         let data_routes = data_http::router(Arc::new(

@@ -9,7 +9,7 @@
 //! one hold of the writer: the backup, the migration transaction, the release of the imported native updates and the
 //! swap; (7) the load of the update service, the close of the sockets that are now stale, then the drain of the old pool.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
         Arc, PoisonError, Weak,
@@ -105,9 +105,10 @@ pub(crate) struct Operations {
     starting: tokio::sync::watch::Sender<usize>,
     /// The task of the operation that runs, or that ran last.
     task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// The id of the operation whose task runs. It changes at the start and at the end of each task (at the end after
-    /// the one-run mutex is free): `package.ops` with `wait` and `wait_end` read the row again.
-    ends: tokio::sync::watch::Sender<Option<String>>,
+    /// The id of each operation whose task is not over. A task adds its own id at its start and only that task takes it
+    /// out, after its last write and after the one-run mutex is free: `wait_end` ends on that, also when the row was not
+    /// written. Each change wakes `package.ops` with `wait`, which reads the row again.
+    ends: tokio::sync::watch::Sender<BTreeSet<String>>,
 }
 
 /// The strong handles of one operation, taken at its start and held to its end.
@@ -593,7 +594,7 @@ impl Operations {
             stop: tokio::sync::watch::Sender::new(false),
             starting: tokio::sync::watch::Sender::new(0),
             task: std::sync::Mutex::new(None),
-            ends: tokio::sync::watch::Sender::new(None),
+            ends: tokio::sync::watch::Sender::new(BTreeSet::new()),
         })
     }
 
@@ -806,27 +807,24 @@ impl Operations {
     /// The row of the operation `id` when it ended: after its task too, so the one-run mutex of it is free.
     ///
     /// # Errors
-    /// `operation_unknown`, a storage error, or `unavailable_here` when `serve` stops before the end.
+    /// `operation_unknown`, a storage error, `operation_end_unrecorded` when the task is over and the row is still
+    /// active (its end was not written), or `unavailable_here` when `serve` stops before the end.
     #[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "the scheduler of automatic upgrades calls it"))]
     pub(crate) async fn wait_end(&self, id: &str) -> Result<OpRow, AuthError> {
         let database = self.parts.database.upgrade().ok_or_else(stopping)?;
         let mut ends = self.ends.subscribe();
         let mut stop = self.stop.subscribe();
-        loop {
-            // Read before the row: a task that ends after this read sends a change.
-            let runs = ends.borrow_and_update().as_deref() == Some(id);
-            let row = row_of(database.clone(), id.to_string()).await?;
-            if !runs && !matches!(row.state, OpState::Planned | OpState::Running) {
-                return Ok(row);
-            }
-            if *stop.borrow() {
-                return Err(stopping());
-            }
-            tokio::select! {
-                changed = ends.changed() => if changed.is_err() { return Err(stopping()) },
-                _ = stop.wait_for(|stopped| *stopped) => {}
-            }
+        tokio::select! {
+            biased;
+            over = ends.wait_for(|running| !running.contains(id)) => { over.map_err(|_| stopping())?; }
+            _ = stop.wait_for(|stopped| *stopped) => return Err(stopping()),
         }
+        let row = row_of(database, id.to_string()).await?;
+        if matches!(row.state, OpState::Planned | OpState::Running) {
+            let message = format!("the task of the operation {id} is over, and the end of its row was not written");
+            return Err(AuthError::new("operation_end_unrecorded", 500, message));
+        }
+        Ok(row)
     }
 
     /// Steps 1 and 2 of one request, and the task of the other steps.
@@ -900,7 +898,9 @@ impl Operations {
     fn spawn_task(self: &Arc<Self>, task: Task, ended: Option<tokio::sync::oneshot::Sender<()>>) -> tokio::task::JoinHandle<()> {
         let this = self.clone();
         let (database, id) = (task.context.database.clone(), task.id.clone());
-        self.ends.send_replace(Some(id.clone()));
+        self.ends.send_modify(|running| {
+            running.insert(id.clone());
+        });
         ferrobase_log::spawn(async move {
             let run = std::panic::AssertUnwindSafe(this.run_task(task));
             if futures_util::FutureExt::catch_unwind(run).await.is_err() {
@@ -920,11 +920,9 @@ impl Operations {
                     Err(error) => tracing::error!(operation = %id, error = %error.message, "the end of the operation was not recorded"),
                 }
             }
-            // The task is over, so its guard of the one-run mutex is dropped; a task that began since then keeps its id.
+            // The task is over: its guard of the one-run mutex is dropped, and its last write was tried.
             this.ends.send_modify(|running| {
-                if running.as_deref() == Some(id.as_str()) {
-                    *running = None;
-                }
+                running.remove(&id);
             });
             if let Some(ended) = ended {
                 let _ = ended.send(());
@@ -1145,7 +1143,16 @@ impl Operations {
             tracing::warn!(operation = %id, error = %error, "the build directory of the operation was not removed");
         }
         let (database, end_id, end_error) = (context.database.clone(), id.clone(), error.clone());
-        match blocking(move || database.op_end(&end_id, state, end_error.as_ref())).await {
+        let end = move || {
+            #[cfg(feature = "test-support")]
+            if fault::is(OpFault::End) {
+                return Err(ferrobase_data::database::WriteError::Storage(
+                    "the end of the operation cannot be written (test fault)".to_string(),
+                ));
+            }
+            database.op_end(&end_id, state, end_error.as_ref())
+        };
+        match blocking(end).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::error!(operation = %id, error = %error, "the end of the operation was not recorded"),
             Err(error) => tracing::error!(operation = %id, error = %error.message, "the end of the operation was not recorded"),

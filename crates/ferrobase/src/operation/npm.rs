@@ -131,7 +131,10 @@ fn classify(request: &OpRequest, installed: &[PackageRow]) -> Result<Work, PlanR
                 };
                 let package = PackageName::parse(name).map_err(|error| refusal("invalid_spec", error.to_string()))?;
                 let npm = NpmName::parse(&npm).map_err(|error| refusal(error.code, error.message))?;
-                if keep_range && let Some(range) = range_of(row) {
+                if keep_range {
+                    let range = range_of(row).ok_or_else(|| {
+                        refusal("npm_range_missing", format!("{name} has no stored range to keep; upgrade it with a range first"))
+                    })?;
                     work.kept_ranges.insert(npm.clone(), range);
                 }
                 work.asked.push(Asked { npm, request, package: Some(package) });
@@ -642,6 +645,16 @@ mod tests {
             expect_from: BTreeMap::new(),
             actor: super::super::request::Actor::Cli,
         }
+    }
+
+    /// With `keep_range`, a row with no stored range refuses: the text `=<version>` of the request would take its place,
+    /// and would pin the package.
+    #[test]
+    fn keep_range_with_no_stored_range_is_refused() {
+        let spec = Spec::parse(OpKind::Upgrade, "crm@=1.1.0").unwrap();
+        let request = OpRequest { kind: OpKind::Upgrade, specs: vec![spec], keep_range: true, ..install_of("@acme/crm") };
+        let refused = classify(&request, &[installed_row(Origin::Operator)]).map(|work| work.kept_ranges);
+        assert_eq!(refused.map_err(|error| error.code), Err("npm_range_missing"));
     }
 
     /// `package_installed` tells what changes the package: an operator package is upgraded or downgraded; a package of the
