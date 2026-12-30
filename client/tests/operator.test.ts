@@ -4,7 +4,15 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { type Auth, createAuth } from '../src/auth/index.ts'
 import { FerrobaseError } from '../src/index.ts'
-import { createOperator, GRANT_REASONS, type Operator, type OperatorMe, type OperatorOptions } from '../src/operator.ts'
+import {
+    createOperator,
+    GRANT_REASONS,
+    type Operator,
+    type OperatorMe,
+    type OperatorOptions,
+    type OperatorSetting,
+    SETTING_ERRORS,
+} from '../src/operator.ts'
 import { type AuthServer, memoryStorage, PASSWORD, startAuthServer } from './auth-server.ts'
 
 /** The seven groups of a superuser. */
@@ -51,6 +59,11 @@ function bearerFetch(bearer: string): OperatorOptions['fetch'] {
         headers.set('authorization', `Bearer ${bearer}`)
         return fetch(`${server.url}${input}`, { ...init, headers })
     }
+}
+
+/** The entry of `key` in the settings that `operator` reads. */
+async function settingOf(operator: Operator, key: string): Promise<OperatorSetting | undefined> {
+    return (await operator.settings()).keys.find((each) => each.key === key)
 }
 
 /** The FerrobaseError that `work` rejects with. */
@@ -115,7 +128,10 @@ describe('operator', () => {
     it('settings shows the api section', async () => {
         const { keys } = await rootOperator.settings()
         const stepUp = keys.find((key) => key.key === 'api.tokenStepUp')
-        expect(stepUp).toMatchObject({ value: 'required', secret: false, writable: false })
+        // A superuser in a session writes it; a token does not.
+        expect(stepUp).toMatchObject({ value: 'required', secret: false, writable: true, lock: null })
+        const script = createOperator({ fetch: bearerFetch(token) })
+        expect(await settingOf(script, 'api.tokenStepUp')).toMatchObject({ writable: false, lock: null })
     })
 
     it('a grant works for a token, and its reason shows', async () => {
@@ -194,10 +210,79 @@ describe('operator', () => {
             wrong.revokeGrant('a'),
             wrong.run('a'),
             wrong.runs(),
+            wrong.setSetting('backup.keep', 9),
+            wrong.removeSetting('backup.keep'),
+            wrong.setRequireMfa(true),
         ]
         expect(await Promise.all(calls.map(codeOf))).toEqual(calls.map(() => 'invalid_message'))
         const text = createOperator({ fetch: async () => new Response('<html>', { status: 502 }) })
         expect(await codeOf(text.me())).toBe('invalid_message')
+    })
+
+    it('a superuser writes and removes a setting', async () => {
+        await root.reauth({ password: PASSWORD })
+        const written = await rootOperator.setSetting('backup.keep', 9)
+        expect(written).toEqual({ key: 'backup.keep', value: 9, source: 'database', appliesAt: 'restart', pending: true, dryRun: false })
+        const entry = await settingOf(rootOperator, 'backup.keep')
+        expect(entry).toMatchObject({ writable: true, lock: null, pending: true, stored: { value: 9, updatedBy: rootId, ignored: false } })
+        const removed = await rootOperator.removeSetting('backup.keep')
+        expect(removed).toMatchObject({ key: 'backup.keep', removed: true, appliesAt: 'restart', pending: false, dryRun: false })
+        expect((await settingOf(rootOperator, 'backup.keep'))?.stored).toBeNull()
+    })
+
+    it('a dry run changes nothing', async () => {
+        const written = await rootOperator.setSetting('upgrades.auto', 'on', { dryRun: true })
+        expect(written).toMatchObject({ key: 'upgrades.auto', value: 'on', dryRun: true })
+        expect(await settingOf(rootOperator, 'upgrades.auto')).toMatchObject({ value: 'off', stored: null })
+        expect(await rootOperator.removeSetting('backup.keep', { dryRun: true })).toMatchObject({ removed: false, dryRun: true })
+        expect(await rootOperator.setRequireMfa(true, { dryRun: true })).toEqual({ requireMfa: true, dryRun: true })
+        expect(await rootOperator.mfa()).toEqual({ requireMfa: false })
+    })
+
+    it('a deployment value is set_by_deployment', async () => {
+        const deployed = await startAuthServer({ set: ['backup.keep=3'] })
+        try {
+            const id = await deployed.createUser('root')
+            const set = await deployed.cli(['set-superuser', '--user', id, '--on'])
+            if (!set.ok) throw new Error(`set-superuser: ${set.error.code}`)
+            const auth = createAuth({ url: deployed.url, storage: memoryStorage(), plainStorage: memoryStorage() })
+            await auth.signIn('root@example.test', PASSWORD)
+            const operator = createOperator({ fetch: auth.fetch })
+            const refused = await errorOf(operator.setSetting('backup.keep', 9))
+            expect(refused.code).toBe('set_by_deployment')
+            expect(SETTING_ERRORS.has(refused.code)).toBe(true)
+            expect(await codeOf(operator.removeSetting('backup.keep'))).toBe('set_by_deployment')
+            expect(await settingOf(operator, 'backup.keep')).toMatchObject({ value: 3, lock: 'deployment', writable: false })
+        } finally {
+            await deployed.stop()
+        }
+    })
+
+    it('an unknown key is unknown_setting', async () => {
+        expect(await codeOf(rootOperator.setSetting('nope.key', 1))).toBe('unknown_setting')
+        // The key is one path segment: a slash in it does not make another route.
+        expect(await codeOf(rootOperator.setSetting('nope/key', 1))).toBe('invalid_request')
+        expect(await codeOf(rootOperator.setSetting('operator.permissions', '{}'))).toBe('setting_not_writable')
+        const bad = await errorOf(rootOperator.setSetting('backup.keep', 'many'))
+        expect(bad.code).toBe('invalid_value')
+        expect(bad.message).toContain('backup.keep')
+    })
+
+    it('the setup question turns automatic upgrades on', async () => {
+        const answers = [
+            await rootOperator.setSetting('upgrades.auto', 'on'),
+            await rootOperator.setSetting('upgrades.window', '02:00-04:00'),
+            await rootOperator.setSetting('upgrades.timeZone', 'Europe/Berlin'),
+        ]
+        expect(answers.map((each) => each.appliesAt)).toEqual(['now', 'now', 'now'])
+        expect(await settingOf(rootOperator, 'upgrades.auto')).toMatchObject({ value: 'on', source: 'database', pending: false })
+    })
+
+    it('requireMfa is written', async () => {
+        expect(await rootOperator.setRequireMfa(true)).toEqual({ requireMfa: true, dryRun: false })
+        expect(await rootOperator.mfa()).toEqual({ requireMfa: true })
+        // Off again: the tests below sign in with a password only.
+        await rootOperator.setRequireMfa(false)
     })
 
     // Last: it moves the clock of the server past the proof of each session.
@@ -212,7 +297,11 @@ describe('operator', () => {
 })
 
 /** The types that must not compile. `tsc --noEmit` checks them; no test calls this. */
-export function rejected(operator: Operator, me: OperatorMe): void {
+export function rejected(operator: Operator, me: OperatorMe, entry: OperatorSetting): void {
+    // @ts-expect-error: each field of a setting is read-only
+    entry.lock = null
+    // @ts-expect-error: requireMfa is a boolean
+    void operator.setRequireMfa('yes')
     // @ts-expect-error: not an operator group
     void operator.createGrant({ group: 'nope' })
     // @ts-expect-error: each type of an answer is read-only
