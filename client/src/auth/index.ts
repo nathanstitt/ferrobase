@@ -140,10 +140,13 @@ export { STORAGE_TIMEOUT_MS } from './storage.ts'
 /** The longest delay of a timer. */
 const MAX_TIMER_MS = 2 ** 31 - 1
 
-/** `store` as the auth module uses it: the calls of one key run in order, and each has a time limit. */
-function orderedStorage(store: TokenStorage, timeoutMs: number): TokenStorage {
+/**
+ * `store` as the auth module uses it: the calls of one key run in order, and each has a time limit. `readsUnsaved` is for
+ * the key store only (see {@link timedStorage}).
+ */
+function orderedStorage(store: TokenStorage, timeoutMs: number, readsUnsaved = false): TokenStorage {
     const order = inKeyOrder(timeoutMs)
-    return keyOrdered(timedStorage(store, timeoutMs, order), order)
+    return keyOrdered(timedStorage(store, timeoutMs, order, readsUnsaved), order)
 }
 
 /**
@@ -155,11 +158,12 @@ function orderedStorage(store: TokenStorage, timeoutMs: number): TokenStorage {
  * late refresh token never stays after the removal of a sign-out. That write runs in `order`, as each other call of the
  * key.
  *
- * While the store does not have the value of the latest write (the write runs or failed, or an older one landed after
- * it), `get` gives that value and not the old one of the store: the server permits one second use of a refresh token,
- * and then ends the session (G153). The key leaves this memory when the store has the value.
+ * With `readsUnsaved`, while the store does not have the value of the latest write (the write runs or failed, or an
+ * older one landed after it), `get` gives that value and not the old one of the store: the server permits one second use
+ * of a refresh token, and then ends the session (G153). The key leaves this memory when the store has the value. Not for
+ * the plain store: the tabs share `localStorage`, and a value of this memory would hide a newer one of another tab.
  */
-function timedStorage(store: TokenStorage, timeoutMs: number, order: KeyOrder): TokenStorage {
+function timedStorage(store: TokenStorage, timeoutMs: number, order: KeyOrder, readsUnsaved: boolean): TokenStorage {
     // Each key whose latest value the store may not have. `latest` is a new object for each call of `set`, so that two
     // writes of one value are not the same; `running` counts the writes that did not settle, each of which can still
     // change the store.
@@ -220,8 +224,8 @@ function timedStorage(store: TokenStorage, timeoutMs: number, order: KeyOrder): 
     }
     return {
         get: (key) => {
-            const entry = unsaved.get(key)
-            return entry === undefined ? limited(store.get(key), 'answer a read') : Promise.resolve(entry.latest.value)
+            const entry = readsUnsaved ? unsaved.get(key) : undefined
+            return entry === undefined ?limited(store.get(key), 'answer a read') : Promise.resolve(entry.latest.value)
         },
         set: (key, value) => limited(write(key, value), 'answer a write'),
     }
@@ -398,7 +402,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
     if (!Number.isInteger(storageTimeoutMs) || storageTimeoutMs < 1 || storageTimeoutMs > MAX_TIMER_MS) {
         throw new TypeError(`createAuth: storageTimeoutMs must be an integer from 1 to ${MAX_TIMER_MS}, not ${String(storageTimeoutMs)}`)
     }
-    const storage = orderedStorage(options.storage ?? memoryStorage(), storageTimeoutMs)
+    const storage = orderedStorage(options.storage ?? memoryStorage(), storageTimeoutMs, true)
     const plainStorage = orderedStorage(options.plainStorage ?? localStorageOf() ?? memoryStorage(), storageTimeoutMs)
     const store = createAuthStore()
     const keys = keysOf(base)
@@ -496,13 +500,9 @@ export function createAuth(options: CreateAuthOptions): Auth {
                 await dropDeletedWrites()
                 return !dropped()
             } catch (error) {
-                // A write failed and refuses the sign-in: no token stays, of the user before or of this one (G153). The
-                // removal makes a read give null, and the store gets it now, or after the write that still runs. A
-                // refresh keeps its token: it is the only one of the session that the server still takes.
-                if (signIn) {
-                    storedSession = null
-                    await storage.set(keys.refresh, null).catch(reportKept)
-                }
+                // A write failed. A refresh keeps its token: it is the only one of the session that the server still
+                // takes.
+                if (signIn) await refuseSignIn(answer.user.id, !dropped())
                 throw error
             }
         })
@@ -520,6 +520,29 @@ export function createAuth(options: CreateAuthOptions): Auth {
         access = { token: answer.accessToken, expiresAt: answer.expiresAt, offset: clockOffsetOf(answer.accessToken, Date.now()) }
         store.update({ state: 'signedIn', user: answer.user, session: answer.session, pending: null, lastUserId: answer.user.id })
         return true
+    }
+
+    // A sign-in of `user` that a store write refused: no token stays, of the user before or of this one (G153). The
+    // removal makes a read give null, and the store gets it now, or after the write that still runs. While the sign-in
+    // is `current` (no later sign-in or sign-out, which keeps its own state), the session in memory goes too. It did not
+    // end on the server, so it is not in `endedSessions`, and it stays live there until its idle end. The mark keeps a
+    // new process from a refresh with a token that the store could not remove; it names `user`, as `lastUserId` in the
+    // plain store does already.
+    async function refuseSignIn(user: string, current: boolean): Promise<void> {
+        storedSession = null
+        if (current) {
+            // A refresh or a `token` frame answer of the session before, asked for while the sign-in wrote, is dropped.
+            generation += 1
+            named = null
+            access = null
+            acting.drop()
+            markedSignedOut = true
+            store.update({ state: 'signedOut', user: null, session: null, pending: null })
+        }
+        await storage.set(keys.refresh, null).catch(reportKept)
+        if (!current) return
+        const mark = await plainStorage.get(signedOutKey).catch(() => null)
+        if (mark === null || !stopsEachUser(mark)) await plainStorage.set(signedOutKey, user).catch(reportKept)
     }
 
     // The session is gone on the server: `signedOut`, with `lastUserId` kept and no listener (ruling R-d). The state

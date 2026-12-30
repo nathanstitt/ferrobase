@@ -5,7 +5,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createAuth } from '../src/auth/index.ts'
-import { keysOf, type TokenStorage } from '../src/auth/storage.ts'
+import { keysOf, signedOutKeyOf, type TokenStorage } from '../src/auth/storage.ts'
 import { FerrobaseError } from '../src/protocol.ts'
 import { memoryStorage } from './auth-server.ts'
 
@@ -60,6 +60,15 @@ function switchStore() {
     }
 }
 
+/** A promise and its resolve function. */
+function deferred() {
+    let resolve: () => void = () => {}
+    const promise = new Promise<void>((done) => {
+        resolve = done
+    })
+    return { promise, resolve }
+}
+
 /** A session answer whose access token is at its end, so that the next `accessToken()` makes a refresh. */
 function answer(user: string, refreshToken: string) {
     return {
@@ -72,7 +81,7 @@ function answer(user: string, refreshToken: string) {
 }
 
 /** An auth over `store` whose server signs in `name` and rotates the token at each refresh. */
-function setup(store: ReturnType<typeof switchStore>, plainStorage: TokenStorage = memoryStorage()) {
+function setup(store: ReturnType<typeof switchStore>, plainStorage: TokenStorage = memoryStorage(), beforeRefreshAnswer: () => Promise<void> = async () => {}) {
     /** The body of each refresh: the token that the auth read. */
     const sent: unknown[] = []
     let rotations = 0
@@ -83,6 +92,7 @@ function setup(store: ReturnType<typeof switchStore>, plainStorage: TokenStorage
         if (path.endsWith('/refresh')) {
             sent.push(body)
             rotations += 1
+            await beforeRefreshAnswer()
             return new Response(JSON.stringify(answer('A', `fb_rt_A${rotations}`)))
         }
         return new Response('{}')
@@ -166,7 +176,7 @@ describe('a refused sign-in after the sign-in of another user (G153)', () => {
         await refusal
         expect(store.values.get(KEY)).toBeUndefined()
         store.setMode(() => 'ok')
-        await auth.accessToken()
+        await (await auth.signOut()).server
         expect(sent).toEqual([{}])
     })
 
@@ -194,8 +204,68 @@ describe('a refused sign-in after the sign-in of another user (G153)', () => {
         await refusal
         // The store still has the token of A: only the read hides it.
         store.setMode(() => 'ok')
-        await auth.accessToken()
+        await (await auth.signOut()).server
         expect(sent).toEqual([{}])
+    })
+
+    it('signs out the user before, with no refresh', async () => {
+        const store = switchStore()
+        const { auth, sent, refusal } = await refused(store, (value) => (value === null ? 'ok' : 'fail'))
+        await refusal
+        expect(auth.state).toBe('signedOut')
+        expect(auth.user).toBeNull()
+        await expect(auth.accessToken()).resolves.toBeNull()
+        expect(sent).toEqual([])
+    })
+
+    it('drops a refresh of the user before that answers after it', async () => {
+        const store = switchStore()
+        const plain = memoryStorage()
+        const named = deferred()
+        const namedB = deferred()
+        const plainStorage: TokenStorage = {
+            get: plain.get,
+            // Holds the first write of B, so that a refresh of A starts while the sign-in of B writes.
+            set: async (key, value) => {
+                if (value === 'B') {
+                    namedB.resolve()
+                    await named.promise
+                }
+                await plain.set(key, value)
+            },
+        }
+        const asked = deferred()
+        const answered = deferred()
+        const { auth } = setup(store, plainStorage, () => {
+            asked.resolve()
+            return answered.promise
+        })
+        await auth.signIn('A', 'pw')
+        store.setMode((value) => (value === null ? 'ok' : 'fail'))
+        const refusal = expect(auth.signIn('B', 'pw')).rejects.toMatchObject({ code: 'storage' })
+        await namedB.promise
+        const refreshed = auth.accessToken()
+        await asked.promise
+        named.resolve()
+        await refusal
+        store.setMode(() => 'ok')
+        answered.resolve()
+        await expect(refreshed).resolves.toBeNull()
+        expect(auth.state).toBe('signedOut')
+        expect(store.values.get(KEY)).toBeUndefined()
+    })
+
+    it('stops the refresh of a new process when the store cannot remove the token', async () => {
+        const store = switchStore()
+        const plainStorage = memoryStorage()
+        const first = setup(store, plainStorage)
+        await first.auth.signIn('A', 'pw')
+        store.setMode(() => 'fail')
+        await expect(first.auth.signIn('B', 'pw')).rejects.toMatchObject({ code: 'storage' })
+        const next = setup(store, plainStorage)
+        await next.auth.start()
+        expect(next.sent).toEqual([])
+        expect(next.auth.state).toBe('signedOut')
     })
 
     it('leaves no token in the store when the hung write of the new token lands late', async () => {
@@ -211,5 +281,22 @@ describe('a refused sign-in after the sign-in of another user (G153)', () => {
         store.release()
         await rewritten
         expect(store.values.get(KEY)).toBeUndefined()
+    })
+})
+
+describe('the plain store that another tab writes (G153)', () => {
+    it('gives the value of the other tab after a failed write of this one', async () => {
+        const plain = memoryStorage()
+        const mark = signedOutKeyOf(URL)
+        const plainStorage: TokenStorage = {
+            get: plain.get,
+            set: (key, value) => (key === mark ? Promise.reject(new FerrobaseError('storage', 'store fault')) : plain.set(key, value)),
+        }
+        const { auth, sent } = setup(switchStore(), plainStorage)
+        await expect(auth.signIn('A', 'pw')).rejects.toMatchObject({ code: 'storage' })
+        // Another tab signs out: this tab must not refresh.
+        await plain.set(mark, '1')
+        await expect(auth.accessToken()).resolves.toBeNull()
+        expect(sent).toEqual([])
     })
 })
