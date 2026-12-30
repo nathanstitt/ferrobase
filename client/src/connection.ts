@@ -2502,6 +2502,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         }
         unanswered.clear()
         socket = null
+        socketSession = null
         isReady = false
         subByWireId.clear()
         // Each subscription keeps its rows and its `appliedSeq` for the next socket.

@@ -380,8 +380,9 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // The access token of the session, in memory only. `expiresAt` is on the server clock; `offset` is the server time
     // minus the local time when the token came (`clockOffsetOf`), so `liveToken` judges the end on the server clock.
     let access: { token: string; expiresAt: number; offset: number } | null = null
-    // Counts the session answers that stored a refresh token, so that the end of the session before never removes it.
-    let tokensKept = 0
+    // The session of the refresh token that the last write put in `storage`, so that the end of a session never removes
+    // the token of another one. Null when this process wrote none.
+    let storedSession: string | null = null
     // The connection whose `token` frame `accessToken()` may use.
     let attached: Connection | null = null
     let starting: Promise<void> | null = null
@@ -452,12 +453,11 @@ export function createAuth(options: CreateAuthOptions): Auth {
                     await storage.set(keys.refresh, null)
                     return false
                 }
+                storedSession = answer.session.id
             }
             lastUserSet = true
             await plainStorage.set(keys.user, answer.user.id)
             await dropDeletedWrites()
-            // At the end of the writes: an end of the session before that comes while they run then leaves the token.
-            if (answer.refreshToken !== undefined && began === generation) tokensKept += 1
             return began === generation
         })
         if (!kept || began !== generation) return false
@@ -482,11 +482,12 @@ export function createAuth(options: CreateAuthOptions): Auth {
         named = null
         access = null
         acting.drop()
+        const gone = store.fields.session?.id ?? null
         store.update({ state: 'signedOut', user: null, session: null, pending: null })
-        // A sign-in that writes now comes before this removal in the order of the writes: its token stays.
-        const kept = tokensKept
+        // A sign-in that writes now comes before this removal in the order of the writes: its token stays. An unknown
+        // session (of either side) counts as the ended one.
         await inOrder(async () => {
-            if (kept === tokensKept) await storage.set(keys.refresh, null)
+            if (gone === null || storedSession === null || storedSession === gone) await storage.set(keys.refresh, null)
         }).catch((error: unknown) => globalThis.reportError?.(error))
         await dropDeletedWrites()
     }

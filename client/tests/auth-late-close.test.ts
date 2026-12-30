@@ -320,4 +320,28 @@ describe('the end of an earlier session of the same user', () => {
         expect(storage.values.size).toBe(1)
         await expectLive(auth)
     })
+
+    it('an end of the current session while its refresh stores the new token leaves no token', async () => {
+        const storage = memoryStorage()
+        let onWrite: (() => void) | null = null
+        const auth = await signedIn('alice', {
+            storage: {
+                get: storage.get,
+                async set(key, value) {
+                    if (value !== null) onWrite?.()
+                    await storage.set(key, value)
+                },
+            },
+        })
+        const current = auth.session?.id as string
+        let ended: Promise<void> | undefined
+        onWrite = () => {
+            onWrite = null
+            // The server answered the refresh, then ended the session: the close comes before the store has the token.
+            ended = authLinkOf(auth)?.sessionEnded(current)
+        }
+        await authLinkOf(auth)?.tokenFor('refused')
+        await ended
+        expect(storage.values.size).toBe(0)
+    })
 })
