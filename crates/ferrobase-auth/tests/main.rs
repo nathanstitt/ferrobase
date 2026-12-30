@@ -39,6 +39,7 @@ mod oauth_kinds;
 mod offboard;
 mod oidc;
 mod operator_grants;
+mod operator_secrets;
 mod operator_settings;
 mod operator_settings_write;
 mod operator_step_up;

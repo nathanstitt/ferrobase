@@ -57,6 +57,32 @@ pub fn need_holds(need: &WriteNeed, actor: &Actor, caller_kind: SessionKind, gro
     }
 }
 
+impl WriteNeed {
+    /// The group of the call, for the step-up and the event: the first group of the need.
+    pub(crate) fn call_group(&self) -> Option<&OperatorGroup> {
+        match self {
+            WriteNeed::SuperuserSession => None,
+            WriteNeed::Groups(needed) | WriteNeed::SuperuserOr(needed) => needed.first(),
+        }
+    }
+}
+
+/// [`need_holds`] as a refusal: `forbidden`.
+pub(crate) fn require(need: &WriteNeed, actor: &Actor, kind: SessionKind, groups: &GroupSet) -> AuthResult<()> {
+    if need_holds(need, actor, kind, groups) {
+        return Ok(());
+    }
+    Err(AuthError::new("forbidden", 403, "the operator groups of the user do not allow this change"))
+}
+
+/// An impersonation or package session changes no setting, secret or org setting.
+pub(crate) fn refuse_limited_session(kind: SessionKind) -> AuthResult<()> {
+    if matches!(kind, SessionKind::Impersonation | SessionKind::Package) {
+        return Err(AuthError::new("not_allowed", 403, "this kind of session cannot change a setting"));
+    }
+    Ok(())
+}
+
 /// One write of a stored setting.
 #[derive(Debug, Clone)]
 pub struct SettingWrite {
@@ -116,9 +142,7 @@ impl Auth {
         check: SettingCheck,
         source: &Source,
     ) -> AuthResult<SettingWritten> {
-        if matches!(caller.kind, SessionKind::Impersonation | SessionKind::Package) {
-            return Err(AuthError::new("not_allowed", 403, "this kind of session cannot change a setting"));
-        }
+        refuse_limited_session(caller.kind)?;
         let api_token = caller.kind == SessionKind::ApiToken;
         let own_session = matches!(actor, Actor::User { id, session, api_token: token, .. }
             if *id == caller.user && *session == caller.session && *token == api_token);
@@ -146,9 +170,8 @@ impl Auth {
         let written = self.db.system_write_as(actor.audit_kind(), Vec::new(), move |tx| {
             let now = timer.now_ms();
             let actor = actor_in(tx, &acting, now).map_err(|error| kept.refuse(error))?;
-            if !need_holds(&write.need, &actor, caller_kind, &groups_of(&settings.operator_permissions, &actor)) {
-                return Err(kept.refuse(AuthError::new("forbidden", 403, "the operator groups of the user do not allow this change")));
-            }
+            require(&write.need, &actor, caller_kind, &groups_of(&settings.operator_permissions, &actor))
+                .map_err(|error| kept.refuse(error))?;
             let mut rows = config_rows(tx)?;
             match &write.change {
                 SettingChange::Set(value) => rows.insert(write.key.clone(), value.clone()),
