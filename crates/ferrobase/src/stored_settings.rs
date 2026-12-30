@@ -286,8 +286,8 @@ pub fn check_section(section: &CheckSection, layers: &Layers, registry: &Registr
     }
 }
 
-/// For each of `sections` that has stored rows and does not pass its check: drops the rows of the section from the layer
-/// (never from the table) and writes one `error` line. Gives the dropped keys with the reason. `api.tokenStepUp` is
+/// For each of `sections` that has stored rows, does not pass its check with them and passes it without them: drops the
+/// rows of the section from the layer (never from the table) and writes one `error` line. Gives the dropped keys with the reason. `api.tokenStepUp` is
 /// settled earlier, when the layers are read.
 pub fn fall_back(
     layers: &mut Layers,
@@ -309,6 +309,14 @@ pub fn fall_back(
         if keys.is_empty() || check_section(section, layers, registry, ctx).is_ok() {
             continue;
         }
+        let names: Vec<&str> = keys.iter().map(String::as_str).collect();
+        // A section that fails also without its stored values has another cause: the rows stay, and the start gives the
+        // real error.
+        let mut without = layers.clone();
+        without.drop_stored(&names);
+        if check_section(section, &without, registry, ctx).is_err() {
+            continue;
+        }
         let shown: Vec<&str> = keys.iter().map(|key| shown_key(key)).collect();
         // The message of the check is not written: it can quote a value.
         tracing::error!(
@@ -317,7 +325,7 @@ pub fn fall_back(
             keys = %shown.join(", "),
             "stored_settings_ignored: the stored values of a section do not pass its check, so none of them is in use"
         );
-        layers.drop_stored(&keys.iter().map(String::as_str).collect::<Vec<_>>());
+        layers.drop_stored(&names);
         for key in keys {
             layers.stored_ignored.insert(key.clone(), "section_check".to_owned());
             dropped.insert(key, "section_check");

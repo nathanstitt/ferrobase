@@ -360,10 +360,10 @@ The secrets `backup.s3.secretAccessKey`, `mail.smtp.password` and each secret of
 
 A stored value wins over `package.json` and over the default. Each other source wins over it. The server, `backup`, `seed`, `config show` and `dev` read the same stored values. An org of a shard reads none.
 
-A stored value never stops the start:
+A stored value never stops the start. A package operation and a `SIGHUP` reload read the stored values of the new set of packages by the same rules:
 
 - A stored value that is not on the list, that names no key, or that is not JSON is not in use. One `error` line says so: `stored_setting_ignored`, with the key and the reason (`off_allowlist`, `unknown_key`, `not_json` or `invalid_value`).
-- When the stored values of a section (`upgrades`, `backup`, `mail` or `pkg.<package>`) do not pass the checks of a start, none of them is in use. One `error` line says so: `stored_settings_ignored`, with the section and the keys.
+- When the stored values of a section (`upgrades`, `backup`, `mail` or `pkg.<package>`) do not pass the checks of a start, and the section passes without them, none of them is in use. One `error` line says so: `stored_settings_ignored`, with the section and the keys.
 - A stored `api.tokenStepUp` that is not in use gives `required`, also when `package.json` says `off`.
 - When the database cannot be read, no stored value is in use. One `error` line says so: `stored_settings_unread`.
 

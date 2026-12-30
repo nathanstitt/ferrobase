@@ -23,7 +23,7 @@ use crate::common::{self, EXAMPLE, PUBLIC_URL, Server, ferrobase, serve_command}
 use crate::dev_server::{dev_command, dev_copy, start_dev_command};
 
 /// Writes one row, as the write routes do (the value is JSON text).
-fn row(data: &Path, key: &str, value: &str) {
+pub(crate) fn row(data: &Path, key: &str, value: &str) {
     let conn = connection::open(data.join("db/data.sqlite")).unwrap();
     conn.execute("INSERT INTO _settings (key, value, updated_at, updated_by) VALUES (?1, ?2, 1, NULL)", [key, value]).unwrap();
 }
@@ -311,6 +311,28 @@ fn a_stored_auto_on_warns() {
     assert_eq!(warns[0].field("source"), Some("the database"));
 }
 
+#[test]
+fn a_bad_deployment_value_keeps_the_stored_rows() {
+    let mut scene = Scene::new(&json!({}));
+    row(&scene.data(), "mail.from", "\"a@example.test\"");
+    scene.start.set.push(("mail.smtp.security".into(), "bogus".into()));
+    let app = scene.dir.path().join("app");
+    let (captured, read) = ferrobase_testlog::capture(|| {
+        serve_settings::read(
+            &ServeGiven::default(),
+            ServerCodeFlags::default(),
+            scene.start.clone(),
+            (&scene.data(), &app, None),
+            serve_settings::registry().unwrap(),
+            SyncSettings::default(),
+        )
+        .map(drop)
+    });
+    let error = format!("{:#}", read.expect_err("the start refuses the flag"));
+    assert!(error.contains("mail.smtp.security"), "{error}");
+    assert!(!captured.events.iter().any(|event| event.field("event") == Some("stored_settings_ignored")), "{:?}", captured.events);
+}
+
 fn backup(data: &Path, args: &[&str]) -> Value {
     let mut command = ferrobase(&["backup"]);
     command.args(args).args(["--data", data.to_str().unwrap(), "--json"]);
@@ -366,6 +388,8 @@ fn a_database_that_does_not_open_gives_no_stored_layer() {
     let output = show(data.path());
     let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
     assert!(stdout.lines().any(|line| line == "backup.keep = 7  # the default"), "{stdout} {stderr}");
+    // Exit 1: the stored secrets of the same database cannot be listed.
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert_eq!(stderr.lines().filter(|line| line.contains("stored_settings_unread")).count(), 1, "{stderr}");
 }
 

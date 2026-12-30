@@ -1244,3 +1244,27 @@ fn a_live_install_of_a_seat_rule_checks_the_next_auth_write() {
     assert_eq!(direct.json()["ok"], true, "the direct CLI writes: {}", direct.stdout);
     assert_eq!(direct.stderr.lines().filter(|line| *line == NOT_CHECKED).count(), 1, "{}", direct.stderr);
 }
+
+/// A `SIGHUP` that changes the base set drops a stored value that the new version refuses, as the next start does (lane
+/// D, Task 3).
+#[test]
+fn a_sighup_of_a_base_set_drops_a_stored_value_that_the_new_version_refuses() {
+    let fixture = Fixture::new();
+    let manifest = fixture.app().join("packages/demo/manifest.ts");
+    let original = std::fs::read_to_string(&manifest).unwrap();
+    let declared = |kind: &str, default: &str| {
+        let line = format!("    config: {{ size: {{ type: '{kind}', default: {default}, description: 'A size' }} }},\n    server: ");
+        original.replace("    server: ", &line)
+    };
+    std::fs::write(&manifest, declared("string", "'x'")).unwrap();
+    drop(fixture.serve(&[], &[]));
+    crate::stored_settings::row(fixture.data(), "pkg.demo.size", r#""red""#);
+    let mut serving = fixture.serve(&[], &[]);
+    std::fs::write(&manifest, declared("int", "3").replace("version: '1.0.0'", "version: '1.1.0'")).unwrap();
+    serving.signal(nix::sys::signal::Signal::SIGHUP);
+    // A change of a version is a change of the base set: it runs as an operation.
+    let line = serving.wait_line(|line| ["reload_operation", "base_set_refused", "reload_failed"].iter().any(|w| line.contains(w)));
+    assert!(line.contains("reload_operation") && line.contains(r#"state="done""#), "{line}");
+    let drops = |line: &&String| line.contains("stored_settings_ignored") && line.contains("pkg.demo.size");
+    assert!(serving.seen.iter().any(|line| drops(&line)), "{:?}", serving.seen);
+}

@@ -826,6 +826,9 @@ impl Operations {
         .await
         .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "app_invalid"))?;
         crate::rust_runtime::check_paths(&app).map_err(|error| OpRefused::of_text(&format!("{error:#}"), "path_conflict"))?;
+        // The stored values as the next start reads them: one that the new set refuses is not in use.
+        crate::stored_settings::settle_packages(&mut dir.layers, &dir.registry, &data, &app.packages)
+            .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "package_setting_invalid"))?;
         let settings = crate::package_settings::resolve_package_settings(&app.packages, &dir.layers, &mut dir.registry)
             .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "package_setting_invalid"))?;
         let pool_settings = app
