@@ -91,6 +91,7 @@ mod max_bytes;
 mod offboard;
 mod operation_hold;
 mod operator_runs;
+mod operator_upgrades;
 mod optimize_plans;
 mod order;
 mod order_differential;
