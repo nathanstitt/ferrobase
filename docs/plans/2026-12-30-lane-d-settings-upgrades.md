@@ -274,16 +274,16 @@ TinyCld's setup wizard asks about automatic updates, and three settings tasks ne
 ## Facts (checked on 661dfb358)
 
 Config crate:
-- `Source` (`crates/ferrobase-config/src/layers.rs:36-49`: `Flag`, `Supervisor`, `Env(_, Process|Supervisor|File)`, `File`, `Package`, `Default`), `describe` (`:54-65`), `Layers` (`:70-87`, `Default`; built with `..Layers::default()` in `crates/ferrobase-config/tests/layers.rs`, and by struct literal at `crates/ferrobase/src/serve_settings.rs:556-564` and `crates/ferrobase/src/shard_settings.rs:322-…`). `Layers::raw` (`:312-339`): flag, then one `env.get` (the process env or the env file of the supervisor, then `.env`), then the file, then `return None` for `Place::Deployment` (`:335-337`), then `package.json` as `Raw::Json`. A secret key gives `None` (`:314-316`).
+- `Source` (`crates/ferrobase-config/src/layers.rs:36-49`: `Flag`, `Supervisor`, `Env(_, Process|Supervisor|File)`, `File`, `Package`, `Default`), `describe` (`:54-65`), `Layers` (`:70-87`, `Default`; built with `..Layers::default()` in `crates/ferrobase-config/tests/layers.rs`, and by a full struct literal only at `crates/ferrobase/src/serve_settings.rs:562-570`; `shard_settings.rs:322-358` and every other literal use `..Layers::default()`). `Layers::raw` (`:312-339`): flag, then one `env.get` (the process env or the env file of the supervisor, then `.env`), then the file, then `return None` for `Place::Deployment` (`:335-337`), then `package.json` as `Raw::Json`. A secret key gives `None` (`:314-316`).
 - Matches on `Source` outside the crate: `crates/ferrobase/src/config_view.rs:48-58` (`SourceKind::of`), `crates/ferrobase/src/shard_settings.rs:500-504` (`refuse_private_targets`), `crates/ferrobase-auth/src/settings.rs:367` (the `api_token_step_up_off` warn for `Source::Package`).
-- `AppKey` (`crates/ferrobase-config/src/app_keys.rs:12-43`, `ALL: [AppKey; 14]` `:51-66`): no `Upgrades` yet.
+- `AppKey` (`crates/ferrobase-config/src/app_keys.rs:14-44`, `ALL: [AppKey; 14]` `:52-67`): no `Upgrades` yet.
 
 The serve keys and their parse:
 - `serve_settings::one_text` refuses `Raw::Json` for each scalar (`crates/ferrobase/src/serve_settings.rs:372-378`); `scalar`, `whole`, `boolean` go through it (`:382-411`). `BackupSettings::resolve` (`backup_settings.rs:95`) and `MailSettings::resolve` (`mail_settings.rs:161`) read with them. **So a stored scalar given as `Raw::Json` fails every backup and mail key** (ruling 2).
-- `backup.*`, `mail.*` are `Place::Deployment` (`crates/ferrobase/tests/fixtures/keys.txt`; `backup.dir` is `Level::Shard`), `api.tokenStepUp` and `operator.permissions` are `Start Org` (`keys.txt:1`).
+- `backup.*`, `mail.*` are `Place::Deployment` (`crates/ferrobase/tests/fixtures/keys.txt`; `backup.dir` is `Level::Shard`), `api.tokenStepUp` and `operator.permissions` are `Start Org` (`keys.txt:1`, `:124`). Column 6 is computed: `dev` = in `dev_registry`, `ignored` = a `SERVE_KEY_GROUPS` key that `dev` does not read (`serve_settings.rs:150-158`, `ignore_env_of`). The router reads `keys.txt` too (`ferrobase-router/src/keys.rs:8`, `ferrobase-router/tests/settings.rs:36`).
 - `serve_settings::layers` (`:543-571`) is the one reader of the layers: 19 callers (`lib.rs:402`, `lib.rs:1565`, `config_command.rs:467`, `backup_command.rs:229,284`, `operation/steps.rs:229`, `dev/session.rs:1601`, `test_server.rs:519`, `seed_*`, `migrate.rs:678`, …). An org of a shard brings its own layers (`lib.rs:1563-1566` takes `settings.layers`; `shard_settings::org_start`, `instance.rs:288`).
 - `serve_settings::read` (`:211-259`) resolves mail and backup; `lib.rs:1578-1580` runs `backup.start_key(env)` (an S3 target with a schedule and no key stops the start), `lib.rs:1596-1598` runs `mail.smtp_config(public_host)` for SMTP; `resolve_package_settings` (`package_settings.rs:34`) adds the package keys to the registry after the app loads (`lib.rs:1650-1655`).
-- `operation::record::operator_rows_unchanged` (`operation/record.rs:62-73`) is the model of a read with `connection::open_unchanged` (`crates/ferrobase-data/src/connection.rs:69`); `database_file` `:15`, `has_table` `:36`.
+- `operation::record::operator_rows_unchanged` (`operation/record.rs:62-73`) is the model of a read with `connection::open_unchanged` (`crates/ferrobase-data/src/connection.rs:69`); `database_file` (`operation/record.rs:15`, a private `fn`), `has_table` (`operation/record.rs:36`, `pub(crate)`). `BackupSettings::resolve`/`MailSettings::resolve` callers with a stored layer: `serve_settings.rs:245,248`, `backup_command.rs:231,275`, `config_command.rs:516,519`, `seed_command.rs:172` (`shard_settings.rs:419,422` has no stored layer).
 - `config show` prints `source.describe(key)` (`config_command.rs:865,881`).
 
 Auth crate:
@@ -294,18 +294,18 @@ Auth crate:
 - Secrets: `MAX_SECRET_BYTES = 65_536` (`config_secrets.rs:30`); `Secrets::set` (`:233-283`) and `remove` (`:293-323`) check `superuser_only` (`:578-585`) before and in the write, call `refuse_held_key`, write `secret.set`/`secret.removed`, bump `generation`; the env value wins (`SecretView.hidden_by`). `SecretView.restart_needed` (`:57-79`).
 
 Binary, operator API:
-- `operator_http::routes` (`operator_http/mod.rs:126-147`); `OpRoute`/`Need`/`GroupNeed` (`:150-261`); `answer` (`:316-347`). `access::checked` (`access.rs:46-74`) and `authorized` (`:97-136`, a pre-body `forbidden` writes `operator_refused` through `refused_change` `:141-152` only when `Need.event` is set). The test change (`test_routes.rs:143-180`) checks the group after the body by hand and writes no event.
+- `operator_http::routes` (`operator_http/mod.rs:116-136`; route `mfa` is `get(mfa_read).fallback(other_method_get)`); `OpRoute`/`Need`/`GroupNeed`/`impl OpRoute` (`:140-244`); `answer` (`:341-371`) runs `access::checked` for every route, then gives the `OperatorCaller` to the handler. `grants::create` (`grants.rs:51-75`) reads the body and has its step-up in auth (session only, no grant header). `access::checked` (`access.rs:46-74`) and `authorized` (`:97-136`, a pre-body `forbidden` writes `operator_refused` through `refused_change` `:141-152` only when `Need.event` is set). The test change (`test_routes.rs:143-180`) checks the group after the body by hand and writes no event.
 - `GET settings` (`settings_read.rs:14-64`): `writable: false`, `appliesAt: "restart"` for each non-secret. `ConfigSnapshot {layers, registry, data, auth, packages}` (`config_view.rs:15-23`); `SourceKind` has `Database` already (`:41-42`).
-- Instance wiring: `OperatorService::new(..).with_board(..).with_data_dir(..).with_config(config)` (`instance.rs:596-604`); `mark_at_start` (`instance.rs:379-380`, `operator_http/runs.rs:159-177`); the data clock (`files_clock`, `instance.rs:470-474`: `SystemClock`, or the harness clock of `test-server`).
+- Instance wiring: `OperatorService::new(..).with_board(..).with_data_dir(..).with_config(config)` (`instance.rs:596-604`); `mark_at_start` (`instance.rs:379-380`, `operator_http/runs.rs:159-177`); the data clock (`files_clock`, `instance.rs:488-491`: `SystemClock`, or the harness clock of `test-server`). `RunBoard::new()` is made at `instance.rs:381`, after `mark_at_start`. `OperatorService` (`mod.rs:55-64`) has no `Operations` handle; the instance holds `operations: Option<Arc<Operations>>` (`instance.rs:121`; `None` under the harness, `lib.rs:2200`). `dev` builds `OperatorService::new(..)` with no config (`dev/session.rs:2083`). `config_view.rs:81` destructures `ConfigSnapshot` with every field; its one literal is `lib.rs:1660`.
 
 Binary, operations:
-- `Operations::run(actor, op, args)` (`operation/live.rs:543-582`) maps each non-CLI actor to `Actor::Cli` (`:577-580`) and calls the private `start` (`:702-777`), which takes the one-run lock with no wait (`:738`, `OneRun::try_take` `server_ops.rs:126-149`: `operation_running`/`seed_running`), answers a dry run `{operation: null, plan, state}`, a refusal `{refused: {code, message, details}}` (`:494-496`), else `{operation, plan, state}` and spawns the task. `ends` counts each end (`:533`).
+- `Operations::run(actor, op, args)` (`operation/live.rs:543-582`) maps each non-CLI actor to `Actor::Cli` (`:577-580`) and calls the private `start` (`:677-767`), which takes the one-run lock with no wait (`:721`, `OneRun::try_take` `server_ops.rs:126-149`: `operation_running`/`seed_running`), answers a dry run `{operation: null, plan, state}`, a refusal `{refused: {code, message, details}}` (`fn refusal` `:509`), else `{operation, plan, state}` and spawns the task. `ends` (field `:103`, made `:534`) counts each end.
 - `operation::request::Actor` (`request.rs:138-161`): `Cli`, `CliPeer`, `Start`, `Sighup`; `_package_ops.actor` is `TEXT NOT NULL` with no `CHECK` (`crates/ferrobase-data/src/package_ops.rs:13-19`).
 - `upgrade name@<req>`: the request is `Request::parse_optional(text)` (`operation/npm.rs:123-125`), and the plan stores the range as written (`stored_range` `:140-145`, `:178-181`); a downgrade stores `=<version>` (`exact_request` `:80-87`). **So an upgrade to `name@1.2.3` pins the stored range** (ruling 17).
 - `swap_failed` is `done_with_errors` (`live.rs:1318-1325`); the fault `swap-panic-early` (`operation/fault.rs:45-47,81`) reads `FERROBASE_TEST_OP_FAULT` at each check (`:95-97`), so it hits a later downgrade too.
 - Registry errors are `npm_fetch_failed` (`crates/ferrobase-packages/src/npm/registry.rs:388-553`); no product code says `npm_unreachable` or `registry_unreachable` (`npm_unreachable` is only a stub of `operation/npm.rs:478-482`). `npm_not_found` (`registry.rs:439`), `npm_no_version` (`solve.rs:310`, `deps.rs:546`), `not_an_upgrade` (`plan.rs:240`).
 - `step_error(code, step, message)` (`operation/steps.rs:58-60`). The uninstall deletes `_secrets` of `pkg.<n>.` with `secret_range` in its transaction (`crates/ferrobase-data/src/uninstall.rs:117-119,274-276`).
-- Jobs: `Database::enqueue_job(origin, NewJob {package, name, payload, key, delay_ms}, None)` (`database.rs:8281`, `jobs.rs:56-67`, `MAX_JOB_PAYLOAD`); the cron path is the model (`cron.rs:183`). `Clock::sleep_until` and `TestClock` (`database.rs:211-223`, `:248-…`). Runs: `RunBoard::begin`/`change` (`operator_http/runs.rs:81,99`), `RunCredential::System` exists (PR 2).
+- Jobs: `Database::enqueue_job(origin, NewJob {package, name, payload, key, delay_ms}, None)` (`database.rs:8281`, `jobs.rs:56-67`, `MAX_JOB_PAYLOAD`); the cron path is the model (`crates/ferrobase-data/src/cron.rs:172-190`, `enqueue_run`). `NewRun` has a `links: RunLinks` field too (`operator_runs.rs:137-150`). `interrupt_runs_on` is `crates/ferrobase-data/src/operator_runs.rs:468-500`. `Clock::sleep_until` and `TestClock` (`database.rs:211-223`, `:248-…`). Runs: `RunBoard::begin`/`change` (`operator_http/runs.rs:81,99`), `RunCredential::System` exists (PR 2).
 - Fixtures: `FakeRegistry` (`ferrobase_packages::npm::fake`), the `ops` app fixture and its use in `crates/ferrobase/tests/npm_live.rs:1-…`; PR 2 shard tests `shard_settings.rs:408-443`.
 
 Client: `client/src/operator.ts` (329 lines; `OperatorSetting` `:105-114`, `Operator` `:154-…`, `createOperator` `:234`); tests `client/tests/operator.test.ts`, server helper `startAuthServer` (`client/tests/auth-server.ts:201`; it reads `CARGO_TARGET_DIR`, `:15-18`). README "Operator functions for an app" (`README.md:1692-1797`), "Configuration" (`:332`), "Packages: operations" (`:1854`).
@@ -316,8 +316,8 @@ Client: `client/src/operator.ts` (329 lines; `OperatorSetting` `:105-114`, `Oper
 2. **A stored scalar is a text.** `serve_settings::layers` gives each stored JSON string as `Raw::Texts([s])`, a number or a bool as `Raw::Texts([json text])`, an array or an object as `Raw::Json`. — `one_text` refuses `Raw::Json` for each serve key (fact), and the spec's aim is "no second parser": the env parse is that one parser. The `_settings.value` format stays JSON text (decision 2 unchanged). — a key whose `package.json` parse differs from its env parse reads a stored value as the env parse does.
 3. **Org setting rows are not config rows.** A `_settings` key with no `.` (`requireMfa`) is skipped with no log line. — every config key has 2+ parts (spec 1); else each start logs `stored_setting_ignored` for `requireMfa`. — none.
 4. **Two steps of the allowlist filter.** `serve_settings::layers` keeps the rows of the core entries and the rows of the form `pkg.<name>.<key>`; `lib.rs::start`, after `resolve_package_settings` (`lib.rs:1650-1655`), drops a `pkg.` row whose key the registry does not declare or declares as a secret (one `error` line `stored_setting_ignored`, reason `unknown_key`). — the package keys are in the registry only after the app loads. — a command with no app (`backup now`) reads a `pkg.` row that names a removed key; it reads no package key, so nothing uses it.
-5. **The section check** of an entry is every check of the start that can stop it for that section: `api` → `AuthSettings::load`; `upgrades` → `UpgradeSettings::resolve`; `backup` → `BackupSettings::resolve` and `start_key(env)`; `mail` → `MailSettings::resolve` and, for `smtp`, `smtp_config(public host)`; `pkg.<n>` → `resolve_package_settings`. One function `stored_settings::check_section` serves the write transaction (I1) and the start fallback. — spec 2 "a written value can never stop the next start"; `start_key` and `smtp_config` stop a start (fact) — none.
-6. **M11 as one gate with two phases.** `gate::open(api, service, route, parts, peer, body, need) -> Result<Gated, Refusal>` runs `access::checked`, the exact group need, the post-body group (when the body names it, writing the bounded event through `Auth::operator_refused`), and reads the body; `Gated::step_up(call) -> Result<(OperatorCaller, StepUpProof), Refusal>` reads the grant header and runs `operator_step_up`. — spec 3 orders "the check of the value → dry run → else the step-up gate" between the body and the step-up, so one call that returns the proof cannot skip step-up for a dry run. — two calls in place of one.
+5. **The section check** of an entry is every check of the start that can stop it for that section: `api` → the parse of `api.tokenStepUp` alone (the `TokenStepUp` text parse of `AuthSettings`; not the whole `AuthSettings::load`, which writes the start's warn lines again at each write; preflight); `upgrades` → `UpgradeSettings::resolve`; `backup` → `BackupSettings::resolve` and `start_key(env)`; `mail` → `MailSettings::resolve` and, for `smtp`, `smtp_config(public host)`; `pkg.<n>` → `resolve_package_settings` (it reads only `app.packages`: give it `&[Package]`, so the write transaction can run it on `ConfigSnapshot.packages`; preflight). One function `stored_settings::check_section` serves the write transaction (I1) and the start fallback. — spec 2 "a written value can never stop the next start"; `start_key` and `smtp_config` stop a start (fact) — none.
+6. **M11 as one gate with two phases.** `gate::open(api, checked, route, parts, body, group, logged) -> Result<Gated, Refusal>` takes the `OperatorCaller` that `answer` got from `access::checked` (`answer` runs it for every route, `mod.rs:350`; the gate never runs it a second time; preflight), then runs the exact group need, the post-body group (when the body names it, writing the bounded event through `Auth::operator_refused`), and reads the body; `Gated::step_up(call) -> Result<(OperatorCaller, StepUpProof), Refusal>` reads the grant header and runs `operator_step_up`. — spec 3 orders "the check of the value → dry run → else the step-up gate" between the body and the step-up, so one call that returns the proof cannot skip step-up for a dry run. — two calls in place of one.
 7. **Pre-body need of a write.** The routes have `GroupNeed::Any` in `access::checked`; then the gate checks the exact need of the key from the path (ruling 8) before the body. — the group depends on the path key; `GroupNeed` is static per route. — none.
 8. **Order of the refusals of a write** (after `access::checked`): in an org of a shard → 409 `settings_supervised` (I3; also for `upgrades.*`, so `package_ops_supervised` never answers on a settings route); the path key > 256 bytes or with `/` → 400 `invalid_request`; no such key in the start registry → 404 `unknown_setting`; not on the allowlist (also a repeat key and `upgrades.resultJob`) → 403 `setting_not_writable`; the need (ruling 9) not held → 403 `forbidden` with the bounded event; then the body. — spec 3 order; I3 overrides section 3. — none.
 9. **The need of an entry.** `api.tokenStepUp`: a superuser in a session (else `forbidden`; a token: `reauth_required` `session_only`); `upgrades.*`: `settings:upgrades` and `packages`; an endpoint key (C1): a superuser, or `settings:<s>` and `secrets:<s>`; a secret: `secrets:<s>`; another key: `settings:<s>`. The call group of the step-up (and of a grant) is the first group of that list (`settings:<s>`, `secrets:<s>` or `mfa`); `fn` is `set` or `remove`. — spec 4, C1, I11 — a token script needs a grant of `settings:<s>` for an endpoint key, not of `secrets:<s>`.
@@ -328,19 +328,25 @@ Client: `client/src/operator.ts` (329 lines; `OperatorSetting` `:105-114`, `Oper
 14. **`PUT operator/mfa`.** `ops::settings_set` keeps its rules through a shared inner function that also takes the need `mfa` (checked in the transaction) and writes `operator.mfa.set {value}` beside `mfa.required_changed`. Dry run: `{requireMfa, dryRun: true}`, no write. — spec 3, minor fixes — none.
 15. **The shard org.** `OperatorService::with_supervised(true)` from the instance embedding (`Embedding::Supervised`, `instance.rs:265`); the write routes answer `settings_supervised` first. `PUT mfa` keeps `refuse_held_key` (`shard_level_key`). — I3 — none.
 16. **`GET settings` fields.** `value` of a `now` key is the live value (the snapshot layers with the live stored rows); of a `restart` key, the start value. `pending`: a restart key whose value from the snapshot layers with the live rows differs from the start value; a restart secret whose stored `updatedAt` is after the start (`ConfigSnapshot.started_at`, new). `lock`: `supervisor` for `Source::Supervisor`/`Env(_, Supervisor)`, `deployment` for a flag, env, `.env` or file value **and** for an endpoint key while a secret of its section comes from env or `.env` (C1), `notAllowed` off the allowlist, else `null`. `writable` = on the allowlist, need held, lock `null`, not a shard org. A sensitive key shows `value: null` to a caller who may not write it. `stored` from the live rows (`ignored` for a row that the start dropped). — spec 3, C1, I12; a secret value cannot be compared — a restart secret written two times before a restart shows `pending` also when the second write put the old value back.
-17. **An exact version keeps the stored range.** `OpRequest` gets `keep_range: bool` (no control-op argument, no CLI flag): the system path sends `name@=<version>` and, with `keep_range`, the plan's `range` of an asked package is the row's stored range (`range_of(row)`), not the text of the request. — I6 asks for exact versions, and the checklist says "only move within the stored npm range"; the code would store `=<version>` and stop every later automatic upgrade (fact). — none for the public paths.
-18. **`set_changed`.** `OpRequest` gets `expect_from: BTreeMap<String, String>`: right after `try_take` (`live.rs:738`), each named row's version must equal it, else the refusal `set_changed` (no row begun). — I6 — none.
+17. **An exact version keeps the stored range.** `OpRequest` gets `keep_range: bool` (no control-op argument, no CLI flag): the system path sends `name@=<version>` and, with `keep_range`, the plan's `range` of an asked package is the row's stored range (`range_of(row)`, kept on `Asked` by `classify`, `npm.rs:120-132`), not the text of the request. The way back (`package.downgrade name@<old>`) also sends `keep_range`, else `exact_request` stores `=<old>` and pins the package against every later automatic upgrade (preflight). — I6 asks for exact versions, and the checklist says "only move within the stored npm range"; the code would store `=<version>` and stop every later automatic upgrade (fact). — none for the public paths.
+18. **`set_changed`.** `OpRequest` gets `expect_from: BTreeMap<String, String>`: right after `try_take` (`live.rs:721`), each named row's version must equal it, else the refusal `set_changed` (no row begun). — I6 — none.
 19. **Op actor `system`.** `operation::request::Actor::System`, text `system`. No DDL change: `_package_ops.actor` has no `CHECK` (fact). — I6 — none.
 20. **The transient registry code.** The class "the registry does not answer" is the op code `npm_fetch_failed` (the server's only fetch code); the run's `error` is `npm_unreachable`, as the outcome table says. `registry_unreachable` of spec 6 is no code of the server and is not used. — fact; section 9 overrides section 6 — a refusal for a non-public registry address is also retried at each window (one attempt per window).
-21. **The state machine is generic.** `attempt::run(ctx: &AttemptContext, ops: &dyn UpgradeOps, window: WindowAt) -> AttemptEnd`, with `trait UpgradeOps` (ruling list in Task 12); the real `OperationsOps` (Task 11) wraps `Operations`. — the outcome table and the busy retry need a `TestClock` and faults that a process test cannot give cheaply. — the real wrapper has fewer tests (Task 13 covers four paths).
-22. **Start marking of an attempt.** In `Instance::open_in`, before `mark_at_start` (`instance.rs:379-380`): each `attempting` set becomes `failed`; its run ends `interrupted` with the result of I8, the event and the result job. A `window:` row left `attempting` becomes `done` (that window was used). — else PR 2's marking copies the op's mark into the run (`interrupt_runs_on` `:480-485`), and a window row would be taken as a set. — a set whose op ended `done` just before a crash is still `failed` (spec I8, fail-safe).
+21. **The state machine is generic.** `attempt::attempt(ctx: &AttemptContext, ops: &dyn UpgradeOps, window: (i64, i64)) -> Option<AttemptEnd>` (`None`: the window has its `window:` row, no run is begun), with `trait UpgradeOps` (ruling list in Task 12); the real `OperationsOps` (Task 11) wraps `Operations`. — the outcome table and the busy retry need a `TestClock` and faults that a process test cannot give cheaply. — the real wrapper has fewer tests (Task 13 covers four paths).
+22. **Start marking of an attempt.** In `Instance::open_in`, before `mark_at_start` (`instance.rs:379-380`): each `attempting` set becomes `failed`; its run ends `interrupted` with the result of I8, the event and the result job. A `window:` row left `attempting` becomes `done` (that window was used). `RunBoard::new()` moves before this step (it is made at `instance.rs:381` today); a `ReadOnly` write error is one `warn` line and the start goes on, as `operator_http::mark_at_start` does. — else PR 2's marking copies the op's mark into the run (`interrupt_runs_on`, `crates/ferrobase-data/src/operator_runs.rs:482-486`), and a window row would be taken as a set. — a set whose op ended `done` just before a crash is still `failed` (spec I8, fail-safe).
 23. **Test seams** (`test-support` only): `POST operator/_test/auto-upgrade {windowStart, windowEnd}` runs one attempt now as the system; the fault `swap-panic-early-upgrade` hits only an operation of kind `upgrade`. — the scheduler waits on the system clock in `serve`, and the env fault hits the downgrade too (fact). — none in a product build.
 24. **The clock of the scheduler** is the data clock of the instance (`files_clock`); `test-server` has no scheduler. — spec 6 — none.
 25. **The result job.** `Database::enqueue_job` with a system origin, `NewJob {package, name, payload, key: Some("auto_upgrade:<runId>"), delay_ms: 0}`; a package that is not in the live set → one `warn` line `auto_upgrade_job_skipped`, no enqueue; an enqueue error → one `warn` line (the run stands). — spec 6 — none.
 26. **`_operator_upgrades`.** DDL of spec 6 at each open beside `_operator_runs`; the trim runs at each write of a row (as the runs, PR 2 ruling 16): `done` and `window:` rows past the newest 1,000 by `at`, `failed`/`refused`/`attempting` rows older than 365 days. — spec — none.
-27. **`dev`.** `upgrades.*` are `ignored` in `dev` (`keys.txt` column 6), as `backup.*`; `dev` reads the stored layer (I4 "each caller") but no allowlist key of `dev` is in its registry except `api.tokenStepUp`. — I4 — none.
+27. **`dev`.** `dev` reads the four `upgrades.*` keys (`upgrade_settings::KEYS` in `DEV_KEY_GROUPS` too; `keys.txt` column 6 `dev`) only to write the warn line `auto_upgrades_not_here` (spec 6: "there `upgrades.auto = on` gives one `warn` line"); it runs no scheduler and has no write routes. `dev` reads the stored layer (I4 "each caller"); its allowlist keys are `api.tokenStepUp` and `upgrades.*`. — spec 6 needs the warn in `dev`, and a key that `dev`'s registry lacks gives `raw` = `None` there (preflight: the earlier text made the keys `ignored`, which contradicted the Task 13 test) — none.
 28. **Carried PR 2 items.** Step-up twin: a superuser session writes `api.tokenStepUp` (works) and a superuser token with a `settings:api` grant gets `session_only` (Task 8). Precedence refusal: a flag, an env, a `.env` and a file value each refuse `set_by_deployment`, and the twin with no such source writes (Task 8). Label: `lock: "deployment"` (Task 10). M11: ruling 6 (Task 7). In a shard, I3 makes the HTTP write `settings_supervised`, so the PR 2 shard twin (`invalid_request` on the control op) stays as it is and no "org write works" twin exists in a shard. — owner-approved I3 — none.
 29. **`Source::Stored` text.** `describe` gives `the database`; `config show --json` has `"source": "the database"`. — spec 1 — a script that parses the text.
+30. **Where the start fallback runs, and its carrier** (preflight). `Layers` gets `pub stored_ignored: BTreeMap<String, String>` (key → reason; its `Debug` shows keys only) beside `stored` (Task 1). `serve_settings::layers` puts the per-key refusals there (`off_allowlist`, `not_json`) and replaces a stored `api.tokenStepUp` that does not parse with `required` (ruling 12; a key-local parse, so each of the 19 callers that loads `AuthSettings` gets it). The section fallback `stored_settings::fall_back` of `backup`, `mail` and `upgrades` runs before each resolve of that section from a stored layer: `serve_settings::read` (before `:245`), `backup_command.rs:231,275`, `config_command.rs:516-519`, `seed_command.rs:172`; the `pkg.<n>` fallback runs in `lib.rs::start` after `resolve_package_settings`. `CheckContext.public_host` is an `Option<&str>`: `serve_settings::read` has no public host yet (auth loads later), so it runs the `mail` check without `smtp_config`; `lib.rs::start` runs the `mail` fallback again with the host just before `smtp_config` (`lib.rs:1596-1598`) and resolves `settings.mail` again when it drops rows. The write path always gives the host (`ConfigSnapshot.auth.public_url`). Each adds to `layers.stored_ignored`; `ConfigSnapshot` reads it from its `layers` (no second field). — spec I1, I4 ("one function … the same values as the server") — a command that resolves a section and is not in the list would stop on a bad row; the list is all the resolve callers of the fact list.
+31. **The static parts of the write routes** (preflight). `Need.event` (pre-body `forbidden` of `access::checked`, `GroupNeed::Any`): `SettingsSet` → `operator.settings.set`, `SettingsRemove` → `operator.settings.removed`, `MfaSet` → `operator.mfa.set` (a caller with no group at all is refused there before the key is read, so its row has the route's kind also for a secret key; the gate's `Before` refusal uses the kind of the key: `operator.secrets.set`/`removed` for a secret). Route `mfa` becomes `get(mfa_read).put(mfa_set)` with a fallback whose `Allow` is `GET, HEAD, PUT`; `settings/{key}` has `put` and `delete` and `Allow: PUT, DELETE`. The log route names `mfa.set`, `settings.set`, `settings.remove` go in the README list of the log line (the `readme` tests). — `Need` is static per route (fact) — none.
+32. **`stored` of a secret in `GET settings`** (preflight). A secret's stored value is in `_secrets`, not `_settings`: `stored` is `{value: null, updatedAt, updatedBy, ignored: false}` when the `SecretView` source is `Database`, else `null`. — spec 3 `stored: {value|null, …}` — none.
+33. **M11 and `POST grants`** (preflight). `grants::create` keeps its own path: it has no grant header and no `operator_step_up` (its session-only check is in `Auth::operator_grant_create`). Every route that reads a grant header and runs `operator_step_up` (the test change, `PUT mfa`, `PUT`/`DELETE settings/{key}`) uses the gate. — spec M11's aim is one path for the step-up check; `grants::create` has none — a later change of the grant route uses `gate::open` without `step_up`.
+34. **Transient answers inside an attempt** (preflight). Each `UpgradeOps` call (the dry runs too, which take the one-run lock) that gives `operation_running` or `seed_running` is tried again after `BUSY_RETRY_MS` on the clock until the window ends (`window_closed`). A transient end after the `attempting` set row is written (`operation_running`, `seed_running`, `set_changed`, `npm_fetch_failed` from `run_set`) deletes that row (`Database::upgrade_remove`, Task 6), so the set is not a failed set. — spec 6 "not a failed set", I6 — a crash between the row and its removal leaves a set `failed` (fail-safe).
+35. **The warn lines of the start only** (preflight). `auto_upgrades_on` is written by `serve_settings::read` (and the `dev` start), not by `UpgradeSettings::resolve`, which the write path calls again for each `upgrades.*` write. — I2 "at start" — none.
 
 ### Owner items
 
@@ -365,7 +371,7 @@ None. No fact of the code forces a change of the six decisions of spec section 8
 2. Two writes of one key at the same time with different values: both commit in one order, the second event's `old` is the first value, and the live value of a `now` key is the last commit (Task 8, `two_writes_of_one_key_serialize`).
 3. A stored `mail.smtp.port = 0` (a row written by a test with no check) and a restart: the start goes on, one `error` line `stored_settings_ignored` names `mail` and the key, the value in use is the one below (Task 3, `a_bad_stored_section_is_dropped_at_start`).
 4. A crash during an automatic upgrade (kill after the commit): the next start marks the set `failed` `interrupted`, the run `interrupted` with `wayBack.kind = "manual"` and its `preMigrationSet`, and the next window skips the set (Task 13, `a_crash_in_an_attempt_is_never_retried`).
-5. An automatic upgrade when the stored range is `*` and npm has 2.0.0 over the installed 1.0.0: the package is left out with `reason: "major"`, the stored range is unchanged after a `1.1.0` move in the same window (Task 12 `a_major_move_is_left_out`; Task 13 `an_automatic_upgrade_keeps_the_stored_range`).
+5. An automatic upgrade when the stored range is `*` and npm has 2.0.0 over the installed 1.0.0: the package is left out with `reason: "major"` and nothing moves (Task 12 `a_major_move_is_left_out`). With the stored range `^1` and npm at 1.1.0 and 2.0.0: the move is to 1.1.0 and the stored range stays `^1` (Task 13 `an_automatic_upgrade_keeps_the_stored_range`).
 
 ## Security checklist (every implementer brief carries it; every review checks it)
 
@@ -382,22 +388,22 @@ None. No fact of the code forces a change of the six decisions of spec section 8
 
 **Files:**
 - Modify: `crates/ferrobase-config/src/layers.rs` (`Source` `:36-49`, `describe` `:54-65`, `Layers` `:70-87` and its `Debug` `:90-101`, `raw` `:312-339`)
-- Modify: `crates/ferrobase/src/config_view.rs:48-58` (`Source::Stored => SourceKind::Database`), `crates/ferrobase/src/shard_settings.rs:500-504` (`Source::Stored` counts as a value of the org: `true`), `crates/ferrobase/src/serve_settings.rs:556-564` (`stored: BTreeMap::new()` for now), `crates/ferrobase/src/shard_settings.rs:322-…` (no stored layer)
+- Modify: `crates/ferrobase/src/config_view.rs:48-58` (`Source::Stored => SourceKind::Database`), `crates/ferrobase/src/shard_settings.rs:500-504` (`Source::Stored` counts as a value of the org: `true`), `crates/ferrobase/src/serve_settings.rs:562-570` (`stored` and `stored_ignored` empty for now; the only full literal of `Layers`; `shard_settings.rs` and the other literals use `..Layers::default()` and need no change)
 - Test: `crates/ferrobase-config/tests/layers.rs`
 
 **Interfaces:**
-- Produces: `Layers { pub stored: BTreeMap<String, Raw>, … }` (the binary fills it with ruling 2's `Raw`); `Source::Stored`; `Layers::drop_stored(&mut self, keys: &[&str])`; `Layers::stored_source(&self, key) -> Option<&Raw>` is not needed (use the field).
+- Produces: `Layers { pub stored: BTreeMap<String, Raw>, pub stored_ignored: BTreeMap<String, String>, … }` (the binary fills `stored` with ruling 2's `Raw`; `stored_ignored` is ruling 30's carrier); `Source::Stored`; `Layers::drop_stored(&mut self, keys: &[&str])`; `Layers::stored_source(&self, key) -> Option<&Raw>` is not needed (use the field).
 
-- [ ] **Step 1: Write the failing tests** (the `probe` registry of the file; `probe.deployment` is a `Place::Deployment` key, add one to the test registry if the file has none):
+- [ ] **Step 1: Write the failing tests** (`test_keys()` plus `seed.number` as `l1_sources_in_order` adds it: `package.json` is read only below an `AppKey`, and `probe` is none; `probe.host` is the `Place::Deployment` key and `probe.secret` the secret of `test_keys()`, `registry.rs:390-397`):
 
 ```rust
 #[test] fn a_stored_value_is_below_the_file_and_above_package_json() {
-    // stored probe.number = Texts(["5"]) and package.json probe.number = 7 → (Texts ["5"], Source::Stored)
-    // + file probe.number = 6 → Source::File; + env → Env; + flag → Flag
+    // stored seed.number = Texts(["5"]) and package.json seed.number = 7 → (Texts ["5"], Source::Stored)
+    // + file seed.number = 6 → Source::File; + env → Env; + flag → Flag
     // remove the stored row → Source::Package
 }
 #[test] fn a_stored_value_serves_a_deployment_key_and_never_a_secret() {
-    // stored probe.deployment → Some(Stored); package.json probe.deployment is still refused by check (unchanged)
+    // stored probe.host → Some(Stored); package.json probe.host is still refused by check (unchanged)
     // stored probe.secret → raw(..) is None
 }
 #[test] fn drop_stored_removes_only_the_named_keys()
@@ -417,7 +423,7 @@ None. No fact of the code forces a change of the six decisions of spec section 8
 
 **Files:**
 - Create: `crates/ferrobase/src/upgrade_settings.rs`
-- Modify: `crates/ferrobase/src/lib.rs` (`pub mod upgrade_settings;`; `Settings` `:260-…` gets `pub upgrades: UpgradeSettings`), `crates/ferrobase/src/serve_settings.rs` (`SERVE_KEY_GROUPS` `:90-108` gets `upgrade_settings::KEYS`; `read` `:211-259` resolves it), `crates/ferrobase-config/src/app_keys.rs` (`AppKey::Upgrades` = `"upgrades"`, `ALL: [AppKey; 15]`, module doc), `crates/ferrobase/tests/fixtures/keys.txt` (4 lines, key order: `upgrades.auto Start Org false - ignored`, `upgrades.resultJob …`, `upgrades.timeZone …`, `upgrades.window …`), the `dev` registry ignore list (as `backup.*`)
+- Modify: `crates/ferrobase/src/lib.rs` (`pub mod upgrade_settings;`; `Settings` `:260-…` gets `pub upgrades: UpgradeSettings`), `crates/ferrobase/src/serve_settings.rs` (`SERVE_KEY_GROUPS` `:90-108` gets `upgrade_settings::KEYS`; `read` `:211-259` resolves it), `crates/ferrobase-config/src/app_keys.rs` (`AppKey::Upgrades` = `"upgrades"`, `ALL: [AppKey; 15]`, module doc), `crates/ferrobase/tests/fixtures/keys.txt` (4 lines, key order: `upgrades.auto Start Org false - dev`, `upgrades.resultJob …`, `upgrades.timeZone …`, `upgrades.window …`, each `dev`: ruling 27), `serve_settings.rs` `DEV_KEY_GROUPS` (`:113-114`) gets `upgrade_settings::KEYS`; `serve_settings::read` writes the warn line `auto_upgrades_on` (ruling 35)
 - Test: `crates/ferrobase/tests/upgrade_settings.rs` (new)
 - Docs: README "Configuration": a paragraph **Automatic upgrades** (the four keys, defaults, the window rules, DST, the warn line).
 
@@ -429,7 +435,7 @@ None. No fact of the code forces a change of the six decisions of spec section 8
   - `pub struct ResultJob { pub package: String, pub job: String }` (`<package>.<job>`, package name rules, job `[a-zA-Z][a-zA-Z0-9_]*`).
   - `impl UpgradeSettings { pub fn resolve(layers: &Layers, registry: &Registry) -> anyhow::Result<UpgradeSettings>; pub fn window_at(&self, now_ms: i64) -> WindowAt }`.
   - `pub enum WindowAt { Inside { start_ms: i64, end_ms: i64 }, Before { start_ms: i64 } }` (UTC ms; `Before` names the next start).
-  - The warn line `auto_upgrades_on` (fields `key`, `source`) in `resolve` when `auto` is on from `Source::Package` or `Source::Stored`.
+  - `pub fn warn_at_start(&self, layers: &Layers, registry: &Registry)`: the warn line `auto_upgrades_on` (fields `key`, `source`) when `auto` is on from `Source::Package` or `Source::Stored`. `serve_settings::read` calls it once; `resolve` writes no line (ruling 35).
 
 - [ ] **Step 1: Write the failing tests:**
 
@@ -450,12 +456,12 @@ None. No fact of the code forces a change of the six decisions of spec section 8
     // Europe/Berlin, window 02:30-04:00, 2027-10-31: start = the first 02:30 (00:30 UTC)
 }
 #[test] fn auto_on_from_package_json_warns_once()           // one warn auto_upgrades_on naming upgrades.auto and package.json; from a flag: none
-#[test] fn dev_ignores_the_upgrades_keys()                  // `ferrobase dev` with package.json upgrades.auto on starts (dev_command helper)
+#[test] fn dev_reads_the_upgrades_keys()                    // `ferrobase dev` with package.json upgrades.* set starts (dev_command helper); a wrong upgrades.window refuses as in serve
 ```
 
 - [ ] **Step 2: Run, see them fail.** `$E cargo nextest run -p ferrobase --test integration -E 'test(/^upgrade_settings::/)'` — FAIL on the assertions (stub `resolve` gives `Default`, `window_at` gives `Before{0}`).
 - [ ] **Step 3: Implement.** The parse from `scalar` (`serve_settings.rs:382`). `window_at`: local date of `now` in `zone`; candidate starts for yesterday, today and tomorrow; a gap → `LocalResult::None` → add one minute until it maps; a fold → `.earliest()`; the end = start + the length of the window in minutes (end < start: + 24 h).
-- [ ] **Step 4: Run, see them pass.** Step 2 command; `$E cargo nextest run -p ferrobase --test integration -E 'test(/^(serve_settings|shard_settings|convert_settings|config_cli|readme)::/)'`; `$E cargo test -p ferrobase-config --test integration`; `$E cargo test -p ferrobase-router --lib` (the router reads `keys.txt`) — PASS.
+- [ ] **Step 4: Run, see them pass.** Step 2 command; `$E cargo nextest run -p ferrobase --test integration -E 'test(/^(serve_settings|shard_settings|convert_settings|config_cli|readme)::/)'`; `$E cargo test -p ferrobase-config --test integration`; `$E cargo test -p ferrobase-router --lib` and `$E cargo test -p ferrobase-router --test integration -- settings:: org_files::` (the router reads `keys.txt`) — PASS.
 - [ ] **Step 5: Checks.** fmt; workspace clippy (`AppKey`, `keys.txt`, `Settings`); lib/bins clippy; rustdoc.
 - [ ] **Step 6: Commit** `serve: the section upgrades and its windows`.
 
@@ -465,7 +471,7 @@ None. No fact of the code forces a change of the six decisions of spec section 8
 
 **Files:**
 - Create: `crates/ferrobase/src/stored_settings.rs`
-- Modify: `crates/ferrobase/src/serve_settings.rs` (`layers` `:543-571` fills `stored` from `stored_settings::read_rows(data)`), `crates/ferrobase/src/lib.rs` (`start`: after `resolve_package_settings` `:1650-1655` the `pkg.` filter of ruling 4 and the fallback of the `pkg.<n>` sections; `read` path: the fallback of `backup`, `mail`, `upgrades`, `api` before each resolve — `serve_settings::read` `:211-259` and `auth_start` `lib.rs:632-…`), `crates/ferrobase/src/config_view.rs` (`ConfigSnapshot` gets `started_at: i64` and `ignored: BTreeMap<String, &'static str>`)
+- Modify: `crates/ferrobase/src/serve_settings.rs` (`layers` `:543-571` fills `stored` from `stored_settings::read_rows(data)`), `crates/ferrobase/src/lib.rs` (`start`: after `resolve_package_settings` `:1650-1655` the `pkg.` filter of ruling 4 and the fallback of the `pkg.<n>` sections; `read` path: the fallback of `backup`, `mail`, `upgrades`, `api` before each resolve — `serve_settings::read` `:211-259` and `auth_start` `lib.rs:632-…`), `crates/ferrobase/src/config_view.rs` (`ConfigSnapshot` gets `started_at: i64`; the destructure at `:81` takes the new field; the ignored keys are `layers.stored_ignored`, ruling 30), `crates/ferrobase/src/operation/record.rs:15` (`database_file` becomes `pub(crate)`), `crates/ferrobase/src/backup_command.rs:231,275`, `crates/ferrobase/src/config_command.rs:516-519`, `crates/ferrobase/src/seed_command.rs:172` (the fallback before each resolve, ruling 30), `crates/ferrobase/src/package_settings.rs:34` (`resolve_package_settings` on `&[Package]`, ruling 5), `crates/ferrobase-auth/src/settings.rs:367-374` (the `api_token_step_up_off` warn for `Source::Stored` too, source `the database`)
 - Test: `crates/ferrobase/tests/stored_settings.rs` (new; rows are written to `_settings` of a stopped server's database with `ferrobase_data::connection::open` and a static `INSERT` with bound values: a test seed of what Task 8 writes)
 - Docs: README "Configuration": the sources list gets "the database (a value that an operator wrote)" between the file and `package.json`; a paragraph **Stored values** (the allowlist table of spec 2 with groups, the start rules, the two error lines, `config show` source).
 
@@ -476,17 +482,18 @@ None. No fact of the code forces a change of the six decisions of spec section 8
   (The need of a key, ruling 9, is `needs` of Task 8: it returns the `WriteNeed` of Task 4.)
   - `pub struct StoredRows { pub rows: BTreeMap<String, StoredRow>, pub unread: bool }`, `pub struct StoredRow { pub value: serde_json::Value, pub updated_at: i64, pub updated_by: Option<String> }`; `pub fn read_rows(data: &Path) -> StoredRows` (ruling 2/3/27; never an error: a fault is `unread` and one `error` line `stored_settings_unread`).
   - `pub fn raw_of(value: &Value) -> Raw` (ruling 2).
-  - `pub struct CheckContext<'a> { pub data: &'a Path, pub env: &'a EnvValues, pub public_host: &'a str, pub app: Option<&'a App> }`; `pub fn check_section(section: &CheckSection, layers: &Layers, registry: &Registry, ctx: &CheckContext) -> anyhow::Result<()>` (ruling 5).
-  - `pub fn fall_back(layers: &mut Layers, registry: &Registry, ctx: &CheckContext, sections: &[CheckSection]) -> BTreeMap<String, &'static str>` (I1: for each section whose check fails, drop its rows (`api.tokenStepUp`: replace with `required`, ruling 12), one `error` line `stored_settings_ignored` {section, keys}; gives the ignored keys with a reason).
+  - `pub struct CheckContext<'a> { pub data: &'a Path, pub env: &'a EnvValues, pub public_host: Option<&'a str>, pub packages: &'a [Package] }` (`packages` empty for a command with no app; the write path gives `ConfigSnapshot.packages` and `ConfigSnapshot.auth.public_url`'s host); `pub fn check_section(section: &CheckSection, layers: &Layers, registry: &Registry, ctx: &CheckContext) -> anyhow::Result<()>` (ruling 5).
+  - `pub fn fall_back(layers: &mut Layers, registry: &Registry, ctx: &CheckContext, sections: &[CheckSection]) -> BTreeMap<String, &'static str>` (I1: for each section whose check fails, drop its rows (`api.tokenStepUp` is settled earlier, in `serve_settings::layers`, by its key-local parse: replaced with `required`, rulings 12 and 30), one `error` line `stored_settings_ignored` {section, keys}; gives the ignored keys with a reason).
 
 - [ ] **Step 1: Write the failing tests:**
 
 ```rust
 #[test] fn the_allowlist_is_spec_2() {
-    // set of allow_entry(..).is_some() keys over the registry of the example with a package crm (keys crm.region, secret crm.apiKey):
+    // set of allow_entry(..).is_some() keys over the serve registry plus the package withkeys of tests/fixtures/ops/withkeys
+    // (config color, secret apiKey; as operator_settings_read.rs installs it):
     // == {api.tokenStepUp, upgrades.auto, upgrades.window, upgrades.timeZone, backup.schedule, backup.keep, backup.target,
     //     backup.s3.{bucket,endpoint,region,prefix,pathStyle,accessKeyId,secretAccessKey}, mail.from, mail.replyTo, mail.transport,
-    //     mail.smtp.{host,port,security,username,pool,timeoutSeconds,password}, pkg.crm.region, pkg.crm.apiKey}
+    //     mail.smtp.{host,port,security,username,pool,timeoutSeconds,password}, pkg.withkeys.color, pkg.withkeys.apiKey}
     // operator.permissions, upgrades.resultJob, packages.npmTokens, backup.dir, auth.stepUpMinutes → None
     // endpoint set and sensitive set == C1 and I12 lists
 }
@@ -575,7 +582,7 @@ None. No fact of the code forces a change of the six decisions of spec section 8
 ### Task 5: Auth: the operator path of the secrets and of `requireMfa`
 
 **Files:**
-- Modify: `crates/ferrobase-auth/src/config_secrets.rs` (`Secrets::operator_set`, `operator_remove` beside `set` `:233` and `remove` `:293`; `superuser_only` `:578` stays for the CLI path), `crates/ferrobase-auth/src/ops.rs` (`settings_set` `:2235-2252`: a shared inner `org_setting_write(auth, actor, key, value, extra)`; new `pub fn operator_mfa_set(auth, actor, value, source) -> AuthResult<Value>`)
+- Modify: `crates/ferrobase-auth/src/config_secrets.rs` (`Secrets::operator_set`, `operator_remove` beside `set` `:233` and `remove` `:293`; `superuser_only` `:578` stays for the CLI path), `crates/ferrobase-auth/src/ops.rs` (`settings_set` `:2235-2252`: a shared inner `org_setting_write(auth, actor, key, value, extra)`; new `pub fn operator_mfa_set(auth, actor, kind, value, source) -> AuthResult<Value>`, the signature of Interfaces)
 - Test: `crates/ferrobase-auth/tests/operator_secrets.rs` (new)
 
 **Interfaces:**
@@ -611,16 +618,16 @@ None. No fact of the code forces a change of the six decisions of spec section 8
 
 **Files:**
 - Create: `crates/ferrobase-data/src/operator_upgrades.rs`
-- Modify: `crates/ferrobase-data/src/lib.rs`, `crates/ferrobase-data/src/database.rs` (DDL at open after `OPERATOR_RUNS_DDL`), `crates/ferrobase-data/src/uninstall.rs:274-276` (`DELETE FROM _settings WHERE key >= ?1 AND key < ?2` with `secret_range(package)`, reported as `_settings`; a database with no `_settings` table: skip with `has_table`), `crates/ferrobase/tests/reserved_names.rs:66` (`NAMED_CORE_TABLES` gets `_operator_upgrades`)
+- Modify: `crates/ferrobase-data/src/lib.rs`, `crates/ferrobase-data/src/database.rs` (DDL at open after `OPERATOR_RUNS_DDL`), `crates/ferrobase-data/src/uninstall.rs:274-276` (`DELETE FROM _settings WHERE key >= ?1 AND key < ?2` with `secret_range(package)`, reported as `_settings`; a database with no `_settings` table: skip with `has_table`), `crates/ferrobase/tests/reserved_names.rs:66` (`NAMED_CORE_TABLES` gets `_operator_upgrades`), `crates/ferrobase/tests/serve.rs:179-205` (the table list of `serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_nothing` gets `_operator_upgrades`)
 - Test: `crates/ferrobase-data/tests/operator_upgrades.rs` (new), `crates/ferrobase-data/tests/uninstall.rs`
 
 **Interfaces:**
-- Produces (`ferrobase_data::operator_upgrades`): `pub const OPERATOR_UPGRADES_DDL: &str`; `pub enum SetState { Attempting, Done, Failed, Refused }` (`as_str`, `parse`); `pub const KEEP_DONE: i64 = 1_000`, `pub const KEEP_FAILED_DAYS: i64 = 365`; `pub fn window_key(start_ms: i64) -> String` (`window:<ms>`); `pub fn set_key(packages: &[(String, String)]) -> String` (sorted `name@version`, joined by `,`); `Database::{upgrade_set(&self, key) -> Result<Option<(SetState, Option<String>)>, QueryError>, upgrade_put(&self, key, state, run: Option<&str>) -> Result<(), WriteError>, upgrades_at_start(&self) -> Result<Vec<(String, Option<String>)>, WriteError>}` (`upgrade_put` trims, ruling 26; `upgrades_at_start` makes each `attempting` set `failed` and gives `(set_key, run)`, and makes each `window:` row `done`, ruling 22).
+- Produces (`ferrobase_data::operator_upgrades`): `pub const OPERATOR_UPGRADES_DDL: &str`; `pub enum SetState { Attempting, Done, Failed, Refused }` (`as_str`, `parse`); `pub const KEEP_DONE: i64 = 1_000`, `pub const KEEP_FAILED_DAYS: i64 = 365`; `pub fn window_key(start_ms: i64) -> String` (`window:<ms>`); `pub fn set_key(packages: &[(String, String)]) -> String` (sorted `name@version`, joined by `,`); `Database::{upgrade_set(&self, key) -> Result<Option<(SetState, Option<String>)>, QueryError>, upgrade_put(&self, key, state, run: Option<&str>) -> Result<(), WriteError>, upgrade_remove(&self, key) -> Result<bool, WriteError>, upgrades_at_start(&self) -> Result<Vec<(String, Option<String>)>, WriteError>}` (`upgrade_remove` deletes the row of a set that ended transient, ruling 34; `upgrade_put` trims, ruling 26; `upgrades_at_start` makes each `attempting` set `failed` and gives `(set_key, run)`, and makes each `window:` row `done`, ruling 22).
 
 - [ ] **Step 1: Write the failing tests:**
 
 ```rust
-#[test] fn a_set_row_keeps_its_state_and_run()     // put attempting → get (Attempting, run); put failed → (Failed, run)
+#[test] fn a_set_row_keeps_its_state_and_run()     // put attempting → get (Attempting, run); put failed → (Failed, run); upgrade_remove → true, get None; again → false
 #[test] fn the_set_key_is_sorted()                 // set_key([("b","2.0.0"),("a","1.1.0")]) == "a@1.1.0,b@2.0.0"
 #[test] fn the_start_marks_attempting_sets_failed_and_windows_done()  // sets and window rows: ids of failed set rows == {the attempting set}
 #[test] fn the_trim_keeps_1000_done_rows_and_failed_rows_for_365_days() // 1,002 done rows in one tx + a failed row of 366 days + one of 364 days
@@ -631,7 +638,7 @@ None. No fact of the code forces a change of the six decisions of spec section 8
 
 - [ ] **Step 2: Run, see them fail.** `$E cargo test -p ferrobase-data --test integration -- operator_upgrades:: uninstall::an_uninstall_deletes_the_stored_rows_of_the_package` — FAIL.
 - [ ] **Step 3: Implement** ruling 26 with static statements (the `CHECK` of spec 6; `PRIMARY KEY (set_key)`; index on `(state, at)`).
-- [ ] **Step 4: Run, see them pass.** Step 2 command; `$E cargo test -p ferrobase-data --test integration -- operator_runs:: database:: uninstall::`; `$E cargo nextest run -p ferrobase --test integration -E 'test(/^(reserved_names|npm_ops|operation_live)::/)'` — PASS.
+- [ ] **Step 4: Run, see them pass.** Step 2 command; `$E cargo test -p ferrobase-data --test integration -- operator_runs:: database:: uninstall::`; `$E cargo nextest run -p ferrobase --test integration -E 'test(/^(reserved_names|serve|npm_ops|operation_live)::/)'` — PASS.
 - [ ] **Step 5: Checks.** fmt; `$E cargo clippy -p ferrobase-data -p ferrobase --all-targets -- -D warnings`; lib/bins clippy; rustdoc.
 - [ ] **Step 6: Commit** `data: the record of automatic upgrade sets, and the uninstall of stored package values`.
 
@@ -641,9 +648,9 @@ None. No fact of the code forces a change of the six decisions of spec section 8
 
 **Files:**
 - Create: `crates/ferrobase/src/operator_http/gate.rs`, `crates/ferrobase/src/operator_http/settings_write.rs` (only `mfa_set` in this task)
-- Modify: `crates/ferrobase/src/operator_http/mod.rs` (`mod gate;`; route `mfa` gets `put` [`mfa.set`], `OpRoute::MfaSet`; `grants::create` keeps its own path: it has no step-up), `crates/ferrobase/src/operator_http/test_routes.rs:143-180` (the test change uses the gate; the body group is `GateGroup::InBody`)
+- Modify: `crates/ferrobase/src/operator_http/mod.rs` (`mod gate;`; route `mfa` gets `put` [`mfa.set`] and an `Allow: GET, HEAD, PUT` fallback, `OpRoute::MfaSet` with `need(false, GroupNeed::Any, Some("operator.mfa.set"))`, ruling 31; `grants::create` keeps its own path, ruling 33), `crates/ferrobase/src/operator_http/test_routes.rs:143-180` (the test change uses the gate; the body group is `GateGroup::InBody`)
 - Test: `crates/ferrobase/tests/operator_api.rs` (the test change cases stay green), `crates/ferrobase/tests/operator_settings_write.rs` (new; the mfa cases)
-- Docs: README "Operator functions for an app": `PUT mfa`.
+- Docs: README "Operator functions for an app": `PUT mfa`, and `mfa.set` in the route names of the log line.
 
 `PUT mfa` lands here so that the gate has a product caller (else `cargo clippy --workspace --lib --bins` finds dead code). It uses Task 5 `ops::operator_mfa_set`; answer `200 {requireMfa, dryRun}`.
 
@@ -652,19 +659,19 @@ None. No fact of the code forces a change of the six decisions of spec section 8
 - Produces:
   - `pub(crate) enum GateGroup { Before { need: WriteNeed, call_group: OperatorGroup, event: &'static str, function: &'static str }, InBody }`.
   - `pub(crate) struct Gated { pub(crate) caller: OperatorCaller, pub(crate) bytes: Bytes, call_group: Option<OperatorGroup>, function: Option<String> }`.
-  - `pub(crate) async fn open(api: &DataApi, service: &OperatorService, (route, request_id): (OpRoute, &str), parts: &Parts, peer: SocketAddr, body: &mut Option<Body>, group: GateGroup, logged: &mut Logged) -> Result<Gated, Refusal>`.
+  - `pub(crate) async fn open(api: &DataApi, checked: OperatorCaller, route: OpRoute, parts: &Parts, body: &mut Option<Body>, group: GateGroup, logged: &mut Logged) -> Result<Gated, Refusal>` (`checked` is the caller that `answer` got from `access::checked`; ruling 6).
   - `impl Gated { pub(crate) fn hold_group(&mut self, group: OperatorGroup, function: String, event: Option<&'static str>) -> Result<(), Refusal>` (the post-body group, with the bounded event when `event` is set); `pub(crate) async fn step_up(self, headers: &HeaderMap, need: StepUpNeed, request_id: &str) -> Result<(OperatorCaller, StepUpProof), Refusal> }`.
 
 - [ ] **Step 1: Write the failing tests** in `operator_api.rs`:
 
 ```rust
 #[tokio::test] async fn the_gate_refuses_before_the_body_for_a_path_group() {
-    // a test-only route through GateGroup::Before{need: Groups([settings:mail])}: a member → 403 forbidden at once with a
-    // body that never ends; one bounded event of the route's kind with group "settings:mail"
+    // PUT mfa (GateGroup::Before{need: Groups([mfa])}) as a member with backups only → 403 forbidden at once with a
+    // body that never ends; one bounded event operator.mfa.set with group "mfa", outcome forbidden
 }
-#[tokio::test] async fn a_post_body_forbidden_writes_the_bounded_event() {
-    // test change {group:"restore"} as member with backups → 403; one event of the test kind… (the test change has no kind:
-    // assert no event, and the Before route asserts one) — both through the gate
+#[tokio::test] async fn a_post_body_forbidden_of_the_test_change_writes_no_event() {
+    // test change {group:"restore"} as a member with backups → 403 forbidden through the gate (GateGroup::InBody,
+    // hold_group with event None); no new _auth_events row (the test change has no kind, PR 2 ruling 22)
 }
 #[tokio::test] async fn the_test_change_runs_on_the_gate()   // the PR 2 cases of the_test_change_runs_the_step_up_check pass unchanged
 // operator_settings_write.rs:
@@ -676,7 +683,7 @@ None. No fact of the code forces a change of the six decisions of spec section 8
 ```
 
 - [ ] **Step 2: Run, see them fail.** `$E cargo nextest run -p ferrobase --test integration -E 'test(/^(operator_api|operator_settings_write)::/)'` — FAIL on the new cases (stub gate gives no refusal; the mfa route answers 404).
-- [ ] **Step 3: Implement** rulings 6, 7. The gate keeps the order: `access::checked` (route need `GroupNeed::Any`) → `Before` need via `need_holds` (`forbidden` + `operator_refused(actor, event, Some(&call_group), Some(function), source)`) → `read_body`.
+- [ ] **Step 3: Implement** rulings 6, 7, 31. The gate keeps the order: (`answer` already ran `access::checked`, route need `GroupNeed::Any`) → `Before` need via `need_holds` (`forbidden` + `operator_refused(actor, event, Some(&call_group), Some(function), source)`) → `read_body`.
 - [ ] **Step 4: Run, see them pass.** Step 2 command; `$E cargo nextest run -p ferrobase --test integration -E 'test(/^(operator_runs|operator_reads|operator_settings_read)::/)'` — PASS.
 - [ ] **Step 5: Checks.** fmt; `$E cargo clippy -p ferrobase --all-targets -- -D warnings`; lib/bins clippy; rustdoc.
 - [ ] **Step 6: Commit** `serve: one change gate for the operator change routes, and the operator write of requireMfa`.
@@ -686,10 +693,10 @@ None. No fact of the code forces a change of the six decisions of spec section 8
 ### Task 8: `PUT`/`DELETE operator/settings/{key}` for the non-secret keys
 
 **Files:**
-- Create: `crates/ferrobase/src/operator_http/settings_write.rs`
-- Modify: `crates/ferrobase/src/operator_http/mod.rs` (routes `settings/{key}` `put`+`delete` [`settings.set`, `settings.remove`], `OpRoute::{SettingsSet, SettingsRemove}`, `OperatorService::{with_supervised, with_upgrades(watch::Sender<UpgradeSettings>), with_public_host(String)}`), `crates/ferrobase/src/instance.rs:596-604` (the builders; one `watch::channel(settings.upgrades)`), `crates/ferrobase/src/dev/session.rs` (dev: no config, so the write routes are `unavailable_here`)
+- Modify: `crates/ferrobase/src/operator_http/settings_write.rs` (Task 7 created it with `mfa_set`)
+- Modify: `crates/ferrobase/src/operator_http/mod.rs` (routes `settings/{key}` `put`+`delete` [`settings.set`, `settings.remove`] with an `Allow: PUT, DELETE` fallback, `OpRoute::{SettingsSet, SettingsRemove}` with the `Need.event` of ruling 31, `OperatorService::{with_supervised, with_upgrades(Arc<watch::Sender<UpgradeSettings>>)}`; the public host of the SMTP check is `config.auth.public_url`'s host, so no builder for it), `crates/ferrobase/src/instance.rs:600-604` (the builders; one `watch::channel(settings.upgrades)` in an `Arc`, which Task 13's scheduler subscribes to). `dev` needs no change: its `OperatorService` has no config (`dev/session.rs:2083`), so the write routes answer `unavailable_here`.
 - Test: `crates/ferrobase/tests/operator_settings_write.rs` (new; a `serve` of the example as `operator_settings_read.rs` does, `--set auth.roles=owner,member`, permissions as each test needs)
-- Docs: README "Operator functions for an app": the two routes in the table, a part **Settings writes** (body, answers, the order of the refusals, the error codes of spec 3 and `settings_supervised`, dry run, step-up, `appliesAt`, the events).
+- Docs: README "Operator functions for an app": the two routes in the table, `settings.set`/`settings.remove` in the route names of the log line, a part **Settings writes** (body, answers, the order of the refusals, the error codes of spec 3 and `settings_supervised`, dry run, step-up, `appliesAt`, the events).
 
 **Interfaces:**
 - Consumes: Tasks 1-4 and 7.
@@ -717,6 +724,8 @@ None. No fact of the code forces a change of the six decisions of spec section 8
     // roles: mailer [settings:mail], mailadmin [settings:mail, secrets:mail]; FERROBASE_MAIL_SMTP_PASSWORD set:
     // mailer PUT mail.smtp.host → 403 forbidden; mailer PUT mail.from → 200; superuser PUT mail.smtp.host → 409 set_by_deployment;
     // without the env secret: mailadmin → 200; mailer → 403
+    // a package endpoint key: role pkgread [settings:pkg.withkeys] PUT pkg.withkeys.color → 403 forbidden; pkgsecret
+    // [settings:pkg.withkeys, secrets:pkg.withkeys] → 200; with FERROBASE_PKG_WITHKEYS_API_KEY set → superuser 409 set_by_deployment
 }
 #[test] fn an_upgrades_key_needs_the_packages_group_and_applies_now()  // [settings:upgrades] → 403; + packages → 200, appliesAt now
 #[test] fn the_refusals_come_in_their_order() {
@@ -732,7 +741,7 @@ None. No fact of the code forces a change of the six decisions of spec section 8
 #[test] fn two_writes_of_one_key_serialize()     // Review Focus 2: two threads PUT upgrades.window A and B; events in commit order, second old = first new; live value = last
 #[test] fn a_written_value_never_stops_the_next_start() // write mail.transport smtp + mail.smtp.host; restart serve: it starts, GET shows source database
 #[tokio::test] async fn an_org_of_a_shard_refuses_each_settings_write()  // shard Org: PUT and DELETE (also upgrades.auto) → 409 settings_supervised
-#[test] fn a_token_with_a_grant_writes_a_key() // superuser token + grant of settings:backup fn set → 200; of fn remove → 403 grant_other_scope
+#[test] fn a_token_with_a_grant_writes_a_key() // superuser token + grant of settings:backup fn set → 200; of fn remove → 403 reauth_required, reason grant_other_scope
 ```
 
 - [ ] **Step 2: Run, see them fail.** `$E cargo nextest run -p ferrobase --test integration -E 'test(/^operator_settings_write::/)'` — FAIL on the new statuses (the routes answer 404 through `operator/{*rest}`; then stubs).
@@ -782,15 +791,16 @@ None. No fact of the code forces a change of the six decisions of spec section 8
 - Docs: README "Settings" part of "Operator functions for an app" (`README.md:1716-1722`): the new fields, the label "set by the deployment" for `lock: "deployment"`, `appliesAt: now` keys, sensitive keys.
 
 **Interfaces:**
-- Consumes: Task 3 `allow_entry`, `needs`, `read_rows`; Task 8 `effective`.
+- Consumes: Task 3 `allow_entry`, `layers.stored_ignored` (ruling 30); Task 8 `needs`, `effective`; ruling 32 for a secret's `stored`.
 - Produces: each entry `{key, value, secret, set, source, writable, lock, stored, pending, appliesAt}`.
 
 - [ ] **Step 1: Write the failing tests:**
 
 ```rust
 #[test] fn each_entry_has_the_write_fields() {
-    // superuser: backup.keep (default) {writable:true, lock:null, stored:null, pending:false}; http.port not listed (no section);
-    // operator.permissions → {writable:false, lock:"notAllowed"}; api.tokenStepUp appliesAt "now"
+    // superuser: backup.keep (default) {writable:true, lock:null, stored:null, pending:false}; http.port and operator.permissions
+    // not listed (no section: `operator` is not a section of `Section::parse`); auth.stepUpMinutes → {writable:false, lock:"notAllowed"};
+    // api.tokenStepUp appliesAt "now"; a stored secret (PUT mail.smtp.password) → stored {value:null, updatedAt, updatedBy, ignored:false}
 }
 #[test] fn a_deployment_value_has_the_deployment_lock()     // --set backup.keep=3 → lock "deployment", writable false, source flag (carried label)
 #[test] fn an_endpoint_key_is_locked_by_an_env_secret()     // FERROBASE_MAIL_SMTP_PASSWORD: mail.smtp.host lock "deployment"; mail.from lock null
@@ -801,7 +811,7 @@ None. No fact of the code forces a change of the six decisions of spec section 8
 #[test] fn an_ignored_row_is_marked()                      // the start of Task 3's bad section: stored.ignored true
 #[test] fn a_sensitive_value_shows_only_to_a_writer()      // role [settings:mail] sees mail.smtp.host value null; [settings:mail, secrets:mail] sees it
 #[tokio::test] async fn a_shard_org_shows_the_supervisor_lock()    // supervisor sets api.tokenStepUp → lock "supervisor"; every entry writable false
-#[test] fn a_restart_secret_written_after_the_start_is_pending()   // a Rust package required secret (fixture pkg) set through PUT → pending true
+#[test] fn a_restart_secret_written_after_the_start_is_pending()   // the required secret pkg.fbtest.token of the Rust test package fbtest (`ferrobase-pkg-fbtest/src/lib.rs:116-122`) set through PUT → pending true; a non-required secret (mail.smtp.password) → pending false
 ```
 
 - [ ] **Step 2: Run, see them fail.** `$E cargo nextest run -p ferrobase --test integration -E 'test(/^operator_settings_read::/)'` — FAIL (the new fields are absent).
@@ -815,7 +825,7 @@ None. No fact of the code forces a change of the six decisions of spec section 8
 ### Task 11: Operations: the system path of an automatic upgrade
 
 **Files:**
-- Modify: `crates/ferrobase/src/operation/request.rs` (`Actor::System` → `"system"` `:138-161`; `OpRequest` `:165-191` gets `keep_range: bool`, `expect_from: BTreeMap<String, String>`; every literal of `OpRequest` gets the two defaults), `crates/ferrobase/src/operation/npm.rs` (`plan_json` `:169-200`: with `keep_range`, `range` = `range_of(row)` of the asked package; ruling 17), `crates/ferrobase/src/operation/live.rs` (after `try_take` `:738`: the `expect_from` check → refusal `set_changed`; `pub(crate) async fn run_system(self: &Arc<Self>, kind: OpKind, request: SystemRequest) -> Result<Value, AuthError>`; `pub(crate) async fn wait_end(&self, id: &str) -> Result<OpRow, AuthError>` on `ends`), `crates/ferrobase/src/operation/fault.rs` (`swap-panic-early-upgrade`, ruling 23)
+- Modify: `crates/ferrobase/src/operation/request.rs` (`Actor::System` → `"system"` `:138-161`; `OpRequest` `:165-191` gets `keep_range: bool`, `expect_from: BTreeMap<String, String>`; every literal of `OpRequest` gets the two defaults), `crates/ferrobase/src/operation/npm.rs` (`plan_json` `:169-200`: with `keep_range`, `range` = `range_of(row)` of the asked package; ruling 17), `crates/ferrobase/src/operation/live.rs` (after `try_take` `:721`: the `expect_from` check → refusal `set_changed`; `pub(crate) async fn run_system(self: &Arc<Self>, kind: OpKind, request: SystemRequest) -> Result<Value, AuthError>`; `pub(crate) async fn wait_end(&self, id: &str) -> Result<OpRow, AuthError>` on `ends`), `crates/ferrobase/src/operation/fault.rs` (`swap-panic-early-upgrade`, ruling 23), `crates/ferrobase/src/operator_http/mod.rs` (`OperatorService::with_operations(Arc<Operations>)`; `OpRoute::TestSystemOp` behind `test-support`), `crates/ferrobase/src/operator_http/test_routes.rs` (`POST _test/system-op`), `crates/ferrobase/src/instance.rs:600-604` (`with_operations` when `operations` is `Some`; the seam answers `unavailable_here` with none)
 - Test: `crates/ferrobase/tests/npm_live.rs` (new cases with the `FakeRegistry` of the file)
 
 **Interfaces:**
@@ -830,7 +840,7 @@ None. No fact of the code forces a change of the six decisions of spec section 8
 }
 #[test] fn a_changed_installed_version_is_set_changed()   // expectFrom {crm: "0.9.0"} → {refused: {code: "set_changed"}}, no _package_ops row
 #[test] fn a_system_dry_run_names_the_plan()             // dry run of crm@=1.1.0 → plan.packages[0].version "1.1.0"
-#[test] fn the_upgrade_only_fault_spares_the_downgrade() // FERROBASE_TEST_OP_FAULT=swap-panic-early-upgrade: upgrade → done_with_errors swap_failed; downgrade crm@1.0.0 → done
+#[test] fn the_upgrade_only_fault_spares_the_downgrade() // FERROBASE_TEST_OP_FAULT=swap-panic-early-upgrade: upgrade → done_with_errors swap_failed; system downgrade crm@1.0.0 keepRange → done, source.range still "^1" (ruling 17)
 ```
 
 - [ ] **Step 2: Run, see them fail.** `$E cargo nextest run -p ferrobase --test integration -E 'test(/^npm_live::(a_system|a_changed|the_upgrade_only)/)'` — FAIL on the assertions (stub: `keep_range` ignored, no `expect_from` check).
@@ -845,7 +855,7 @@ None. No fact of the code forces a change of the six decisions of spec section 8
 
 **Files:**
 - Create: `crates/ferrobase/src/upgrades/mod.rs`, `crates/ferrobase/src/upgrades/attempt.rs`
-- Modify: `crates/ferrobase/src/lib.rs` (`pub mod upgrades;`), `crates/ferrobase-auth/src/operator.rs` (`OPERATOR_EVENTS` entry `operator.packages.auto_upgrade` keys `runId, outcome, reason, count` if Task 4 did not add it)
+- Modify: `crates/ferrobase/src/lib.rs` (`pub mod upgrades;`). Task 4 adds the `OPERATOR_EVENTS` entry `operator.packages.auto_upgrade` (keys `runId, reason`; `outcome` is a base key), so this task does not change the auth crate.
 - Test: `crates/ferrobase/tests/upgrade_attempt.rs` (new; a fake `UpgradeOps` and a `TestClock`; a `Database` and a `TestAuth`-like auth from `ferrobase_auth::test_support` for the runs and the events)
 
 **Interfaces:**
@@ -854,7 +864,7 @@ None. No fact of the code forces a change of the six decisions of spec section 8
   - `pub trait UpgradeOps: Send + Sync { fn candidates(&self) -> BoxFuture<Result<Vec<Candidate>, OpsError>>; fn dry_upgrade(&self, name: &str) -> BoxFuture<Result<Option<String>, OpsError>>; fn dry_set(&self, specs: &[String]) -> BoxFuture<Result<(), OpsError>>; fn run_set(&self, specs: &[String], expect: BTreeMap<String, String>) -> BoxFuture<Result<String, OpsError>>; fn wait_end(&self, op: &str) -> BoxFuture<Result<OpEnd, OpsError>>; fn dry_downgrade(&self, specs: &[String]) -> BoxFuture<Result<(), OpsError>>; fn run_downgrade(&self, specs: &[String]) -> BoxFuture<Result<String, OpsError>>; }`.
   - `pub struct Candidate { pub name: String, pub version: String }`; `pub struct OpsError { pub code: String }` (`npm_fetch_failed`, `operation_running`, `seed_running`, a plan code, `not_an_upgrade`, `npm_no_version`, `npm_not_found`, `set_changed`); `pub struct OpEnd { pub state: OpState, pub code: Option<String>, pub backup_set: Option<String> }`.
   - `pub struct AttemptContext { pub database: Arc<Database>, pub auth: Arc<Auth>, pub board: Arc<RunBoard>, pub clock: Arc<dyn Clock>, pub result_job: Option<ResultJob>, pub installed: Arc<dyn Fn() -> BTreeSet<String> + Send + Sync> }`.
-  - `pub async fn attempt(ctx: &AttemptContext, ops: &dyn UpgradeOps, window: (i64, i64)) -> AttemptEnd` with `pub struct AttemptEnd { pub run: String, pub state: RunState, pub code: Option<String> }`; `pub const BUSY_RETRY_MS: i64 = 5 * 60 * 1000`; `pub const WAY_BACK_CODES: &[&str] = &["swap_failed"]`; `pub fn in_major(from: &str, to: &str) -> bool` (I7, also refuses a pre-release `to`).
+  - `pub async fn attempt(ctx: &AttemptContext, ops: &dyn UpgradeOps, window: (i64, i64)) -> Option<AttemptEnd>` (`None` when the window has its row, ruling 21) with `pub struct AttemptEnd { pub run: String, pub state: RunState, pub code: Option<String> }`; `pub const BUSY_RETRY_MS: i64 = 5 * 60 * 1000`; `pub const WAY_BACK_CODES: &[&str] = &["swap_failed"]`; `pub fn in_major(from: &str, to: &str) -> bool` (I7, also refuses a pre-release `to`).
   - `pub fn mark_at_start(ctx: &AttemptContext) -> Result<(), WriteError>` (ruling 22; the result of I8).
 
 - [ ] **Step 1: Write the failing tests** (one per row of the outcome table, each asserting the run state and error, the set state, the event outcome and `wayBack`, and the job payload when `resultJob` is set):
@@ -876,7 +886,8 @@ None. No fact of the code forces a change of the six decisions of spec section 8
 #[tokio::test] async fn another_done_with_errors_runs_no_way_back()     // code release_failed → set done, run done_with_errors, wayBack {kind:"notRun", code}
 #[tokio::test] async fn a_major_move_is_left_out()                      // candidate 1.0.0 → 2.0.0 and 0.1.0 → 0.2.0 and → 1.1.0-beta.1: left out with reason "major"; others go on
 #[tokio::test] async fn a_package_with_no_version_is_left_out()         // npm_not_found on one, the other upgrades
-#[tokio::test] async fn a_window_with_its_row_runs_no_attempt()        // window row present → AttemptEnd for no new run (or None): no run row
+#[tokio::test] async fn a_window_with_its_row_runs_no_attempt()        // window row present → None; no run row
+#[tokio::test] async fn a_busy_dry_run_is_tried_again()               // dry_upgrade Err(operation_running) once, then Ok → one run; no set row is written before the dry runs end (ruling 34)
 #[tokio::test] async fn the_start_marks_an_attempting_set() {
     // set attempting with run R (running, links.package_op with backup {set:"S"}) → mark_at_start: set failed, R interrupted,
     // result.wayBack {kind:"manual", preMigrationSet:"S"}, event failed, job enqueued
@@ -886,7 +897,7 @@ None. No fact of the code forces a change of the six decisions of spec section 8
 ```
 
 - [ ] **Step 2: Run, see them fail.** `$E cargo nextest run -p ferrobase --test integration -E 'test(/^upgrade_attempt::/)'` — FAIL (stub `attempt` gives a `done` run with no result).
-- [ ] **Step 3: Implement** rulings 20-22, 25, 26, spec 6 steps 1-5, I6-I9 and the outcome table. The `window:` row is written before step 1 (`attempting`), set to `done` at every end. The `attempting` set row commits before `run_set`. A busy retry waits `ctx.clock.sleep_until(min(now + BUSY_RETRY_MS, window_end))`. No lock across an `.await`. The run: `RunBoard::begin(NewRun {group: "packages", function: "auto_upgrade", actor: "system", credential: System, state: Running})`, `change` with `links.package_op` after `run_set`.
+- [ ] **Step 3: Implement** rulings 20-22, 25, 26, spec 6 steps 1-5, I6-I9 and the outcome table. The `window:` row is written before step 1 (`attempting`), set to `done` at every end. The `attempting` set row commits before `run_set`. A busy retry waits `ctx.clock.sleep_until(min(now + BUSY_RETRY_MS, window_end))`. No lock across an `.await`. The run: `RunBoard::begin(NewRun {group: "packages", function: "auto_upgrade", actor: "system", credential: System, state: Running, links: RunLinks::default()})`, `change` with `links.package_op` after `run_set`.
 - [ ] **Step 4: Run, see them pass.** Step 2 command; `$E cargo test -p ferrobase-auth --test integration -- whole:: events_read::`; `$E cargo nextest run -p ferrobase --test integration -E 'test(/^operator_runs::/)'` — PASS.
 - [ ] **Step 5: Checks.** fmt; workspace clippy; lib/bins clippy (`attempt`, `mark_at_start` and `UpgradeOps` are `pub` items of the `pub mod upgrades` of the lib crate, so they are not dead code before Task 13 calls them); rustdoc.
 - [ ] **Step 6: Commit** `serve: the attempt of an automatic upgrade in one window`.
@@ -897,7 +908,7 @@ None. No fact of the code forces a change of the six decisions of spec section 8
 
 **Files:**
 - Create: `crates/ferrobase/src/upgrades/ops.rs` (`OperationsOps`: `UpgradeOps` over `Operations` and the database; candidates from `_packages` origin `operator` with an npm source)
-- Modify: `crates/ferrobase/src/upgrades/mod.rs` (`pub struct Scheduler`, `pub fn start(…) -> Option<Scheduler>`), `crates/ferrobase/src/instance.rs` (only for `Embedding::Standalone`/`Bound` with no `prebuilt` and no `harness`: start the scheduler on `files_clock`, the `watch` of Task 8 and the `Operations`; else, with `upgrades.auto = on`, one `warn` line `auto_upgrades_not_here` with the reason; `upgrades::mark_at_start` before `mark_at_start` `:379-380`; the scheduler task ends at the close), `crates/ferrobase/src/operator_http/test_routes.rs` (`POST _test/auto-upgrade {windowStart, windowEnd}`, ruling 23)
+- Modify: `crates/ferrobase/src/upgrades/mod.rs` (`pub struct Scheduler`, `pub fn start(…) -> Scheduler`, the signature of Interfaces; the instance decides where it runs), `crates/ferrobase/src/instance.rs` (only for `Embedding::Standalone` with no `prebuilt`, no `harness` and `operations` `Some`: start the scheduler on `files_clock`, a `subscribe()` of the `Arc<watch::Sender>` of Task 8 and the `Operations`; else, with `upgrades.auto = on`, one `warn` line `auto_upgrades_not_here` with the reason; `RunBoard::new()` and `upgrades::mark_at_start` before `mark_at_start` `:379-380`, ruling 22; the scheduler task ends at the close), `crates/ferrobase/src/dev/session.rs` (the `dev` start: with `upgrades.auto = on`, the same warn line, ruling 27), `crates/ferrobase/src/operator_http/test_routes.rs` (`POST _test/auto-upgrade {windowStart, windowEnd}`, ruling 23)
 - Test: `crates/ferrobase/tests/upgrade_scheduler.rs` (new; the `FakeRegistry` and the `ops` fixture of `npm_live.rs`, moved to a `common` helper if both files need them)
 - Docs: README "Packages: operations": a part **Automatic upgrades** (when it runs and where not, one attempt per window, the steps, the outcomes table, the way back and its limits, the set record, the result job payload, the event); README "Operator functions for an app": the run of `fn: auto_upgrade`.
 
@@ -920,7 +931,7 @@ None. No fact of the code forces a change of the six decisions of spec section 8
     // around now → run done, result packages [{name:"crm", from:"1.0.0", to:"1.1.0"}], source.range "^1", op actor "system"
 }
 #[test] fn a_swap_failure_goes_back_to_the_old_set()   // FERROBASE_TEST_OP_FAULT=swap-panic-early-upgrade → run done_with_errors, wayBack downgraded, crm 1.0.0 serves
-#[test] fn a_refused_plan_applies_nothing()            // 1.1.0 needs a grant (fixture) → run failed with the plan code, set refused; a second attempt → skipped
+#[test] fn a_refused_plan_applies_nothing()            // a minor version that asks a capability (a FakeVersion of this test, as calendar 2.0.0 of npm_live.rs asks `fetch`) needs a grant → run failed with the plan code, set refused; a second attempt → skipped
 #[test] fn a_crash_in_an_attempt_is_never_retried() {  // Review Focus 4
     // FERROBASE_TEST_OP_FAULT=kill-after-commit: the process aborts; serve again → set failed, run interrupted, wayBack manual with
     // preMigrationSet = the backup of the op row; POST _test/auto-upgrade for a new window → skipped "set_failed_before"
