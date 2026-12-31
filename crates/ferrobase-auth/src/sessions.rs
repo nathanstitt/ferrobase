@@ -49,7 +49,8 @@ pub enum Channel {
 }
 
 impl Channel {
-    /// The replays of the previous token that each window allows for this channel. One more makes a new pair (G114).
+    /// The replays of the previous token that each window allows for this channel. One more makes a new pair, or is
+    /// reuse when the cap or the reissue limit permits no new pair (G114).
     #[must_use]
     pub const fn grace_replays(self) -> i64 {
         match self {

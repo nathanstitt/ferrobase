@@ -89,6 +89,8 @@ A write with no queue is sent again, with its key, after `server_busy` and after
 - Each call has the time limit `storageTimeoutMs` (default 10 s), from the time it starts. Then it fails with `storage`, and the next call of the key starts.
 - No call fails only because it waited. Behind `n` calls that hang, a call starts after at most `n` times `storageTimeoutMs`.
 - A sign-out that cannot read the refresh token sends nothing: `(await result.server).error.code` is `storage`, and the session stays on the server until it ends.
+- While `storage` does not have the last value that the client asked it to keep, the client reads that value and not the old one of the store. An old refresh token can end the session. This is for `storage` only, not for `plainStorage`.
+- A sign-in that `storage` refuses leaves no token and signs out.
 
 ## The refresh of `createAuth`
 
@@ -99,6 +101,9 @@ The client gets a new access token with `POST /api/auth/refresh`. One refresh ru
 - **Backoff.** When both requests fail because of the network, the next request waits 5 s, then 15 s, 45 s, and 60 s for each later failure, each ±20 %. A call in that time sends nothing and rejects with a `TypeError`, as `fetch` does. A successful refresh or a sign-in resets the wait.
 - **`refresh_superseded`.** The server got a token that is behind a newer one. The session lives. With a stored token, the client reads `storage` again and sends a newer token one time. Else the call rejects with a `TypeError`, the state stays `signedIn`, and a later call sends the newer token or cookie.
 - **The grace time.** The server setting `auth.refreshGraceSeconds` (default 60) must be at least 2 × the timeout + 10 s. With a lower value, a slow network can sign the user out.
+- **Lost answers.** 7 lost answers in a row recover. The 9th use of one refresh token ends the session. A request that does not reach the server does not count.
+- **A sign-out** ends the session with any refresh token of it, also an old one.
+- **A late close of a socket.** A close of an old socket, or of an old session, never signs out the current session. The connection connects again with the current session.
 
 ## Server functions: `call()`
 

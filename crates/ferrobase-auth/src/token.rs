@@ -64,7 +64,7 @@ pub fn kid_of(token: &str) -> Option<String> {
 
 /// The claims of `token` when it is an access token of this server: the header is the one header text with a `kid`
 /// that `keys` holds, the signature verifies, `iss` and `aud` are the given values, `sub` and `sid` are not empty, `knd`
-/// is `user` or `impersonation`, `gen` is there and not below 0,
+/// is `user`, `impersonation` or `package`, `gen` is there and not below 0,
 /// `exp` is not before `iat` and at most `max_life_s` seconds after it, and `exp` is after `now_ms`.
 ///
 /// # Errors

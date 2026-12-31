@@ -131,7 +131,9 @@ pub struct AuthSettings {
     /// `auth.accessTokenSeconds`.
     pub access_token_seconds: u32,
     /// `auth.refreshGraceSeconds`: the window of each refresh candidate, and the late window after its confirmation
-    /// (G114).
+    /// (G114). It must be at least 2 × the client's refresh timeout (25 s) + 10 s, so that the client's one retry comes
+    /// inside the window; the default 60 carries the rule, as the server cannot check it. 0 is strict rotation: no
+    /// replay, no reissue, no late window.
     pub refresh_grace_seconds: u32,
     /// `auth.refreshPreviousMaxSeconds`: the cap of an open anchor, from its rotation (G114).
     pub refresh_previous_max_seconds: u32,
@@ -262,8 +264,8 @@ fn is_role(name: &str) -> bool {
 }
 
 impl AuthSettings {
-    /// The 52 start-time keys: the 50 keys of spec 24.3 (the rows 1, 2, 4 to 45, and 49 to 53, in row order, and
-    /// `auth.refreshPreviousMaxSeconds` of G114 after row 18), then the two keys of the operator functions (plan G16
+    /// The 52 start-time keys: the 50 keys of spec 24.3 (the rows 1, 2, 4 to 45, and 49 to 54, in row order, but row 54,
+    /// `auth.refreshPreviousMaxSeconds`, comes after row 18), then the two keys of the operator functions (plan G16
     /// PR 2), `operator.permissions` and `api.tokenStepUp`. The parse of `operator.permissions` reads `auth.roles`, so
     /// it comes after it.
     pub const KEYS: &'static [SettingKey] = &[
