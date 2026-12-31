@@ -193,6 +193,29 @@ describe('the events of a page', () => {
         expect(events.types()).toEqual(new Set())
     })
 
+    it('the online listener of an Auth in its wait reports a throw of reconnectNow, and does not throw', async () => {
+        const events = page()
+        const fetcher: typeof fetch = async () => {
+            throw new TypeError('fetch failed')
+        }
+        const storage = memoryStore()
+        const auth = createAuth({ url: 'http://server.test', storage, plainStorage: storage, fetch: fetcher })
+        // A failed cycle: the refresh wait starts.
+        await expect(auth.accessToken()).rejects.toBeInstanceOf(TypeError)
+        // A wrapper of a connection in plain JS, whose `reconnectNow` fails.
+        const failure = new Error('the wrapper cannot connect')
+        auth.attach({
+            reconnectNow: () => {
+                throw failure
+            },
+        } as unknown as Connection)
+        const reported: unknown[] = []
+        vi.stubGlobal('reportError', (error: unknown) => reported.push(error))
+        expect(() => events.fire('online')).not.toThrow()
+        await advance(0)
+        expect(reported).toEqual([failure])
+    })
+
     it.each([
         ['signOut()', async (connection: Connection) => connection.signOut()],
         ['a close 4005', async (_connection: Connection, socket: FakeSocket) => socket.fireClose(4005)],
@@ -206,6 +229,18 @@ describe('the events of a page', () => {
     })
 })
 
+/** A key store in memory, for both stores of an `Auth`. */
+function memoryStore() {
+    const values = new Map<string, string>()
+    return {
+        get: async (key: string) => values.get(key) ?? null,
+        set: async (key: string, value: string | null) => {
+            if (value === null) values.delete(key)
+            else values.set(key, value)
+        },
+    }
+}
+
 describe('with an Auth in its refresh wait', () => {
     /** An `Auth` whose first two R3 fail, a connection of it after that failed cycle, and the count of R3. */
     async function waiting() {
@@ -218,14 +253,7 @@ describe('with an Auth in its refresh wait', () => {
             const answer = { accessToken: fakeToken('alice'), expiresAt: Date.now() + 900_000, user: { id: 'alice' }, session: { id: 'session' } }
             return new Response(JSON.stringify(answer), { headers: { 'content-type': 'application/json' } })
         }
-        const values = new Map<string, string>()
-        const storage = {
-            get: async (key: string) => values.get(key) ?? null,
-            set: async (key: string, value: string | null) => {
-                if (value === null) values.delete(key)
-                else values.set(key, value)
-            },
-        }
+        const storage = memoryStore()
         const auth = createAuth({ url: 'http://server.test', storage, plainStorage: storage, fetch: fetcher })
         const made = client({ auth })
         await advance(RENEW_NOW_GAP_MS)
@@ -246,6 +274,60 @@ describe('with an Auth in its refresh wait', () => {
         expect(requests()).toBe(3)
         await until(1)
         expect(await helloToken(socket(1))).toBe(fakeToken('alice'))
+    })
+
+    it('renewNow does not throw when the attached connection cannot make its socket: it reports that, and renews', async () => {
+        const answer = { accessToken: fakeToken('alice'), expiresAt: Date.now() + 900_000, user: { id: 'alice' }, session: { id: 'session' } }
+        const fetcher: typeof fetch = async () => new Response(JSON.stringify(answer), { headers: { 'content-type': 'application/json' } })
+        const storage = memoryStore()
+        const auth = createAuth({ url: 'http://server.test', storage, plainStorage: storage, fetch: fetcher })
+        const failure = new Error('the socket factory failed')
+        const { sockets, factory } = fakeSockets()
+        const connection = connect({
+            url: URL,
+            auth,
+            reconnectDelaysMs: [10_000],
+            random: () => 0.5,
+            webSocketFactory: (url) => {
+                if (sockets.length > 0) throw failure
+                return factory(url)
+            },
+        })
+        connections.push(connection)
+        await advance(0)
+        const [first] = sockets
+        if (first === undefined) throw new Error('the connection made no socket')
+        open(first)
+        first.fireClose(1006)
+        await advance(RECONNECT_NOW_GAP_MS)
+        const reported: unknown[] = []
+        vi.stubGlobal('reportError', (error: unknown) => reported.push(error))
+        // The access token is live: the attempt makes its socket in the call.
+        let call: Promise<string | null> | null = null
+        expect(() => {
+            call = auth.renewNow()
+        }).not.toThrow()
+        await expect(call).resolves.toBe(fakeToken('alice'))
+        expect(reported).toEqual([failure])
+    })
+
+    it('renewNow sends no R3 when signed out or with a pending step', async () => {
+        const sent: string[] = []
+        const pending = { pending: { token: 'p', purpose: 'mfa_verify', expiresAt: Date.now() + 900_000 } }
+        const fetcher: typeof fetch = async (input) => {
+            const path = new globalThis.URL(typeof input === 'string' ? input : input instanceof globalThis.URL ? input.href : input.url).pathname
+            sent.push(path)
+            return new Response(path === '/api/auth/sign-in' ? JSON.stringify(pending) : '{}', { headers: { 'content-type': 'application/json' } })
+        }
+        const storage = memoryStore()
+        const auth = createAuth({ url: 'http://server.test', storage, plainStorage: storage, fetch: fetcher })
+        await auth.signIn('alice', 'pw')
+        expect(auth.state).toBe('pending')
+        await expect(auth.renewNow()).resolves.toBeNull()
+        await (await auth.signOut()).server
+        expect(auth.state).toBe('signedOut')
+        await expect(auth.renewNow()).resolves.toBeNull()
+        expect(sent.filter((path) => path === '/api/auth/refresh')).toEqual([])
     })
 
     it('renewNow of the Auth connects the attached connection now', async () => {

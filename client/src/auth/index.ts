@@ -866,11 +866,19 @@ export function createAuth(options: CreateAuthOptions): Auth {
         }
     }
 
-    function renewNow(): Promise<string | null> {
-        // A connection that waits to retry connects now; its token request waits for the same end.
-        attached?.reconnectNow()
+    // An async function, so that no error goes out of the call before the promise: the page listeners and the app get
+    // each failure in their `catch`.
+    async function renewNow(): Promise<string | null> {
+        // A connection that waits to retry connects now; its token request waits for the same end. A throw of it (a
+        // socket factory that fails, a wrapper of a connection with no such member) is reported, and the renewal goes
+        // on: else the page listener could not tell it from a failure of the network, and would drop it.
+        try {
+            attached?.reconnectNow()
+        } catch (error) {
+            reportKept(error)
+        }
         // With no user there is nothing to renew, and no wait to sit out.
-        if (givesNoToken(store.fields.state)) return Promise.resolve(null)
+        if (givesNoToken(store.fields.state)) return null
         return endWait().then(accessToken)
     }
 
