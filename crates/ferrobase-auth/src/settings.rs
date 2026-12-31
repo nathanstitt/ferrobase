@@ -364,12 +364,17 @@ impl AuthSettings {
         // Owner answer O7: the app itself can turn the step-up of API tokens off. The operator of the deployment did
         // not choose it, so the start says it.
         let step_up_key = "api.tokenStepUp";
-        if settings.api_token_step_up == TokenStepUp::Off && matches!(raw(step_up_key), Some((_, Source::Package))) {
+        let chosen_by = match raw(step_up_key) {
+            Some((_, Source::Package)) => Some("package.json"),
+            Some((_, Source::Stored)) => Some("the database"),
+            _ => None,
+        };
+        if let (TokenStepUp::Off, Some(source)) = (settings.api_token_step_up, chosen_by) {
             tracing::warn!(
                 event = "api_token_step_up_off",
                 key = step_up_key,
-                source = "package.json",
-                "api_token_step_up_off: the setting {step_up_key} is off in package.json: an API token with the scope admin \
+                source,
+                "api_token_step_up_off: the setting {step_up_key} is off in {source}: an API token with the scope admin \
                  makes operator changes with no step-up grant"
             );
         }
@@ -891,11 +896,9 @@ fn parse(setting: &SettingKey, raw: &Raw, source: &Source, context: &Context<'_>
         // `from_raw` checks the link with the scheme, after each key is read.
         SettingKind::AppLink => Parsed::Text(one_text(key, raw, source)?),
         SettingKind::OperatorPermissions => Parsed::Permissions(parse_permissions(key, raw, source, context)?),
-        SettingKind::TokenStepUp => Parsed::StepUp(match one_text(key, raw, source)?.as_str() {
-            "required" => TokenStepUp::Required,
-            "off" => TokenStepUp::Off,
-            _ => return Err(problem(key, source, "must be required or off")),
-        }),
+        SettingKind::TokenStepUp => {
+            Parsed::StepUp(TokenStepUp::parse(&one_text(key, raw, source)?).ok_or_else(|| problem(key, source, "must be required or off"))?)
+        }
     })
 }
 

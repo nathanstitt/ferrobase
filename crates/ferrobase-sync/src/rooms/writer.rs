@@ -147,17 +147,21 @@ struct WriterEnd(Weak<Rooms>);
 
 impl Drop for WriterEnd {
     fn drop(&mut self) {
-        if self.0.upgrade().is_some() {
+        // A stop, or a failed start, ends the runtime while a task of it can still hold the rooms; it stops the writer first.
+        if self.0.upgrade().is_some_and(|rooms| !rooms.writer_stopped()) {
             tracing::error!(code = "storage", "the Yjs writer task ended while its rooms live; no later Yjs batch commits");
         }
     }
 }
 
-/// The writer task: a round at each wake, until the rooms go.
+/// The writer task: a round at each wake, until the rooms go or `stop_writer` ends it.
 pub(crate) async fn run(rooms: Weak<Rooms>, wake: Arc<Notify>) {
     let _end = WriterEnd(rooms.clone());
     loop {
         let Some(held) = rooms.upgrade() else { return };
+        if held.writer_stopped() {
+            return;
+        }
         // The round takes the rooms and gives them back at its end: the wait below holds them only weakly.
         let worked = held.writer_round().await;
         if !worked {

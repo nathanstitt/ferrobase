@@ -499,7 +499,7 @@ fn refuse_private_targets(layers: &Layers, registry: &Registry) -> anyhow::Resul
         let Some((text, source)) = serve_settings::scalar(layers, registry, key)? else { continue };
         let of_org = match &source {
             ferrobase_config::Source::Env(_, from) => *from == EnvSource::File,
-            ferrobase_config::Source::File(_) | ferrobase_config::Source::Package => true,
+            ferrobase_config::Source::File(_) | ferrobase_config::Source::Stored | ferrobase_config::Source::Package => true,
             _ => false,
         };
         if of_org && is_private_host(&target_host(key, &text)) {

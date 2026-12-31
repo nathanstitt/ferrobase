@@ -959,7 +959,8 @@ fn data_value(raw: &RawRegistration, decl: &RegistryDecl) -> Result<Value, Strin
 }
 
 /// True when `name` matches `[a-z][a-z0-9_.:-]*` and has at most `MAX_JOB_NAME_BYTES`.
-fn job_name_ok(name: &str) -> bool {
+#[must_use]
+pub fn job_name_ok(name: &str) -> bool {
     let mut characters = name.chars();
     name.len() <= MAX_JOB_NAME_BYTES
         && matches!(characters.next(), Some('a'..='z'))

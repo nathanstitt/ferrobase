@@ -25,8 +25,10 @@ use crate::{
     app_passwords::BasicProtocol,
     events::{EventFields, Source, record_in},
     invite::{InviteAnswer, InviteArgs, SendMail},
-    manage::{Act, Refusal, allow, check_in},
+    manage::{Act, Refusal, actor_in, allow, check_in},
     names,
+    operator::{OperatorEvent, OperatorGroup, record_operator_in},
+    operator_settings::{WriteNeed, refuse_limited_session, require},
     package_sessions::demo_role_check_in,
     password::{UserNames, Verified},
     random,
@@ -2233,6 +2235,57 @@ pub fn settings_get(auth: &Auth) -> AuthResult<Value> {
 /// `not_allowed` (a package actor); `shard_level_key` in an org of a shard for a key of the shard or a key that the
 /// supervisor set (plan 9-1, ruling 3); `invalid_request` for an unknown key or a value of another type, `storage`.
 pub fn settings_set(auth: &Auth, actor: &Actor, key: &str, value: Value) -> AuthResult<Value> {
+    org_setting_write(auth, actor, key, value, None)
+}
+
+/// The check of [`operator_mfa_set`] that a dry run also needs: `requireMfa` is not a held key of an org of a shard.
+/// The caller checks the group of the actor first.
+///
+/// # Errors
+///
+/// `shard_level_key`.
+pub fn operator_mfa_check(auth: &Auth) -> AuthResult<()> {
+    auth.refuse_held_key("requireMfa")
+}
+
+/// `requireMfa` by an operator (the settings screen of an app): [`settings_set`] for a user who holds the group `mfa`,
+/// read again in the write, with the event `operator.mfa.set` beside `mfa.required_changed`.
+///
+/// # Errors
+///
+/// - `not_allowed`: an impersonation or package session, or a package actor.
+/// - `forbidden`: the actor does not hold `mfa`, before the write or in it; with the bounded refusal event.
+/// - `shard_level_key`: as [`settings_set`].
+/// - `session_ended`, `invalid_token`, `user_disabled`: the session or the token of the actor ended, or the user is
+///   disabled.
+/// - `storage`, `read_only`.
+pub fn operator_mfa_set(auth: &Auth, actor: &Actor, kind: SessionKind, value: bool, source: &Source) -> AuthResult<Value> {
+    refuse_limited_session(kind)?;
+    let need = WriteNeed::Groups(vec![OperatorGroup::Mfa]);
+    let refused = |error: AuthError| {
+        if error.code == "forbidden" {
+            auth.operator_refused(actor, MFA_EVENT, Some(&OperatorGroup::Mfa), Some("set"), source);
+        }
+        error
+    };
+    // Before the check of the held keys, so that a user who may not write learns nothing of them.
+    require(&need, actor, kind, &auth.operator_groups(actor)).map_err(refused)?;
+    let operator = OperatorWrite { need, kind, source: source.clone() };
+    org_setting_write(auth, actor, "requireMfa", Value::Bool(value), Some(operator)).map_err(refused)
+}
+
+/// The event of [`operator_mfa_set`].
+const MFA_EVENT: &str = "operator.mfa.set";
+
+/// What the operator path adds to a write of an org setting.
+struct OperatorWrite {
+    need: WriteNeed,
+    kind: SessionKind,
+    source: Source,
+}
+
+/// The write of [`settings_set`] and of [`operator_mfa_set`].
+fn org_setting_write(auth: &Auth, actor: &Actor, key: &str, value: Value, operator: Option<OperatorWrite>) -> AuthResult<Value> {
     no_package(actor)?;
     auth.refuse_held_key(key)?;
     if key != "requireMfa" {
@@ -2241,13 +2294,39 @@ pub fn settings_set(auth: &Auth, actor: &Actor, key: &str, value: Value) -> Auth
     if !value.is_boolean() {
         return Err(invalid_request("requireMfa is true or false"));
     }
-    let (now, actor, stored) = (auth.timer.now_ms(), actor.clone(), value.clone());
+    let service = auth.arc()?;
+    let refusal = Refusal::default();
+    let kept = refusal.clone();
+    let (now, acting, stored) = (auth.timer.now_ms(), actor.clone(), value.clone());
     auth.db
         .system_write_as(actor.audit_kind(), Vec::new(), move |tx| {
+            let actor = match &operator {
+                Some(operator) => {
+                    let actor = actor_in(tx, &acting, now).map_err(|error| kept.refuse(error))?;
+                    require(&operator.need, &actor, operator.kind, &service.operator_groups(&actor)).map_err(|error| kept.refuse(error))?;
+                    actor
+                }
+                None => acting,
+            };
             OrgSettings::set(tx, "requireMfa", &stored, now).map_err(|error| WriteError::Storage(error.message))?;
-            note(tx, "mfa.required_changed", None, &actor, now, json!({"value": stored}))
+            let from = operator.as_ref().map_or_else(cli_source, |operator| operator.source.clone());
+            note_from(tx, "mfa.required_changed", None, &actor, now, json!({"value": stored}), &from)?;
+            if operator.is_some() {
+                let group = OperatorGroup::Mfa.name();
+                let event = OperatorEvent {
+                    at: now,
+                    actor: &actor,
+                    source: &from,
+                    group: &group,
+                    function: Some("set"),
+                    outcome: "ok",
+                    extra: json!({"value": stored}),
+                };
+                record_operator_in(tx, MFA_EVENT, event)?;
+            }
+            Ok(())
         })
-        .map_err(storage)?;
+        .map_err(|error| refusal.or(error, storage))?;
     Ok(json!({"key": key, "value": value}))
 }
 

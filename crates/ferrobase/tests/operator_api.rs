@@ -21,13 +21,16 @@ use crate::remote_support::{RemoteApp, request};
 const MINUTE: Duration = Duration::from_secs(60);
 
 /// Each operator route of this task (ruling 2), with a path that the route takes.
-const ROUTES: [(&str, &str); 15] = [
+const ROUTES: [(&str, &str); 18] = [
     ("GET", "operator/settings"),
+    ("PUT", "operator/settings/backup.keep"),
+    ("DELETE", "operator/settings/backup.keep"),
     ("GET", "operator/packages"),
     ("GET", "operator/packages/ops"),
     ("GET", "operator/packages/notes/grants"),
     ("GET", "operator/backups"),
     ("GET", "operator/mfa"),
+    ("PUT", "operator/mfa"),
     ("GET", "operator/me"),
     ("POST", "operator/grants"),
     ("GET", "operator/grants"),
@@ -43,8 +46,10 @@ const ROUTES: [(&str, &str); 15] = [
 const GROUP_ROUTES: [(&str, &str); 2] = [("POST", "operator/grants"), ("POST", "operator/_test/change")];
 
 /// The fixed names of the routes of the log line (ruling 2).
-const ROUTE_NAMES: [&str; 16] = [
+const ROUTE_NAMES: [&str; 19] = [
     "settings.read",
+    "settings.set",
+    "settings.remove",
     "me",
     "grants.create",
     "grants.list",
@@ -56,6 +61,7 @@ const ROUTE_NAMES: [&str; 16] = [
     "packages.grants",
     "backups.list",
     "mfa.read",
+    "mfa.set",
     "test.change",
     "test.runs",
     "unknown",
@@ -326,6 +332,31 @@ async fn the_test_change_runs_the_step_up_check() {
     off.auth.clock().advance(11 * MINUTE);
     let (status, body) = test_change(&off, &signed.access_token, &[], &backups).await;
     assert_eq!((status, code(&body), reason(&body)), (403, "reauth_required", None), "a stale session proof with off");
+}
+
+/// The group of `PUT mfa` comes from the route, so the gate refuses before it reads the body.
+#[tokio::test]
+async fn the_gate_refuses_before_the_body_for_a_path_group() {
+    let scene = OperatorScene::start().await;
+    let (member, signed) = scene.user("member").await;
+    let headers = [("content-type", "application/json"), ("content-length", "2097152")];
+    let answer = scene.send_body("PUT", "operator/mfa", Some(&signed.access_token), &headers, endless_body()).await;
+    assert_eq!(refusal(&answer), (403, "forbidden"), "{}", answer.2);
+    let rows: Vec<_> = scene.auth.events().into_iter().filter(|event| event.event.starts_with("operator.")).collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!((rows[0].event.as_str(), rows[0].user.as_deref()), ("operator.mfa.set", Some(member.id.as_str())));
+    assert_eq!((&rows[0].detail["group"], &rows[0].detail["outcome"]), (&json!("mfa"), &json!("forbidden")), "{rows:?}");
+}
+
+/// The body names the group of the test change. Its refusal after the body writes no event: it has no kind.
+#[tokio::test]
+async fn a_post_body_forbidden_of_the_test_change_writes_no_event() {
+    let scene = OperatorScene::start().await;
+    let (_, signed) = scene.user("member").await;
+    let before = scene.auth.events().len();
+    let (status, body) = test_change(&scene, &signed.access_token, &[], &json!({"group": "restore"})).await;
+    assert_eq!((status, code(&body)), (403, "forbidden"), "{body}");
+    assert_eq!(scene.auth.events().len(), before, "{:?}", scene.auth.events());
 }
 
 #[tokio::test]

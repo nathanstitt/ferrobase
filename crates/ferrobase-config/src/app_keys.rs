@@ -1,5 +1,5 @@
 //! The one list of the top keys of `"ferrobase"` in an app's `package.json`: the settings (`auth`, `http`, `seed`,
-//! `operator`, `api`),
+//! `operator`, `api`, `upgrades`),
 //! the settings of the packages (`pkg`), the packages that come from a source (`packages`), the build's options
 //! (`reactCompiler`, `nativeAppName`, `nativeFiles`), the bundle id of `dev` on iOS (`iosBundleId`), the packages
 //! that the shell imports with `?optional` (`optionalPackages`), the shell route directories where the routes of
@@ -39,6 +39,8 @@ pub enum AppKey {
     Operator,
     /// `api`: the settings of the API (`api.tokenStepUp`).
     Api,
+    /// `upgrades`: the settings of the upgrades on a schedule.
+    Upgrades,
     /// `clientOnly`: the folders of the app, relative to it, whose files server code may not import.
     ClientOnly,
 }
@@ -49,7 +51,7 @@ pub struct NotAnObject;
 
 impl AppKey {
     /// Each key, in the order of the docs.
-    pub const ALL: [AppKey; 14] = [
+    pub const ALL: [AppKey; 15] = [
         AppKey::Auth,
         AppKey::Http,
         AppKey::Seed,
@@ -63,6 +65,7 @@ impl AppKey {
         AppKey::PackageRoutes,
         AppKey::Operator,
         AppKey::Api,
+        AppKey::Upgrades,
         AppKey::ClientOnly,
     ];
 
@@ -83,6 +86,7 @@ impl AppKey {
             AppKey::PackageRoutes => "packageRoutes",
             AppKey::Operator => "operator",
             AppKey::Api => "api",
+            AppKey::Upgrades => "upgrades",
             AppKey::ClientOnly => "clientOnly",
         }
     }
@@ -179,6 +183,7 @@ mod tests {
             "packageRoutes",
             "operator",
             "api",
+            "upgrades",
             "clientOnly",
         ]
         .into();

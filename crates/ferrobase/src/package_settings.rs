@@ -2,8 +2,7 @@
 //! registry after the app loads, the layers are checked against them, and each setting is parsed by its declared type.
 use std::{collections::BTreeMap, sync::Arc};
 
-use anyhow::bail;
-use ferrobase_config::{ConfigWarning, Layers, PackageKey, Raw, Registry};
+use ferrobase_config::{ConfigError, ConfigWarning, Layers, PackageKey, Raw, Registry};
 use ferrobase_js::PackageConfig;
 use ferrobase_packages::{
     manifest::{ConfigKey, ConfigType},
@@ -11,7 +10,8 @@ use ferrobase_packages::{
 };
 use serde_json::Value;
 
-use crate::app::{App, Package};
+use crate::app::Package;
+use crate::stored_settings::{CheckReason, key_fault};
 
 /// The settings of each installed package, typed (ruling 12).
 pub struct PackageSettings {
@@ -31,16 +31,12 @@ pub struct PackageSettings {
 /// An undeclared key of an installed package, a secret in the configuration file or in `package.json`, or two keys with one
 /// env name (the error of the config crate); `package_setting_invalid` with the key and the source (never the value) for a
 /// value that is not of the type of its key.
-pub fn resolve_package_settings(app: &App, layers: &Layers, registry: &mut Registry) -> anyhow::Result<PackageSettings> {
-    for package in &app.packages {
-        let settings = package.manifest.config.keys().map(|key| PackageKey { key: key.clone(), secret: false });
-        let secrets = package.manifest.secrets.keys().map(|key| PackageKey { key: key.clone(), secret: true });
-        registry.add_package_keys(package.name.as_str(), &settings.chain(secrets).collect::<Vec<_>>())?;
-    }
+pub fn resolve_package_settings(installed: &[Package], layers: &Layers, registry: &mut Registry) -> anyhow::Result<PackageSettings> {
+    add_keys(installed, registry)?;
     let warnings = layers.check_packages(registry)?;
     let mut packages = BTreeMap::new();
     let mut secret_keys = Vec::new();
-    for package in &app.packages {
+    for package in installed {
         let mut values = BTreeMap::new();
         for (key, declared) in &package.manifest.config {
             values.insert(key.clone(), value_of(layers, registry, package, key, declared)?);
@@ -48,8 +44,7 @@ pub fn resolve_package_settings(app: &App, layers: &Layers, registry: &mut Regis
         packages.insert(package.name.clone(), values);
         secret_keys.extend(package.manifest.secrets.keys().map(|key| full_key(package.name.as_str(), key)));
     }
-    let restart_keys = app
-        .packages
+    let restart_keys = installed
         .iter()
         .filter_map(|package| Some((package, package.rust()?.decl())))
         .flat_map(|(package, decl)| {
@@ -61,6 +56,19 @@ pub fn resolve_package_settings(app: &App, layers: &Layers, registry: &mut Regis
         })
         .collect();
     Ok(PackageSettings { config: Arc::new(PackageConfig::new(packages)), warnings, secret_keys, restart_keys })
+}
+
+/// Adds the keys of each of `packages` to `registry`. A package whose keys are there already is left as it is.
+pub(crate) fn add_keys(packages: &[Package], registry: &mut Registry) -> Result<(), ConfigError> {
+    for package in packages {
+        if registry.package_names().any(|added| added == package.name.as_str()) {
+            continue;
+        }
+        let settings = package.manifest.config.keys().map(|key| PackageKey { key: key.clone(), secret: false });
+        let secrets = package.manifest.secrets.keys().map(|key| PackageKey { key: key.clone(), secret: true });
+        registry.add_package_keys(package.name.as_str(), &settings.chain(secrets).collect::<Vec<_>>())?;
+    }
+    Ok(())
 }
 
 /// The default, as written, that a manifest declares for the setting with the full key `key`.
@@ -85,7 +93,11 @@ fn value_of(layers: &Layers, registry: &Registry, package: &Package, key: &str, 
     match parsed {
         Some(value) => Ok(Some(value)),
         // The text names the key, the source and the type, never the value: it can be a secret typed in the wrong place.
-        None => bail!("package_setting_invalid: the key {full} from {} is not {}", source.describe(&full), type_words(declared.key_type)),
+        None => {
+            let message =
+                format!("package_setting_invalid: the key {full} from {} is not {}", source.describe(&full), type_words(declared.key_type));
+            Err(key_fault(&full, CheckReason::NotValid, message))
+        }
     }
 }
 

@@ -875,7 +875,7 @@ pub async fn snapshot_for_tests(args: SnapshotForTests) -> anyhow::Result<String
     let operator = crate::operation::record::operator_rows(&data)?;
     let roles = crate::core_package::ManagerRoles::of(&auth_settings);
     let loaded = App::load_in(&app, &data, &roles, rust.clone(), &operator).await?;
-    let package_settings = crate::package_settings::resolve_package_settings(&loaded, &layers, &mut registry)?;
+    let package_settings = crate::package_settings::resolve_package_settings(&loaded.packages, &layers, &mut registry)?;
     let secret_keys: Vec<String> = registry.secret_keys().map(String::from).collect();
     settings.server_code.loaded_memory_max_mb = crate::serve_settings::loaded_memory_max_mb_of(&layers, &registry)?;
     let loaded_memory_max = settings.server_code.pool().runtime.loaded_memory_max_bytes;

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
-use anyhow::{Context as _, anyhow, bail};
+use anyhow::{Context as _, anyhow};
 use ferrobase_auth::control::{ExtraFuture, ExtraOps};
 use ferrobase_auth::{Actor, Auth, AuthError};
 use ferrobase_backup::copy::open_source;
@@ -18,14 +18,16 @@ use ferrobase_backup::parts::BackupParts;
 use ferrobase_backup::target::{LocalTarget, Target, read_owner};
 use ferrobase_backup::writer::{SetSource, write_set};
 use ferrobase_backup::{BackupError, BackupKey, S3Target, prune, read_sealed_manifest};
-use ferrobase_config::{EnvValues, Registry};
+use ferrobase_config::EnvValues;
 use ferrobase_data::files::Files;
 use ferrobase_data::{Clock, Database, database_file};
 use ferrobase_js::CronSpec;
 use ferrobase_s3::{S3Config, S3Secret};
 use serde_json::{Value, json};
 
-use crate::backup_settings::{BACKUP_KEY_ENV, BackupSettings, BackupTargetChoice, S3_SECRET_KEY, backup_key, checked_dir};
+use crate::backup_settings::{
+    BACKUP_KEY_ENV, BackupSettings, BackupTargetChoice, S3_SECRET_KEY, backup_key, checked_dir, missing_secret_message,
+};
 use crate::store_service::AuthS3Secret;
 
 /// The parts of this binary (ruling 13): empty today. `serve` and `ferrobase backup restore` both call this one function,
@@ -156,22 +158,24 @@ impl BackupService {
             }
             BackupTargetChoice::S3(config) => {
                 let key = backup_key(env)?.map(Arc::new);
-                match (key, missing_s3_secret(secret.as_ref())) {
-                    (Some(key), None) => {
+                // A secret that does not open is as one that is not there.
+                let present = matches!(secret.secret(), Ok(Some(_)));
+                match (key, present) {
+                    (Some(key), true) => {
                         let target = open_s3(config, secret, &database, &key, data)?;
                         (Held::S3(Arc::new(target)), Some(key))
                     }
-                    (key, secret_missing) => {
+                    (key, present) => {
+                        // A schedule needs the key and the secret at the start; with no schedule only a set or a list does.
+                        // The rules are those that the settings screen checks before it writes a value.
+                        settings.start_key(env)?;
+                        settings.start_secret(present)?;
                         let missing = match key {
                             None => format!(
                                 "set {BACKUP_KEY_ENV} (base64url of 32 bytes; `ferrobase backup new-key` makes one) for backup.target = s3"
                             ),
-                            Some(_) => secret_missing.unwrap_or_default(),
+                            Some(_) => missing_secret_message(),
                         };
-                        // A schedule needs the key and the secret at the start; with no schedule only a set or a list does.
-                        if settings.schedule.is_some() {
-                            bail!("{missing}");
-                        }
                         tracing::warn!(
                             event = "backup_not_ready",
                             "backup_not_ready: the S3 backup target has no backup key or no S3 secret; `backup now` needs them"
@@ -181,10 +185,43 @@ impl BackupService {
                 }
             }
         };
-        Ok(Arc::new_cyclic(|this| BackupService {
+        Ok(BackupService::holding(held, settings.keep, settings.cron(), key, data, database, files, schema_version))
+    }
+
+    /// The service of a start that cannot use the stored S3 secret: no scheduled backup in this run, and `backup.now` and
+    /// `backup.list` answer `backup_not_ready`. A bad key of the deployment still stops the start.
+    ///
+    /// # Errors
+    /// A backup key that is not valid, or no backup key with a schedule.
+    pub fn without_stored_secret(
+        settings: &BackupSettings,
+        data: &Path,
+        database: Arc<Database>,
+        files: Arc<Files>,
+        env: &EnvValues,
+        schema_version: Option<String>,
+    ) -> anyhow::Result<Arc<BackupService>> {
+        backup_key(env)?;
+        settings.start_key(env)?;
+        let held = Held::NotReady(format!("the start cannot use the stored {S3_SECRET_KEY}: set it again and restart"));
+        Ok(BackupService::holding(held, settings.keep, None, None, data, database, files, schema_version))
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "the parts of the service that the two openers give")]
+    fn holding(
+        held: Held,
+        keep: usize,
+        schedule: Option<CronSpec>,
+        key: Option<Arc<BackupKey>>,
+        data: &Path,
+        database: Arc<Database>,
+        files: Arc<Files>,
+        schema_version: Option<String>,
+    ) -> Arc<BackupService> {
+        Arc::new_cyclic(|this| BackupService {
             held,
-            keep: settings.keep,
-            schedule: settings.cron(),
+            keep,
+            schedule,
             data: data.to_path_buf(),
             database,
             files,
@@ -196,7 +233,14 @@ impl BackupService {
             cancel: Arc::new(AtomicBool::new(false)),
             runs: tokio::sync::watch::channel(0).0,
             this: this.clone(),
-        }))
+        })
+    }
+
+    /// True when the service has a time for a scheduled set.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn has_schedule(&self) -> bool {
+        self.schedule.is_some()
     }
 
     /// The count of the finished runs (`ok` or failed).
@@ -393,16 +437,6 @@ pub(crate) async fn list_pre_migration(data: &Path) -> Result<Value, AuthError> 
     sets_json(&opened, None).await.map_err(|error| failed(&error))
 }
 
-/// The text of a missing S3 secret, or `None` when the secret is there.
-fn missing_s3_secret(secret: &dyn S3Secret) -> Option<String> {
-    (!matches!(secret.secret(), Ok(Some(_)))).then(|| {
-        format!(
-            "set the secret {S3_SECRET_KEY} (`ferrobase config secret set {S3_SECRET_KEY}`, or the env name {}) for backup.target = s3",
-            Registry::env_name(S3_SECRET_KEY)
-        )
-    })
-}
-
 /// The S3 target, checked (the probe of 1e-5; the caller checked the secret). The probe runs on a target of its own: the
 /// client of a probe lives on a short runtime, and the service gets a client for the main runtime.
 fn open_s3(
@@ -428,6 +462,23 @@ fn private_dir(dir: &Path) -> anyhow::Result<()> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).with_context(|| format!("cannot make {}", dir.display()))
 }
 
+/// The probe refused the target. A type of its own, so that the start names the kind of a failed open with no text of it.
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The kind of an error of [`BackupService::open`], for a log line: the text of the error is not written there.
+pub(crate) fn open_failure_kind(error: &anyhow::Error) -> &'static str {
+    if error.is::<Refused>() { "backup_target_refused" } else { "backup_open_failed" }
+}
+
 /// One HEAD of the bucket on a runtime of its own: a refusal stops the start, an outage does not.
 fn probe(target: &S3Target, config: &S3Config) -> anyhow::Result<()> {
     let probed = std::thread::scope(|scope| {
@@ -445,12 +496,14 @@ fn probe(target: &S3Target, config: &S3Config) -> anyhow::Result<()> {
     let (bucket, endpoint) = (config.bucket(), config.endpoint().as_str());
     match &error {
         // A 3xx (the client follows none), a 4xx but a time-out or a rate limit, is a wrong configuration, not an outage.
-        BackupError::S3 { code: "status", status: Some(300..=399 | 400..=407 | 409..=428 | 430..=499) } => bail!(
+        BackupError::S3 { code: "status", status: Some(300..=399 | 400..=407 | 409..=428 | 430..=499) } => Err(Refused(format!(
             "backup_target_refused: the S3 service refused the bucket {bucket} at {endpoint}; check backup.s3.accessKeyId, backup.s3.secretAccessKey, backup.s3.bucket and backup.s3.endpoint"
-        ),
-        BackupError::S3 { code: "bad_answer" | "no_credentials", .. } => bail!(
+        ))
+        .into()),
+        BackupError::S3 { code: "bad_answer" | "no_credentials", .. } => Err(Refused(format!(
             "backup_target_refused: the bucket {bucket} at {endpoint} gave no answer that the backup can use; check backup.s3.endpoint and backup.s3.secretAccessKey"
-        ),
+        ))
+        .into()),
         _ => {
             tracing::warn!(
                 event = "backup_target_unreachable",

@@ -89,6 +89,7 @@ pub mod shard;
 pub mod shard_settings;
 mod static_files;
 pub mod store_service;
+pub mod stored_settings;
 #[cfg(unix)]
 pub mod test_e2e_command;
 #[cfg(feature = "test-support")]
@@ -102,6 +103,8 @@ pub mod tls_http;
 pub mod tls_service;
 pub mod tls_settings;
 pub mod types_command;
+pub mod upgrade_settings;
+pub mod upgrades;
 pub mod utc_zone;
 pub mod yjs_service;
 pub mod yjs_settings;
@@ -282,6 +285,8 @@ pub struct Settings {
     pub convert: ferrobase_convert::service::ConvertSettings,
     /// The retention of the audit log (`audit.*`).
     pub audit: audit_settings::AuditSettings,
+    /// The upgrades on a schedule (`upgrades.*`); `dev` reads them and runs no schedule.
+    pub upgrades: upgrade_settings::UpgradeSettings,
     /// The delivery of log lines that `serve` starts with; `None` for each other start. Its layer is on the subscriber
     /// from the first step of `main`, with its filter off until the start opens the log database. A supervised instance
     /// puts its own delivery here, from the `log_routes` of its embedding (`Instance::open`, plan 9-1, ruling 16).
@@ -1324,6 +1329,8 @@ struct Started {
     jobs: Arc<Jobs>,
     /// The after runner (ruling 8 of g88): its drop stops it, before the database closes.
     after: Arc<Jobs>,
+    /// Stops the Yjs writer at the end of the instance, and when its open fails.
+    writer: backend::WriterStop,
     /// The cell of the changes of `users`: the close waits for its worker before the database closes.
     user_changes: Arc<ferrobase_auth::UserChanges>,
     /// The scheduler of the cron: its drop stops it, before the job runner. `None` for a backend that starts none (a seed
@@ -1560,12 +1567,14 @@ async fn start(
     let base_registry = registry.clone();
     let rust = rust_packages_of(&settings)?;
     // The caller's layers (`serve` read them to check its own keys), else the start reads them now.
+    let layers_of_caller = settings.layers.is_some();
     let layers = match settings.layers.take() {
         Some(layers) => layers,
         None => serve_settings::layers(data, Some(app_dir), prebuilt, &settings.auth)?,
     };
     // Auth takes the layers; the settings of the packages are read after the app loads (ruling 12).
-    let package_layers = layers.clone();
+    let mut package_layers = layers.clone();
+    let started_at = auth_timer.now_ms();
     let mut auth_inputs = auth_start(data, layers, &registry, auth_timer, &mut settings.sync.allowed_origins)?;
     // Each pool of this start, of an operation and of a seed run gets these from the server code settings.
     settings.server_code.public_url = Some(auth_inputs.settings.public_url.clone());
@@ -1594,6 +1603,12 @@ async fn start(
     }
     // A mail value that the sender refuses stops the start here, not at the first send.
     let public_host = auth_inputs.settings.public_url.host_str().unwrap_or("localhost").to_owned();
+    // The checks of the stored values again, now with the host of the SMTP config. Settings that the caller did not read
+    // from these layers stay as they are.
+    let dropped = stored_settings::fall_back_core(&mut package_layers, &registry, data, Some(&public_host));
+    if layers_of_caller && dropped.keys().any(|key| key.starts_with("mail.")) {
+        settings.mail = mail_settings::MailSettings::resolve(&package_layers, &registry)?;
+    }
     if settings.mail.transport == mail_settings::MailTransport::Smtp {
         settings.mail.smtp_config(&public_host)?;
     }
@@ -1651,19 +1666,13 @@ async fn start(
     listener_settings::check_binds(&app, &requested_binds, http_port, &settings.tls)?;
     let base_set = reload::base_set_of(&app);
     let setting_keys = reload::setting_keys_of(&app);
-    let package_settings = package_settings::resolve_package_settings(&app, &package_layers, &mut registry)?;
+    stored_settings::settle_packages(&mut package_layers, &registry, data, &app.packages)?;
+    let package_settings = package_settings::resolve_package_settings(&app.packages, &package_layers, &mut registry)?;
     for warning in &package_settings.warnings {
         tracing::warn!(code = warning.code, "{}: {}", warning.code, warning.message);
     }
     auth_inputs.add_package_keys(package_settings.secret_keys, package_settings.restart_keys);
     let package_config = package_settings.config;
-    let config = Arc::new(config_view::ConfigSnapshot {
-        layers: package_layers.clone(),
-        registry: registry.clone(),
-        data: data.to_path_buf(),
-        auth: auth_inputs.settings.clone(),
-        packages: app.packages.clone(),
-    });
     // A directory that does not verify stops the start before anything is built: no fallback to a build. It loads after
     // the app: the bundle of the build must have the packages of the app (plan 4a-2, ruling 14).
     // An org of a shard opens only a build of its own set (plan 9-1, ruling 2b): the inputs that `ferrobase build --data`
@@ -1904,6 +1913,9 @@ async fn start(
         pre_migration.as_ref(),
     )
     .map_err(StartFailure::into_error)?;
+    // From here a later step can fail, or a signal can give up the start: then the writer of the hub stops with no error
+    // line.
+    let writer = backend::WriterStop::new(&hub);
     // Before the control socket binds and before the router serves: no admin write of an org of a shard changes a key of
     // the shard or of its supervisor, and no setup token exists (plan 9-1, ruling 3).
     if let Some(held) = held {
@@ -2003,18 +2015,60 @@ async fn start(
     // through it while the server runs.
     // The ops of the backup and push services are set before the socket starts: the set of ops is fixed at the start. `dev`
     // and `test-server` have no backup service.
+    let open_backup = |backup: &backup_settings::BackupSettings| {
+        let (database, files) = (database.clone(), files.clone());
+        backup_service::BackupService::open(backup, data, database, files, &auth, auth_inputs.env(), Some(version.clone()))
+    };
     let backup_open = match settings.harness.is_none() {
-        true => Some(backup_service::BackupService::open(
-            &settings.backup,
-            data,
-            database.clone(),
-            files.clone(),
-            &auth,
-            auth_inputs.env(),
-            Some(version.clone()),
-        )?),
+        true => {
+            let s3 = |backup: &backup_settings::BackupSettings| matches!(backup.target, backup_settings::BackupTargetChoice::S3(_));
+            let mut opened = open_backup(&settings.backup);
+            // A stored value never stops a start. First, a failed S3 target takes the stored `backup.*` values out, and the
+            // start goes on with the target of the deployment. No line of these has the text of the error.
+            if let Err(error) = &opened
+                && s3(&settings.backup)
+                && stored_settings::drop_after_probe(&mut package_layers, &registry, backup_service::open_failure_kind(error))
+            {
+                settings.backup = backup_settings::BackupSettings::resolve(&package_layers, &registry, data)?;
+                opened = open_backup(&settings.backup);
+            }
+            Some(match opened {
+                Ok(service) => service,
+                // The target is the deployment's, and the S3 secret is a stored one: the start runs no scheduled backup.
+                Err(error)
+                    if s3(&settings.backup)
+                        && auth.secrets().deployment_source(backup_settings::S3_SECRET_KEY).is_none()
+                        && auth.operator_secret_keys().is_ok_and(|keys| keys.contains(backup_settings::S3_SECRET_KEY)) =>
+                {
+                    let cause = backup_service::open_failure_kind(&error);
+                    stored_settings::reject_stored_secret(&mut package_layers, backup_settings::S3_SECRET_KEY, cause);
+                    let (database, files) = (database.clone(), files.clone());
+                    let version = Some(version.clone());
+                    backup_service::BackupService::without_stored_secret(
+                        &settings.backup,
+                        data,
+                        database,
+                        files,
+                        auth_inputs.env(),
+                        version,
+                    )?
+                }
+                Err(error) => return Err(error),
+            })
+        }
         false => None,
     };
+    // After the last drop of a stored value, so that the settings screen shows what the start uses.
+    let config = Arc::new(config_view::ConfigSnapshot {
+        layers: package_layers.clone(),
+        registry: registry.clone(),
+        data: data.to_path_buf(),
+        auth: auth_inputs.settings.clone(),
+        packages: inputs.app.packages.clone(),
+        started_at,
+        // No request has written yet: these are the secrets that the start read.
+        stored_secrets: auth.operator_secret_keys()?,
+    });
     // Each set names the schema version of the current generation (fact C30): an operation changes it.
     if let Some(service) = &backup_open {
         let current = Arc::downgrade(&live);
@@ -2296,6 +2350,7 @@ async fn start(
     };
     let reloader = Arc::new(reloader);
     Ok(Started {
+        writer,
         log,
         lock,
         database,

@@ -399,6 +399,8 @@ pub struct Rooms {
     wake: Arc<Notify>,
     /// Set once the writer task and the recheck task run.
     writer: OnceLock<()>,
+    /// Set by `stop_writer`: the writer task ends, and its end is no fault.
+    writer_stopped: AtomicBool,
     /// The commits and the rooms that the recheck task checks (spec 14.1).
     rechecks: access::Queue,
     /// Wakes the recheck task.
@@ -460,6 +462,7 @@ impl Rooms {
             stale_texts: AtomicBool::new(false),
             wake: Arc::new(Notify::new()),
             writer: OnceLock::new(),
+            writer_stopped: AtomicBool::new(false),
             rechecks: Mutex::new(std::collections::VecDeque::new()),
             recheck_wake: Arc::new(Notify::new()),
             access_epoch: AtomicU64::new(0),
@@ -658,6 +661,18 @@ impl Rooms {
             drop(ferrobase_spawn::spawn(writer::run(self.this(), self.wake.clone())));
             drop(ferrobase_spawn::spawn(access::run(self.this(), self.recheck_wake.clone())));
         });
+    }
+
+    /// Ends the writer task: for a backend that is given up, at its stop or at a start that failed. No later batch
+    /// commits.
+    pub fn stop_writer(&self) {
+        self.writer_stopped.store(true, Ordering::Release);
+        self.wake.notify_one();
+    }
+
+    /// True after [`Rooms::stop_writer`].
+    pub(crate) fn writer_stopped(&self) -> bool {
+        self.writer_stopped.load(Ordering::Acquire)
     }
 
     /// Takes the room of `document` for an open: the room that the hub holds (`false`), or a new room in `Loading` that

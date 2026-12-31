@@ -34,6 +34,7 @@ pub mod names;
 pub mod oidc;
 pub mod operator;
 pub mod operator_grants;
+pub mod operator_settings;
 pub mod ops;
 pub mod otp;
 pub mod package_sessions;

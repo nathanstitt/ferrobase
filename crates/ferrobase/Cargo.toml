@@ -124,6 +124,9 @@ ferrobase-s3 = { path = "../ferrobase-s3" }
 ferrobase-thumbs = { path = "../ferrobase-thumbs" }
 # The layers of the settings and the registry of their keys.
 ferrobase-config = { path = "../ferrobase-config" }
+# `upgrade_settings`: the window of an automatic upgrade in the time zone of `upgrades.timeZone`.
+chrono.workspace = true
+chrono-tz.workspace = true
 # The wire types of the shard's sockets, exported again as `shard::protocol` (plan 9-2, ruling 24).
 ferrobase-shard-protocol = { path = "../ferrobase-shard-protocol" }
 # The hidden `convert-worker` command (`main` runs it as its first step).
@@ -241,7 +244,6 @@ tokio = { workspace = true, features = ["test-util"] }
 proptest.workspace = true
 # `tests/dav_cal_example.rs` (E5): the parse of each seeded `.ics` text, whose index `dav` computes with `index_of`.
 calcard.workspace = true
-chrono-tz.workspace = true
 
 # `tests/serve.rs` sends SIGTERM to the server (`nix::sys::signal::kill`); a listener test reads `IPV6_V6ONLY` (`net`).
 [target.'cfg(unix)'.dev-dependencies]

@@ -173,7 +173,7 @@ fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_
         .collect::<Result<_, _>>()
         .unwrap();
     // The tables of the database itself (the open makes `_jobs`, `_kv`, `_kv_limits`, `_cron`, `_route_codes`, `_packages`, `_departures`, `_horizons`,
-    // `_operator_runs`, the record of seeding, the marks of the build hooks, the tables of files and the Yjs tables too),
+    // `_operator_runs`, `_operator_upgrades`, the record of seeding,the marks of the build hooks, the tables of files and the Yjs tables too),
     // and none of a migration.
     assert_eq!(
         tables,
@@ -192,6 +192,7 @@ fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_
             "_kv_limits",
             "_meta",
             "_operator_runs",
+            "_operator_upgrades",
             "_package_builds",
             "_package_lock",
             "_package_ops",
@@ -548,6 +549,24 @@ async fn sigterm_closes_each_sync_socket_with_1001_before_the_database_closes() 
     assert_eq!(alice.read_close().await, Some((1001, "the server stops".to_string())));
     let status = wait_guarded(&mut server.child).unwrap_or_else(|message| panic!("{message}"));
     assert!(status.success(), "SIGTERM ends serve with success: {status:?}");
+}
+
+/// An orderly stop ends the runtime while its tasks can still hold the rooms, such as the task of a connection that a
+/// client keeps open: that is no death of the Yjs writer.
+#[cfg(unix)]
+#[test]
+fn an_orderly_stop_writes_no_writer_error() {
+    let data = ferrobase_testlog::private_tempdir();
+    let logged = crate::stored_settings::Logged::start(serve_command(Path::new(EXAMPLE), data.path()));
+    let crate::stored_settings::Logged { mut server, stderr } = logged;
+    // The agent holds the connection of this request until the end of the test.
+    let agent = ureq::Agent::new();
+    agent.get(&format!("{}/", server.url)).call().unwrap().into_string().unwrap();
+    sigterm(&server.child);
+    let status = wait_guarded(&mut server.child).unwrap_or_else(|message| panic!("{message}"));
+    let lines = stderr.join().unwrap();
+    assert!(status.success(), "{status:?}: {lines:?}");
+    assert!(!lines.iter().any(|line| line.contains("the Yjs writer task ended")), "{lines:?}");
 }
 
 /// Spec section 8.10: SIGTERM during the start, after the database opened and before the ready line, is an orderly
@@ -1702,6 +1721,21 @@ fn env_values_that_are_not_utf8() {
     );
     // The positive control: a variable of another program with the same value.
     drop(start_command(serve_command(Path::new(EXAMPLE), data.path()).env("OTHER_PROGRAM_VALUE", not_utf8)));
+}
+
+/// A start that fails after the database opened stops its backend in order: no line tells of a dead Yjs writer. A taken
+/// port fails the last step of the start.
+#[test]
+fn a_failed_start_writes_no_writer_error() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let data = ferrobase_testlog::private_tempdir();
+    let args = ["serve", "--app", EXAMPLE, "--data", data.path().to_str().unwrap(), "--port", &port, "--public-url", PUBLIC_URL];
+    let output = exit_output(&mut ferrobase(&args));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("cannot listen on"), "{stderr}");
+    assert!(!stderr.contains("the Yjs writer task ended"), "{stderr}");
 }
 
 /// Settings review 7: the start, under the lock of the data directory, removes the temporary key files that a crash
