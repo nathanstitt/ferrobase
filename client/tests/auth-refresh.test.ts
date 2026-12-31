@@ -602,16 +602,15 @@ describe('a refresh that loses an answer (G114)', () => {
         expect((await refreshAnswer({ refreshToken: bob.newer }))[0]).toBe(200)
     })
 
-    it('a sign-out with no known user sends no stored token in R4', async () => {
+    it('a sign-out with no known user ends the session of the stored token, its only credential (G141)', async () => {
         const bob = await bobSession()
         const proxy = newProxy()
         const recorded = recordPaths(proxy.fetch)
-        // Not started, with no last user: the stored token can be of any user.
+        // Not started, with no last user: the stored token is the only credential of this client.
         const auth = createAuth({ url: server.url, storage: bob.storage, plainStorage: memoryStorage(), fetch: recorded.fetch })
-        const outcome = await (await auth.signOut()).server
-        expect([outcome.serverEnded, outcome.error?.code]).toEqual([false, 'signed_out'])
-        expect(signOutBodies(recorded.sent)).toEqual([])
-        expect((await refreshAnswer({ refreshToken: bob.newer }))[0]).toBe(200)
+        expect(await (await auth.signOut()).server).toEqual({ serverEnded: true, error: null })
+        expect(signOutBodies(recorded.sent)).toEqual([JSON.stringify({ refreshToken: bob.token })])
+        expect(await refreshAnswer({ refreshToken: bob.newer })).toEqual([401, 'invalid_refresh'])
     })
 
     it('a sign-out of a process that wrote no refresh token sends no R4 after refresh_superseded, and reports it', async () => {

@@ -1132,18 +1132,18 @@ export function createAuth(options: CreateAuthOptions): Auth {
                 },
                 signal
             )
-        // The body of R4 carries a refresh token only when it is `ownToken`: the stored token can be of another process,
-        // also of another user, and R4 ends the session of each token that it gets. A bearer ends its own session.
+        // The two paths treat the stored token differently. With no known user, the stored token is the only credential
+        // of this client, and a sign-out ends its session (G141): with nothing sent, that session would stay live. With a
+        // known user, the store can hold the token of another user (another process wrote it), and R4 ends the session of
+        // each token that it gets: R4 then carries only `ownToken` or a token that a checked R3 gave, and a bearer ends
+        // the own session.
         //
         // With no known user there is nothing to compare with. R4 ends the session of the cookie, the only one that this
         // browser has. R5 ends every session of its user, so it does not go on a cookie that may be of another tab's user.
-        // A stored token that is not `ownToken` is of an unknown user: nothing is sent with it.
+        // R5 goes through the stored token.
         if (own === null) {
-            if (live !== undefined) return send(ownToken, live, 'omit')
-            if (!everywhere && ownToken === null && refreshToken !== null) {
-                throw new FerrobaseError('signed_out', 'No user is known, and the stored token can be of another user: nothing was sent, and no session was ended')
-            }
-            if (!everywhere) return send(ownToken, live)
+            if (live !== undefined) return send(refreshToken, live, 'omit')
+            if (!everywhere) return send(refreshToken, live)
             if (refreshToken === null) throw new FerrobaseError('signed_out', 'No user is known: nothing was sent, and no session was ended')
         }
         let session: SessionAnswer
@@ -1166,7 +1166,8 @@ export function createAuth(options: CreateAuthOptions): Auth {
             }
             return ended
         }
-        return send(ownToken, session.accessToken, 'omit')
+        // The R3 answer was checked to be of the own user (or no user is known): its token can go.
+        return send(session.refreshToken ?? refreshToken, session.accessToken, 'omit')
     }
 
     // Keeps the answer of a route that signs a user in (R2, R20, R21; a request that began at the generation `began`):
