@@ -540,6 +540,9 @@ fn named_in(token: &str) -> Option<(&str, i64, &str)> {
 /// The table of the sessions: the associated data of a sealed grace pair, with the session id.
 pub(crate) const SESSIONS: &str = "_sessions";
 
+/// The sealed family key of a live session.
+const LIVE_FAMILY_KEY: &str = "SELECT family_key FROM _sessions WHERE id = ?1 AND ended_at IS NULL";
+
 /// The pair of tokens of the latest rotation or reissue of a session, kept sealed for the grace time (review 9,
 /// item 2).
 #[derive(Serialize, Deserialize)]
@@ -1326,28 +1329,41 @@ impl Auth {
         }
         let Some((session, presented, secret)) = named_in(refresh_token) else { return Ok(false) };
         let (session, secret) = (session.to_string(), Zeroizing::new(secret.to_string()));
-        let (auth, id) = (self.arc()?, session.clone());
-        // On the writer, where a master key rotation swaps the key that opens the family key (spec 10).
-        let (_, verified) = self
-            .db
-            .system_write(Vec::new(), move |tx| {
-                let family_key: Option<Option<Vec<u8>>> = tx
-                    .query_row("SELECT family_key FROM _sessions WHERE id = ?1 AND ended_at IS NULL", [&id], |row| row.get(0))
-                    .optional()?;
-                let Some(family_key) = family_key.flatten() else { return Ok(false) };
-                let sealing = |error: AuthError| WriteError::Storage(error.message);
-                let family =
-                    auth.master().wrap_key(WrapLabel::RefreshFamily).open(SESSIONS, id.as_bytes(), &family_key).map_err(sealing)?;
-                let expected = generation_secret(&family, presented).map_err(sealing)?;
-                Ok::<bool, WriteError>(bool::from(expected.as_bytes().ct_eq(secret.as_bytes())))
-            })
-            .map_err(storage)?;
-        if !verified {
+        // On a reader: the route has no authentication, so a made-up token must take no write.
+        let id = session.clone();
+        let family_key: Option<Vec<u8>> =
+            self.db.auth_read(move |conn| conn.query_row(LIVE_FAMILY_KEY, [id], |row| row.get(0)).optional()).map_err(storage)?.flatten();
+        let Some(family_key) = family_key else { return Ok(false) };
+        let family = match self.master().wrap_key(WrapLabel::RefreshFamily).open(SESSIONS, session.as_bytes(), &family_key) {
+            Ok(family) => family,
+            // A master key rotation runs: the writer is where it swaps the key that opens the family key (spec 10).
+            Err(_) => match self.family_on_writer(&session)? {
+                Some(family) => family,
+                None => return Ok(false),
+            },
+        };
+        let expected = generation_secret(&family, presented)?;
+        if !bool::from(expected.as_bytes().ct_eq(secret.as_bytes())) {
             return Ok(false);
         }
         let actor = self.actor_of(&session)?.unwrap_or(Actor::System);
         self.sign_out_session(&session, &actor, request)?;
         Ok(true)
+    }
+
+    /// The family key of the live session `session`, read and opened on the writer.
+    fn family_on_writer(&self, session: &str) -> AuthResult<Option<Zeroizing<Vec<u8>>>> {
+        let (auth, id) = (self.arc()?, session.to_string());
+        let (_, family) = self
+            .db
+            .system_write(Vec::new(), move |tx| {
+                let family_key: Option<Option<Vec<u8>>> = tx.query_row(LIVE_FAMILY_KEY, [&id], |row| row.get(0)).optional()?;
+                let Some(family_key) = family_key.flatten() else { return Ok(None) };
+                let sealing = |error: AuthError| WriteError::Storage(error.message);
+                auth.master().wrap_key(WrapLabel::RefreshFamily).open(SESSIONS, id.as_bytes(), &family_key).map(Some).map_err(sealing)
+            })
+            .map_err(storage)?;
+        Ok(family)
     }
 
     /// R4 and R10 for a session: it ends, with the event `sign_out`, and each impersonation session that it started

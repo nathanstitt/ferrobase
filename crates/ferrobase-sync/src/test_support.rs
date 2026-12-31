@@ -6,10 +6,10 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicI64, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicI64, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// A fixed ULID for a short name: the id of a row or a user in a test.
@@ -375,6 +375,10 @@ pub struct TestClock(Arc<ClockState>);
 #[derive(Debug, Default)]
 struct ClockState {
     now: AtomicI64,
+    /// The sum of the advances, in milliseconds: the time of the monotonic clock, which `set` does not move.
+    advanced: AtomicU64,
+    /// The start of the monotonic clock.
+    origin: OnceLock<Instant>,
     /// The waits, the earliest first.
     sleepers: Mutex<BinaryHeap<Reverse<Sleeper>>>,
     /// Woken when a wait is added, for `sleeping`.
@@ -420,6 +424,7 @@ impl TestClock {
     /// Moves the clock forward by `by`, and ends each wait whose time it reached.
     pub fn advance(&self, by: Duration) {
         self.0.now.fetch_add(i64::try_from(by.as_millis()).expect("a test duration fits i64"), Ordering::SeqCst);
+        self.0.advanced.fetch_add(u64::try_from(by.as_millis()).expect("a test duration fits u64"), Ordering::SeqCst);
         self.wake_due();
     }
 
@@ -522,6 +527,10 @@ impl Timer for TestClock {
     fn sleep(&self, length: Duration) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
         let length = i64::try_from(length.as_millis()).unwrap_or(i64::MAX);
         self.sleep_until(self.now_ms().saturating_add(length))
+    }
+
+    fn instant(&self) -> Instant {
+        *self.0.origin.get_or_init(Instant::now) + Duration::from_millis(self.0.advanced.load(Ordering::SeqCst))
     }
 }
 

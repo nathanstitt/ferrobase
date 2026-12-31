@@ -90,7 +90,7 @@ fn read_session(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Optio
         )
         .optional()?;
     let Some(mut row) = row else { return Ok(None) };
-    // After the row: a confirmation that commits between the two reads only refuses more.
+    // Both reads see one snapshot: each caller is in a transaction (`auth_read` starts one, or the writer's).
     row.generations.dead = conn
         .prepare("SELECT low, high FROM _session_dead_pairs WHERE session = ?1")?
         .query_map([id], |dead| Ok((dead.get(0)?, dead.get(1)?)))?
@@ -302,8 +302,6 @@ impl Authenticator for AuthAuthenticator {
         }
         let now = auth.timer.now_ms();
         let (service, id) = (auth.clone(), sid.clone());
-        // The write runs on a thread with no runtime, and the check of a candidate starts its confirmation on one.
-        let runtime = tokio::runtime::Handle::try_current().ok();
         type Outcome = (Result<(String, i64), AuthRefusal>, Ended);
         let (_, (outcome, ended)) = auth
             .db
@@ -325,7 +323,6 @@ impl Authenticator for AuthAuthenticator {
                     }
                 };
                 // In this write, so no dead generation is signed (G114 section 11).
-                let _runtime = runtime.as_ref().map(tokio::runtime::Handle::enter);
                 if let Err(refusal) = service.check_generation(&id, generation, Some(&row.generations)) {
                     return Ok((Err(refusal), Vec::new()));
                 }

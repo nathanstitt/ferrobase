@@ -4,7 +4,7 @@
 use data_encoding::BASE64URL_NOPAD;
 use ferrobase_auth::{
     AuthAuthenticator,
-    test_support::{SettingsPatch, TEST_PUBLIC_URL, TestAuth},
+    test_support::{SettingsPatch, TEST_PUBLIC_URL, TestAuth, generation_of},
     token::{AccessClaims, sign_access},
 };
 use ferrobase_data::{Clock as _, WriteError};
@@ -235,13 +235,6 @@ async fn hello_for_a_disabled_user() {
     assert_eq!(open.close_before_pong().await, Some(4003), "the open socket closes");
     let (client, answer) = auth.socket(&signed.access_token).await;
     assert_refused(client, &answer, "session_ended", 4003).await;
-}
-
-/// The `gen` claim of `access`, read from its middle part.
-fn generation_of(access: &str) -> Option<i64> {
-    let claims = access.split('.').nth(1).expect("the claims part");
-    let claims: Value = serde_json::from_slice(&BASE64URL_NOPAD.decode(claims.as_bytes()).expect("b64")).expect("json");
-    claims["gen"].as_i64()
 }
 
 /// G114 (spec 4.1, test 23): the token of a `token` frame has the generation of the token that bound the socket, never

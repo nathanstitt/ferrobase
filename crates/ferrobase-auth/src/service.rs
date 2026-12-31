@@ -416,6 +416,13 @@ pub struct Auth {
     /// The count of the attempts of a confirmation write.
     #[cfg(feature = "test-support")]
     pub(crate) confirmation_attempts: tokio::sync::watch::Sender<u64>,
+    /// Set by a test: the next confirmation write panics.
+    #[cfg(feature = "test-support")]
+    confirmation_panic: std::sync::atomic::AtomicBool,
+    /// The runtime of [`Auth::open`], on which a confirmation write runs: a check can come from a thread with none.
+    pub(crate) runtime: tokio::runtime::Handle,
+    /// The times of [`Auth::open`], for [`Auth::trim`]: the wall clock and the monotonic clock of the timer.
+    pub(crate) opened: (i64, std::time::Instant),
 }
 
 impl Drop for Auth {
@@ -555,6 +562,9 @@ impl Auth {
             .auth_read(|conn| conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM users WHERE superuser = 1)", [], |row| row.get(0)))
             .map_err(|error| AuthError::storage(format!("the users cannot be read: {error}")))?;
         let setup = crate::setup::SetupSlot::new(required, &settings)?;
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|error| AuthError::storage(format!("the auth service needs a runtime: {error}")))?;
+        let opened = (timer.now_ms(), timer.instant());
         let auth = Arc::new_cyclic(|this| Auth {
             this: this.clone(),
             db,
@@ -623,6 +633,10 @@ impl Auth {
             confirmation_failure: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "test-support")]
             confirmation_attempts: tokio::sync::watch::Sender::new(0),
+            #[cfg(feature = "test-support")]
+            confirmation_panic: std::sync::atomic::AtomicBool::new(false),
+            runtime,
+            opened,
         });
         // The reader of a user of the record audit log has the one rule of the reader of the auth event log.
         auth.db.attach_audit_reader(crate::events_read::audit_reader_check(auth.settings.clone()));
@@ -647,6 +661,20 @@ impl Auth {
     #[cfg(feature = "test-support")]
     pub fn fail_next_confirmation(&self) {
         self.confirmation_failure.store(true, Ordering::SeqCst);
+    }
+
+    /// The next confirmation write panics.
+    #[cfg(feature = "test-support")]
+    pub fn panic_next_confirmation(&self) {
+        self.confirmation_panic.store(true, Ordering::SeqCst);
+    }
+
+    /// Panics once after [`Auth::panic_next_confirmation`].
+    #[cfg(feature = "test-support")]
+    pub(crate) fn panic_a_confirmation(&self) {
+        if self.confirmation_panic.swap(false, Ordering::SeqCst) {
+            std::panic::resume_unwind(Box::new("a test panicked the confirmation"));
+        }
     }
 
     /// A watch that moves after each attempt of a confirmation write.

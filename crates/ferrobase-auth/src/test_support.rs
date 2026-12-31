@@ -474,6 +474,18 @@ pub struct TestEvent {
     pub detail: Value,
 }
 
+/// The `gen` claim of `access`, read from its middle part.
+///
+/// # Panics
+///
+/// When `access` is not a JWT.
+#[must_use]
+pub fn generation_of(access: &str) -> Option<i64> {
+    let claims = access.split('.').nth(1).expect("the claims part");
+    let claims: Value = serde_json::from_slice(&data_encoding::BASE64URL_NOPAD.decode(claims.as_bytes()).expect("b64")).expect("json");
+    claims["gen"].as_i64()
+}
+
 /// A session of a test sign-in (R2 with no `Origin`).
 #[derive(Debug, Clone)]
 pub struct Signed {

@@ -156,6 +156,13 @@ impl Auth {
         self.flush_last_used()?;
         let auth = self.arc()?;
         let now = self.timer.now_ms();
+        // A dead pair is the one row that a clock that jumps forward must not remove: after the clock goes back, the
+        // access token of a dead generation has not expired, and nothing else refuses it. So its trim takes the earlier
+        // of the wall clock and the time that the monotonic clock gives since the start. What stays open: a restart
+        // while the clock is forward.
+        let (opened_at, opened) = self.opened;
+        let run_for = i64::try_from(self.timer.instant().saturating_duration_since(opened).as_millis()).unwrap_or(i64::MAX);
+        let dead_cut = now.min(opened_at.saturating_add(run_for));
         let idle_cut = self.idle_cut(now);
         let keep_cut = now.saturating_sub(i64::from(self.settings.session_keep_days) * DAY_MS);
         let event_cut = now.saturating_sub(i64::from(self.settings.event_keep_days) * DAY_MS);
@@ -225,7 +232,7 @@ impl Auth {
                     report.tokens_deleted += tx.execute(sql, [now])?;
                 }
                 // A dead pair is kept while an access token of it can still be used (G114 spec 4.3).
-                report.dead_pairs_deleted = tx.execute("DELETE FROM _session_dead_pairs WHERE until <= ?1", [now])?;
+                report.dead_pairs_deleted = tx.execute("DELETE FROM _session_dead_pairs WHERE until <= ?1", [dead_cut])?;
                 // The devices of an expired API token go now: its row stays for some days more.
                 tx.execute("DELETE FROM _push_devices WHERE session IN (SELECT id FROM _api_tokens WHERE expires_at <= ?1)", [now])?;
                 // A row of a disable waits for the change worker, which closes its sockets and writes the revoke time
@@ -244,7 +251,7 @@ impl Auth {
                 Ok((report, ended))
             })
             .map_err(storage)?;
-        self.generation_map().drop_expired(now);
+        self.generation_map().drop_expired(dead_cut);
         self.after_end(ended);
         report.keys_deleted = self.keys.remove_retired(&self.db)?;
         Ok(report)

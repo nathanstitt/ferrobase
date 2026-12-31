@@ -72,11 +72,12 @@ impl GenerationMap {
         self.sessions.remove(session);
     }
 
-    /// Forgets the dead ranges whose access tokens all expired.
+    /// Forgets the dead ranges whose access tokens all expired, and each session that then has nothing to check.
     pub(crate) fn drop_expired(&mut self, now: i64) {
-        for known in self.sessions.values_mut() {
+        self.sessions.retain(|_, known| {
             known.dead.retain(|&(_, _, until)| until > now);
-        }
+            known.low.is_some() || !known.dead.is_empty()
+        });
     }
 
     fn state(&self, session: &str) -> Option<GenerationState> {
@@ -84,6 +85,40 @@ impl GenerationMap {
             candidates: known.low.map(|low| (low, known.high)),
             dead: known.dead.iter().map(|&(low, high, _)| (low, high)).collect(),
         })
+    }
+}
+
+/// The entry of a confirmation that is pending. It goes when its write ends, also with an error (M7), and also when the
+/// task panics or never runs.
+struct Pending {
+    auth: Arc<Auth>,
+    key: (String, i64),
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.auth.pending().remove(&self.key);
+        #[cfg(feature = "test-support")]
+        self.auth.confirmation_attempts.send_modify(|count| *count += 1);
+    }
+}
+
+#[cfg(test)]
+mod map_tests {
+    use super::GenerationMap;
+
+    #[test]
+    fn a_session_with_nothing_to_check_leaves_the_map() {
+        let mut map = GenerationMap::default();
+        map.set_candidates("confirmed", 1, Some(1));
+        map.set_candidates("confirmed", 1, None);
+        map.set_candidates("open", 1, Some(1));
+        map.add_dead("dead", &[(2, 2)], 10);
+        map.add_dead("expired", &[(2, 2)], 9);
+        map.drop_expired(9);
+        let mut left: Vec<&str> = map.sessions.keys().map(String::as_str).collect();
+        left.sort_unstable();
+        assert_eq!(left, ["dead", "open"]);
     }
 }
 
@@ -128,21 +163,22 @@ impl Auth {
     }
 
     /// Asks for the confirmation of candidate `k` in a write of its own, at most one pending for each (session, k)
-    /// (G114 R4). With no runtime nothing is written: the caller can hold the writer, so there is no write inline.
+    /// (G114 R4). Not inline: the caller can hold the writer.
     fn confirm_soon(&self, session: &str, k: i64) {
         let key = (session.to_string(), k);
         if !self.pending().insert(key.clone()) {
             return;
         }
-        let (Ok(runtime), Ok(auth)) = (tokio::runtime::Handle::try_current(), self.arc()) else {
+        let Ok(auth) = self.arc() else {
             self.pending().remove(&key);
-            tracing::warn!("a confirmation of a candidate has no runtime to run on; the next use tries again");
+            tracing::warn!("a candidate was not confirmed: the auth service has stopped");
             return;
         };
-        drop(ferrobase_spawn::spawn_blocking_on(&runtime, move || auth.write_confirmation(key)));
+        let pending = Pending { auth, key };
+        drop(ferrobase_spawn::spawn_blocking_on(&self.runtime, move || pending.auth.write_confirmation(&pending.key)));
     }
 
-    fn write_confirmation(self: &Arc<Self>, key: (String, i64)) {
+    fn write_confirmation(self: &Arc<Self>, key: &(String, i64)) {
         #[cfg(feature = "test-support")]
         if let Some(step) = self.take_confirmation_hold() {
             step.wait();
@@ -151,6 +187,8 @@ impl Auth {
         let fail = self.take_confirmation_failure();
         #[cfg(not(feature = "test-support"))]
         let fail = false;
+        #[cfg(feature = "test-support")]
+        self.panic_a_confirmation();
         let now = self.timer.now_ms();
         let (auth, id, k) = (self.clone(), key.0.clone(), key.1);
         let written = self.db.system_write(Vec::new(), move |tx| {
@@ -167,10 +205,6 @@ impl Auth {
             Ok((_, None)) => {}
             Err(error) => tracing::warn!(%error, "a confirmation of a candidate was not written; the next use tries again"),
         }
-        // Also after an error (M7).
-        self.pending().remove(&key);
-        #[cfg(feature = "test-support")]
-        self.confirmation_attempts.send_modify(|count| *count += 1);
     }
 
     /// The generations of `session` whose confirmation is pending.
@@ -201,12 +235,12 @@ impl Auth {
 
     /// Fills the map from the database at the start (G114 4.4 and 11).
     pub(crate) fn fill_generations(&self) -> AuthResult<()> {
-        let now = self.timer.now_ms();
         type Open = (String, i64, i64);
         type Dead = (String, i64, i64, i64);
+        // Each dead row, also one past its `until`: only the trim decides that a row is over (a clock that jumped).
         let (open, dead): (Vec<Open>, Vec<Dead>) = self
             .db
-            .auth_read(move |conn| {
+            .auth_read(|conn| {
                 let open = conn
                     .prepare(
                         "SELECT id, anchor_low, high_generation FROM _sessions \
@@ -215,8 +249,8 @@ impl Auth {
                     .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                     .collect::<rusqlite::Result<_>>()?;
                 let dead = conn
-                    .prepare("SELECT session, low, high, until FROM _session_dead_pairs WHERE until > ?1")?
-                    .query_map([now], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+                    .prepare("SELECT session, low, high, until FROM _session_dead_pairs")?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
                     .collect::<rusqlite::Result<_>>()?;
                 Ok((open, dead))
             })
@@ -366,7 +400,9 @@ pub(crate) fn step(
     // R14 and R15.
     for (slot, late) in state.late.iter().enumerate() {
         if late.generation == Some(x) {
-            return Ok(if late.until.is_some_and(|until| now < until) { Step::Superseded { slot } } else { Step::Reuse("after_confirm") });
+            // As R8: a clock that went back does not stretch the window.
+            let open = late.until.is_some_and(|until| now < until && now >= until.saturating_sub(windows.grace_ms));
+            return Ok(if open { Step::Superseded { slot } } else { Step::Reuse("after_confirm") });
         }
     }
     // R16.

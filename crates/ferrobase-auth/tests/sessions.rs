@@ -10,11 +10,11 @@ use std::{
 
 use data_encoding::BASE64URL_NOPAD;
 use ferrobase_auth::{
-    AuthAuthenticator,
+    AuthAuthenticator, Request,
     http::address::limit_key,
     keys::SigningKeys,
     mail::{CaptureMailer, Mail, MailKind, Mailer},
-    test_support::{Reply, SettingsPatch, TEST_PUBLIC_URL, TestAuth},
+    test_support::{Reply, SettingsPatch, TEST_PUBLIC_URL, TestAuth, generation_of},
     throttle::{LimitClass, ThrottleKey},
     token::{AccessClaims, sign_access},
 };
@@ -413,13 +413,6 @@ fn signed_token(auth: &TestAuth, header: &Value, claims: &Value) -> String {
         format!("{}.{}", BASE64URL_NOPAD.encode(header.to_string().as_bytes()), BASE64URL_NOPAD.encode(claims.to_string().as_bytes()));
     let signature = auth.auth().keys().sign(input.as_bytes()).1;
     format!("{input}.{}", BASE64URL_NOPAD.encode(&signature))
-}
-
-/// The `gen` claim of `access`, read from its middle part.
-fn generation_of(access: &str) -> Option<i64> {
-    let claims = access.split('.').nth(1).expect("the claims part");
-    let claims: Value = serde_json::from_slice(&BASE64URL_NOPAD.decode(claims.as_bytes()).expect("b64")).expect("json");
-    claims["gen"].as_i64()
 }
 
 /// G114 (spec test 26): a token that the server's keys signed with the claims of a good token but no `gen` is
@@ -1567,4 +1560,118 @@ async fn sign_out_with_a_candidate_token_ends_the_session() {
         }
     }
     assert_eq!(reuse_causes(&auth), []);
+}
+
+/// G114 R14: the late window has a start too. A clock that went back before the confirmation does not stretch it.
+#[tokio::test]
+async fn a_late_window_does_not_stretch_when_the_clock_goes_back() {
+    let (auth, user, signed) = started(SettingsPatch::default()).await;
+    let mut attempts = auth.auth().confirmation_attempts_for_tests();
+    let second = auth.sign_in(&user).await;
+    let confirmed_at = auth.clock().now_ms();
+    for session in [&signed, &second] {
+        let access = access_of(&refresh(&auth, &session.refresh_token).await);
+        assert_eq!(whoami(&auth, &access).await.status, 200);
+        attempted(&mut attempts).await;
+    }
+    assert_superseded(&refresh(&auth, &signed.refresh_token).await);
+    auth.clock().set(confirmed_at - 1);
+    assert_reuse(&refresh(&auth, &second.refresh_token).await);
+    assert_eq!(reuse_causes(&auth), [(second.session, "after_confirm".to_string())]);
+}
+
+/// G114 R4: a check on a thread with no runtime writes the confirmation too.
+#[tokio::test]
+async fn a_thread_with_no_runtime_confirms() {
+    let (auth, _, signed) = started(SettingsPatch::default()).await;
+    let mut attempts = auth.auth().confirmation_attempts_for_tests();
+    let access = access_of(&refresh(&auth, &signed.refresh_token).await);
+    let authenticator = AuthAuthenticator::new(auth.auth().clone());
+    std::thread::scope(|scope| {
+        ferrobase_spawn::spawn_scoped(scope, || assert!(authenticator.authenticate(&access).is_ok()));
+    });
+    attempted(&mut attempts).await;
+    assert_eq!(anchor_of(&auth, &signed.session), None);
+}
+
+/// G114 R4 (M7): a write that panics leaves no pending entry, and the next use confirms.
+#[tokio::test]
+async fn a_panicked_confirmation_write_retries() {
+    let (auth, _, signed) = started(SettingsPatch::default()).await;
+    let mut attempts = auth.auth().confirmation_attempts_for_tests();
+    let access = access_of(&refresh(&auth, &signed.refresh_token).await);
+    auth.auth().panic_next_confirmation();
+    assert_eq!(whoami(&auth, &access).await.status, 200);
+    attempted(&mut attempts).await;
+    assert_eq!(anchor_of(&auth, &signed.session), Some(0), "the write panicked");
+    assert_eq!(whoami(&auth, &access).await.status, 200);
+    attempted(&mut attempts).await;
+    assert_eq!(anchor_of(&auth, &signed.session), None, "the next use confirms");
+}
+
+/// A sign-out with a refresh token that does not verify takes no writer (security review of G114, Minor 1).
+#[tokio::test]
+async fn a_sign_out_with_a_bad_token_takes_no_writer() {
+    let (auth, _, signed) = started(SettingsPatch::default()).await;
+    let made_up = format!("fb_rt_{}.0.{}", signed.session, "A".repeat(43));
+    let (reached_tx, reached) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let database = auth.database().clone();
+    let writer = ferrobase_spawn::spawn_blocking(move || {
+        database.system_write(Vec::new(), move |_| {
+            // The test waits for both ends: a lost end only ends the hold.
+            let _ = reached_tx.send(());
+            let _ = held.recv();
+            Ok::<(), WriteError>(())
+        })
+    });
+    ferrobase_spawn::spawn_blocking(move || reached.recv_timeout(HANG_GUARD)).await.expect("the wait ends").expect("the writer is held");
+    let service = auth.auth().clone();
+    let sign_out = ferrobase_spawn::spawn_blocking(move || {
+        let request = Request { ip: std::net::IpAddr::from([127, 0, 0, 1]), user_agent: "", browser: false };
+        service.sign_out_refresh(&made_up, &request).expect("a sign-out")
+    });
+    let answer = tokio::time::timeout(HANG_GUARD, sign_out).await;
+    release.send(()).expect("the write waits");
+    writer.await.expect("the task runs").expect("the write");
+    assert!(!answer.expect("the sign-out does not wait for the writer").expect("the task runs"));
+}
+
+/// A refresh token that does not verify at sign-out is a failure of class G, so it costs two counts.
+#[tokio::test]
+async fn a_bad_sign_out_token_counts_as_a_failure() {
+    let (auth, _, _) = started(SettingsPatch::default()).await;
+    let body = json!({"refreshToken": "fb_rt_nothing"});
+    // One count of class G for the sign-in, and two for each sign-out: the limit of 600 is at the 301st.
+    for n in 1..=300 {
+        assert_eq!(auth.http().post("/api/auth/sign-out", &body).await.status, 204, "sign-out {n}");
+    }
+    let limited = auth.http().post("/api/auth/sign-out", &body).await;
+    assert_eq!(code(&limited), "rate_limited", "{limited:?}");
+}
+
+/// G114 spec 4.3: a clock that jumps forward and back does not bring a dead generation back, although a trim ran in
+/// between.
+#[tokio::test]
+async fn a_trim_in_a_clock_jump_keeps_the_dead_pairs() {
+    let (auth, _, signed) = started(SettingsPatch::default()).await;
+    let mut attempts = auth.auth().confirmation_attempts_for_tests();
+    let [b, c] = two_candidates(&auth, &signed.refresh_token).await;
+    assert!(data_route(&auth, &c.1).is_ok());
+    attempted(&mut attempts).await;
+    drop(attempts);
+    let now = auth.clock().now_ms();
+    let hour = 60 * 60 * 1000;
+    auth.clock().set(now + hour);
+    assert_eq!(auth.auth().trim().expect("the trim").dead_pairs_deleted, 0);
+    auth.clock().set(now);
+    assert_access_refused(&auth, &signed.session, &b.1).await;
+    // A restart reads each row that is left, also one whose `until` the clock of the start has passed.
+    auth.clock().set(now + hour);
+    let auth = auth.restart().await;
+    auth.clock().set(now);
+    assert_access_refused(&auth, &signed.session, &b.1).await;
+    // The control: the time passes, and the trim deletes the row.
+    auth.clock().advance(Duration::from_secs(60 * 60));
+    assert_eq!(auth.auth().trim().expect("the trim").dead_pairs_deleted, 1);
 }

@@ -437,9 +437,15 @@ async fn sign_out(
         limit_text("refreshToken", token, TOKEN_BYTES)?;
     }
     let mut ended = false;
+    let address = ThrottleKey::Address(limit_key(client.ip));
     for token in tokens {
         let client = client.clone();
-        ended |= state.auth.blocking(move |auth| auth.sign_out_refresh(&token, &request_of(&client))).await?;
+        let matched = state.auth.blocking(move |auth| auth.sign_out_refresh(&token, &request_of(&client))).await?;
+        ended |= matched;
+        // A token that ends nothing costs one more count of the limit of each route: a guess is not free.
+        if !ended {
+            state.throttle.fail(LimitClass::G, &address);
+        }
     }
     if let Some(verified) = verified {
         match verified {
