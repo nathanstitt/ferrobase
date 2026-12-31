@@ -217,7 +217,7 @@ pub(crate) fn is_loopback(url: &Url) -> bool {
 
 /// The lower-case host (an IPv6 host in brackets) and the explicit port of a `packages.npmTokens` item. `None` when
 /// `item` is not `host[:port]`.
-fn host_item(item: &str) -> Option<(String, Option<u16>)> {
+pub(crate) fn host_item(item: &str) -> Option<(String, Option<u16>)> {
     if item.is_empty() || item.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '?' | '#')) {
         return None;
     }
@@ -231,7 +231,7 @@ fn host_item(item: &str) -> Option<(String, Option<u16>)> {
 }
 
 /// The key of `host_tokens`: `host` for an item with no port, else `host:port`.
-fn host_key(host: &str, port: Option<u16>) -> String {
+pub(crate) fn host_key(host: &str, port: Option<u16>) -> String {
     match port {
         Some(port) => format!("{host}:{port}"),
         None => host.to_string(),
@@ -251,7 +251,7 @@ pub fn host_token_key(item: &str) -> Option<String> {
 }
 
 /// True when `a` and `b` have the same scheme, the same host (in lower case) and the same port.
-fn same_origin(a: &Url, b: &Url) -> bool {
+pub(crate) fn same_origin(a: &Url, b: &Url) -> bool {
     a.scheme() == b.scheme()
         && a.host_str().map(str::to_ascii_lowercase) == b.host_str().map(str::to_ascii_lowercase)
         && a.port_or_known_default() == b.port_or_known_default()
