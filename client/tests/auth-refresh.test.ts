@@ -3,7 +3,7 @@
 // server's access tokens live 60 s (the least), so each `accessToken()` must get a new one: 60 s is never 60 s more.
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { type Auth, type CreateAuthOptions, createAuth } from '../src/auth/index.ts'
+import { type Auth, type CreateAuthOptions, createAuth, RENEW_NOW_GAP_MS } from '../src/auth/index.ts'
 import { type Connection, connect, FerrobaseError } from '../src/index.ts'
 import { type AuthServer, memoryStorage, PASSWORD, recordingFetch, startAuthServer } from './auth-server.ts'
 import { untilEvent } from './helpers.ts'
@@ -614,5 +614,119 @@ describe('a refresh that loses an answer (G114)', () => {
         expect([outcome.serverEnded, outcome.error?.code]).toEqual([false, 'refresh_superseded'])
         expect(proxy.r3.map((each) => each.status)).toEqual([409, 409])
         expect((await refreshAnswer({ cookie: newer }))[0]).toBe(200)
+    })
+
+    /** A wait of 6 s after a first failed cycle: longer than `RENEW_NOW_GAP_MS`, so that only an ended wait renews at 5 s. */
+    const longWait = () => vi.spyOn(Math, 'random').mockReturnValue(0.999_999)
+
+    async function failedCycle({ auth, proxy }: Pick<Client, 'auth' | 'proxy'>): Promise<void> {
+        proxy.offlineNext(REFRESH, 2)
+        await expectNetworkFailure(auth.accessToken())
+    }
+
+    it('renewNow ends the wait after a failed cycle and renews', async () => {
+        const each = await client()
+        const { auth, proxy } = each
+        await failedCycle(each)
+        await step(6000)
+        await failedCycle(each)
+        await step(RENEW_NOW_GAP_MS)
+        await expectNetworkFailure(auth.accessToken())
+        expect(proxy.r3).toHaveLength(4)
+        await expect(auth.renewNow()).resolves.toEqual(expect.any(String))
+        expect(proxy.r3).toHaveLength(5)
+    })
+
+    it('renewNow sooner than RENEW_NOW_GAP_MS after a failed cycle renews at the end of the gap', async () => {
+        longWait()
+        const each = await client()
+        const { auth, proxy } = each
+        await failedCycle(each)
+        const call = auth.renewNow()
+        call.catch(() => undefined)
+        await step(RENEW_NOW_GAP_MS - 1)
+        expect(proxy.r3).toHaveLength(2)
+        await step(1)
+        await expect(call).resolves.toEqual(expect.any(String))
+        expect(proxy.r3).toHaveLength(3)
+    })
+
+    it('a loop of renewNow sends at most one cycle in each gap and keeps the count of failed cycles', async () => {
+        longWait()
+        const each = await client()
+        const { auth, proxy } = each
+        proxy.offlineNext(REFRESH, 6)
+        await expectNetworkFailure(auth.accessToken())
+        const calls = Array.from({ length: 20 }, () => outcomeOf(auth.renewNow()))
+        await step(RENEW_NOW_GAP_MS)
+        const errors = await Promise.all(calls)
+        expect(proxy.r3).toHaveLength(4)
+        expect(errors[0]).toBeInstanceOf(TypeError)
+        expect(new Set(errors).size).toBe(1)
+        // The second wait of the back-off, not the first one again.
+        await step(15_000 * 0.8 - 1)
+        await expectNetworkFailure(auth.accessToken())
+        expect(proxy.r3).toHaveLength(4)
+    })
+
+    /** The listeners that the next `createAuth` adds to the page, by their type. */
+    function pageListeners(document?: { visibilityState: string }): Map<string, () => void> {
+        const listeners = new Map<string, () => void>()
+        const add = (type: string, listener: () => void) => {
+            listeners.set(type, listener)
+        }
+        vi.stubGlobal('addEventListener', add)
+        if (document !== undefined) vi.stubGlobal('document', Object.assign(document, { addEventListener: add }))
+        return listeners
+    }
+
+    it('the online event ends the wait', async () => {
+        longWait()
+        const listeners = pageListeners()
+        const each = await client()
+        const { auth, proxy } = each
+        await failedCycle(each)
+        await step(RENEW_NOW_GAP_MS)
+        const online = listeners.get('online')
+        expect(online).toBeDefined()
+        online?.()
+        await proxy.sent(3)
+        await expect(auth.accessToken()).resolves.toEqual(expect.any(String))
+        expect(auth.state).toBe('signedIn')
+        expect(proxy.r3).toHaveLength(3)
+    })
+
+    it('a return to visible ends the wait', async () => {
+        longWait()
+        const page = { visibilityState: 'hidden' }
+        const listeners = pageListeners(page)
+        const each = await client()
+        const { auth, proxy } = each
+        await failedCycle(each)
+        await step(RENEW_NOW_GAP_MS)
+        const visibility = listeners.get('visibilitychange')
+        expect(visibility).toBeDefined()
+        // Control: a page that goes away ends no wait.
+        visibility?.()
+        await expectNetworkFailure(auth.accessToken())
+        expect(proxy.r3).toHaveLength(2)
+        page.visibilityState = 'visible'
+        visibility?.()
+        await proxy.sent(3)
+        await expect(auth.accessToken()).resolves.toEqual(expect.any(String))
+        expect(proxy.r3).toHaveLength(3)
+    })
+
+    it('start() again after an offline start ends the wait', async () => {
+        longWait()
+        const { storage, plainStorage, proxy } = await client()
+        const again = createAuth({ url: server.url, storage, plainStorage, fetch: proxy.fetch })
+        proxy.offlineNext(REFRESH, 2)
+        await again.start()
+        expect(again.state).toBe('unknown')
+        await step(RENEW_NOW_GAP_MS)
+        await again.start()
+        expect(again.state).toBe('signedIn')
+        expect(proxy.r3).toHaveLength(3)
     })
 })

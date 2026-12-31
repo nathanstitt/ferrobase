@@ -144,6 +144,9 @@ export const REFRESH_TIMEOUT_MS = 25_000
 /** The waits after failed refresh cycles; the last one is for each later failure. */
 const REFRESH_BACKOFF_MS = [5_000, 15_000, 45_000, 60_000] as const
 
+/** The shortest time from the end of a failed refresh cycle to a cycle that `renewNow` starts. */
+export const RENEW_NOW_GAP_MS = 5_000
+
 export { STORAGE_TIMEOUT_MS } from './storage.ts'
 
 /** The longest delay of a timer. */
@@ -306,6 +309,12 @@ export interface Auth extends AccountHelpers, MfaHelpers, ProviderHelpers {
      */
     accessToken(): Promise<string | null>
     /**
+     * Ends the wait after failed refresh cycles and renews now: as `accessToken()`. Within {@link RENEW_NOW_GAP_MS} of
+     * the last failed cycle it waits for the rest of that time first. The count of failed cycles stays. It also calls
+     * `reconnectNow()` of the attached connection.
+     */
+    renewNow(): Promise<string | null>
+    /**
      * `fetch` with the bearer of the session. A path that starts with `/` is on the server's URL. After `token_expired` it
      * gets a new token and tries one time more; when it gets none (the session ended, or a sign-out came), it rejects with
      * `signed_out`, not with the 401 answer. With no user signed in it rejects with `signed_out`. When a refresh while
@@ -447,6 +456,8 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // The connection whose `token` frame `accessToken()` may use.
     let attached: Connection | null = null
     let starting: Promise<void> | null = null
+    // The last `start()` failed because of the network: the next call of it is the app's "try again".
+    let startFailed = false
     // A sign-in or a sign-out set `lastUserId` already: the read at the start must not write over it.
     let lastUserSet = false
     // Raised by each sign-in and sign-out: a refresh or a `token` frame answer that began before is dropped, so that it
@@ -502,6 +513,19 @@ export function createAuth(options: CreateAuthOptions): Auth {
     }
     // A clock that went back ends the wait: else it would last as long as the step of the clock.
     const inBackoff = () => backoff !== null && Date.now() >= backoff.from && Date.now() < backoff.until
+    // Ends the wait after a failed cycle, no sooner than RENEW_NOW_GAP_MS after that failure: so a loop of callers
+    // sends cycles no faster than the first step of the back-off. `failedCycles` stays. The callers share one timer. The
+    // time is read again after it: a timer can fire before the clock is there, and a later cycle can fail meanwhile.
+    const endWait = shared(async () => {
+        while (backoff !== null) {
+            const gapEnd = backoff.from + RENEW_NOW_GAP_MS
+            backoff.until = Math.min(backoff.until, gapEnd)
+            const now = Date.now()
+            // A clock that went back ends the wait, as in `inBackoff`.
+            if (now < backoff.from || now >= gapEnd) return
+            await new Promise((resolve) => setTimeout(resolve, gapEnd - now))
+        }
+    })
 
     // One refresh cycle: R3, and one time more when its answer is lost (the grace time of the server gives the same
     // pair). `began` is the generation of the caller: the failure of a session that is gone does not delay the next one.
@@ -695,6 +719,25 @@ export function createAuth(options: CreateAuthOptions): Auth {
         if (event.key === deletedKey) forgetInflightWritesTagged(tagsOf(event.newValue), reportKept)
     })
 
+    // The network or the page came back: the wait after failed cycles ends. These listeners live as long as the page, as
+    // the one above. React Native has neither event, and the app calls `renewNow` there.
+    const cameBack = () => {
+        const state = store.fields.state
+        if (backoff === null || (state !== 'unknown' && state !== 'signedIn')) return
+        renewNow().catch((error: unknown) => {
+            // The network is not back yet: a later event or call tries again.
+            if (!isNetworkFailure(error)) reportKept(error)
+        })
+    }
+    const page = globalThis as {
+        addEventListener?: (type: 'online', listener: () => void) => void
+        document?: { visibilityState?: string; addEventListener?: (type: 'visibilitychange', listener: () => void) => void }
+    }
+    page.addEventListener?.('online', cameBack)
+    page.document?.addEventListener?.('visibilitychange', () => {
+        if (page.document?.visibilityState === 'visible') cameBack()
+    })
+
     // The user that a refresh which starts now is for, or null when none is known. At a cold start the id comes from the
     // read of `lastUserId`, taken before a sign-out can clear the store.
     async function refreshUser(): Promise<string | null> {
@@ -820,6 +863,12 @@ export function createAuth(options: CreateAuthOptions): Auth {
             if (began !== generation) return null
             throw error
         }
+    }
+
+    function renewNow(): Promise<string | null> {
+        // With no user there is nothing to renew, and no wait to sit out.
+        if (givesNoToken(store.fields.state)) return Promise.resolve(null)
+        return endWait().then(accessToken)
     }
 
     // The access token in memory while it is valid for ACCESS_TOKEN_MARGIN_MS more on the server clock, else null.
@@ -1182,17 +1231,21 @@ export function createAuth(options: CreateAuthOptions): Auth {
                     if (store.fields.state === 'unknown') store.update({ state: 'signedOut' })
                     return
                 }
+                // A second `start()` after an offline one is the app's "try again": it does not sit out the wait.
+                if (startFailed) await endWait()
                 try {
                     await refresh()
                 } catch (error) {
                     // Offline: the state stays `unknown`, and a later call tries again.
                     starting = null
                     if (!isNetworkFailure(error)) throw error
+                    startFailed = true
                 }
             })()
             return starting
         },
         accessToken,
+        renewNow,
         async fetch(input, init) {
             const url = input.startsWith('/') ? `${base}${input}` : input
             // The bearer goes only to the server's own origin, and over plain http only to the local machine.
