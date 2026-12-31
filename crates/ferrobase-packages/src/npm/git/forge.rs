@@ -425,9 +425,13 @@ fn url_at(origin: &Url, path: &str) -> Url {
 /// # Errors
 /// `git_auth`: a token that a header cannot hold.
 pub(crate) fn auth_header(kind: ForgeKind, request: GitRequest, token: &str) -> Result<(HeaderName, HeaderValue), NpmError> {
-    let basic = |user: &str| {
-        let mut pair = Zeroizing::new(String::with_capacity(user.len() + 1 + token.len()));
-        pair.extend([user, ":", token]);
+    // `user` is `None` when the token is the whole `<user>:<secret>` pair.
+    let basic = |user: Option<&str>| {
+        let mut pair = Zeroizing::new(String::with_capacity(user.map_or(0, str::len) + 1 + token.len()));
+        if let Some(user) = user {
+            pair.extend([user, ":"]);
+        }
+        pair.push_str(token);
         let mut value = Zeroizing::new(String::with_capacity("Basic ".len() + BASE64.encode_len(pair.len())));
         value.push_str("Basic ");
         BASE64.encode_append(pair.as_bytes(), &mut value);
@@ -439,11 +443,16 @@ pub(crate) fn auth_header(kind: ForgeKind, request: GitRequest, token: &str) -> 
         (name, value)
     };
     let (name, value) = match (kind, request) {
-        (ForgeKind::Github | ForgeKind::GithubEnterprise, GitRequest::Refs) => basic("x-access-token"),
+        (ForgeKind::Github | ForgeKind::GithubEnterprise, GitRequest::Refs) => basic(Some("x-access-token")),
         (ForgeKind::Github | ForgeKind::GithubEnterprise, GitRequest::Archive) => plain(AUTHORIZATION, "Bearer "),
-        (ForgeKind::Gitlab, GitRequest::Refs) => basic("oauth2"),
+        // GitLab reads no user name for a token (docs: "any string that is not empty").
+        (ForgeKind::Gitlab, GitRequest::Refs) => basic(Some("oauth2")),
         (ForgeKind::Gitlab, GitRequest::Archive) => plain(HeaderName::from_static("private-token"), ""),
-        (ForgeKind::Bitbucket, _) => basic("x-token-auth"),
+        // An app password or an API token of Bitbucket goes with its user name. An access token (no `:`) is the
+        // password of `x-token-auth` on the git route and a bearer token on any other request (Bitbucket docs).
+        (ForgeKind::Bitbucket, _) if token.contains(':') => basic(None),
+        (ForgeKind::Bitbucket, GitRequest::Refs) => basic(Some("x-token-auth")),
+        (ForgeKind::Bitbucket, GitRequest::Archive) => plain(AUTHORIZATION, "Bearer "),
         (ForgeKind::Gitea, _) => plain(AUTHORIZATION, "token "),
     };
     // Accepted (security NOTE 9): `HeaderValue` holds its own copy of the token, which is not zeroed when the request
@@ -471,7 +480,7 @@ mod tests {
             (Gitlab, Refs, "authorization", basic("oauth2:t0k")),
             (Gitlab, Archive, "private-token", "t0k".to_owned()),
             (Bitbucket, Refs, "authorization", basic("x-token-auth:t0k")),
-            (Bitbucket, Archive, "authorization", basic("x-token-auth:t0k")),
+            (Bitbucket, Archive, "authorization", "Bearer t0k".to_owned()),
             (Gitea, Refs, "authorization", "token t0k".to_owned()),
             (Gitea, Archive, "authorization", "token t0k".to_owned()),
         ];
@@ -479,6 +488,12 @@ mod tests {
             let header = auth_header(kind, request, "t0k");
             let seen = header.as_ref().map(|(name, value)| (name.as_str(), value.to_str().unwrap_or_default(), value.is_sensitive()));
             assert_eq!(seen, Ok((name, expected.as_str(), true)), "{kind:?} {request:?}");
+        }
+        // A Bitbucket item `<user>:<secret>` (an app password or an API token) is the Basic pair of both requests.
+        for request in [Refs, Archive] {
+            let header = auth_header(Bitbucket, request, "ann:s3cret");
+            let seen = header.as_ref().map(|(name, value)| (name.as_str(), value.to_str().unwrap_or_default()));
+            assert_eq!(seen, Ok(("authorization", basic("ann:s3cret").as_str())), "{request:?}");
         }
         let error = auth_header(Gitea, Refs, "secret\ntext").err();
         assert_eq!(error.as_ref().map(|error| error.code), Some("git_auth"));
