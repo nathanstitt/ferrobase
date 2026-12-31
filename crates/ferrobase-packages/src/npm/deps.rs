@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use ferrobase_data::{LockRow, PackageName};
 
+use super::row_key::{RowId, RowKey, edge_id, row_id, row_label};
 use super::{
     DepSpec, Edge, EdgeTarget, FetchError, NpmError, NpmName, NpmRange, NpmVersion, Packument, Platform, Request, VersionMeta, clip,
     edges_json, parse_edges,
@@ -131,8 +132,13 @@ pub fn resolve_deps(input: &DepsInput<'_>, meta: &mut dyn Metadata) -> Result<Re
     Err(DepsRefusal::one("npm_too_large", format!("the resolve needs more than {MAX_PASSES} passes (the pass budget of one resolve)")))
 }
 
-/// A row key: the npm name and the version text.
-type Key = (String, String);
+/// A row key: the npm name and the [`RowKey`] (a git row and a registry row of one version are two keys).
+type Key = RowId;
+
+/// The key of the registry row `name@version`.
+fn registry_key(name: &str, version: &str) -> Key {
+    (name.to_owned(), RowKey::Registry(version.to_owned()))
+}
 
 /// What a pass carries to the next pass of one resolve.
 #[derive(Default)]
@@ -260,9 +266,10 @@ impl<'a, 'm> Resolver<'a, 'm> {
         let pins = input.pins.iter().map(|pin| (pin.name.clone(), pin.version.clone())).collect();
         let lock = sound_lock(input.locked);
         let mut lock_versions: BTreeMap<String, Vec<NpmVersion>> = BTreeMap::new();
-        for ((name, _), locked) in &lock {
-            // A locked root of a Ferrobase package is never the row of a dependency edge.
-            if locked.row.package.is_none() {
+        for ((name, key), locked) in &lock {
+            // A locked root of a Ferrobase package is never the row of a dependency edge, and a git row never answers a
+            // range (R3, P4): only a git edge reaches it.
+            if locked.row.package.is_none() && matches!(key, RowKey::Registry(_)) {
                 insert_sorted(lock_versions.entry(name.clone()).or_default(), &locked.version);
             }
         }
@@ -294,7 +301,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
             let Some(row) = found else {
                 return Err(DepsRefusal::one("npm_metadata", format!("the lock has no root row of the kept package {package}")));
             };
-            let key = (row.name.clone(), row.version.clone());
+            let key = row_id(row);
             if !self.lock.contains_key(&key) {
                 return Err(DepsRefusal::one(
                     "npm_metadata",
@@ -310,14 +317,14 @@ impl<'a, 'm> Resolver<'a, 'm> {
         let mut roots: Vec<&DepsRoot> = self.input.roots.iter().collect();
         roots.sort_by(|left, right| (&left.npm, &left.meta.version).cmp(&(&right.npm, &right.meta.version)));
         for root in roots {
-            let key = (root.npm.as_str().to_owned(), root.meta.version.as_str().to_owned());
+            let key = registry_key(root.npm.as_str(), root.meta.version.as_str());
             if self.rows.contains_key(&key) {
                 continue;
             }
             match self.checked(&root.npm, &root.meta) {
                 Ok(integrity) => self.add_fresh(&root.npm, root.meta.clone(), integrity, Some(root.package.as_str().to_owned()))?,
                 Err(fail) => {
-                    let detail = format!("{}@{}: {}", key.0, key.1, fail.reason);
+                    let detail = format!("{}@{}: {}", root.npm.as_str(), root.meta.version.as_str(), fail.reason);
                     self.failures.push(Failure { code: fail.code, detail, from: key, group: None });
                 }
             }
@@ -399,7 +406,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
                 return None;
             }
             let locked = self.best_locked(target, range);
-            let reused = locked.is_some_and(|version| self.locked_fits_platform(&(target.as_str().to_owned(), version)));
+            let reused = locked.is_some_and(|version| self.locked_fits_platform(&registry_key(target.as_str(), &version)));
             if reused || self.best_chosen(target, range).is_some() {
                 return None;
             }
@@ -414,7 +421,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
             return Ok(());
         };
         let meta = meta.clone();
-        let label = format!("{}@{}", key.0, key.1);
+        let label = self.label(key);
         let regular = regular_entries(&meta);
         let peer_entries: Vec<(&String, &String)> = meta
             .peer_dependencies
@@ -457,7 +464,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
 
     /// A failed edge: a refusal detail, or the warning of a skipped optional entry.
     fn edge_failed(&mut self, from: &Key, entry: &str, spec: &str, optional: bool, fail: Fail) {
-        let text = format!("{}@{} → {}@{}: {}", from.0, from.1, clip(entry), clip(spec), fail.reason);
+        let text = format!("{} → {}@{}: {}", self.label(from), clip(entry), clip(spec), fail.reason);
         if optional {
             self.warnings.insert(format!("npm_optional_skipped: {text}"));
         } else {
@@ -478,7 +485,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
         let (target, request) = spec.target(&key);
         let target = target.clone();
         let alias = matches!(spec, DepSpec::Alias { .. }).then(|| target.as_str().to_owned());
-        let edge = |to| Edge { range: spec_text.to_owned(), name: alias.clone(), to };
+        let edge = |to| Edge { range: spec_text.to_owned(), name: alias.clone(), to, git: None };
         if self.input.package_npm_names.contains(&target) {
             return Ok(Err(Fail::new(
                 "npm_dependency_is_package",
@@ -521,7 +528,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
     fn version_for(&mut self, target: &NpmName, request: &Request) -> Result<Result<String, Fail>, DepsRefusal> {
         if let Request::Range(range) = request {
             if let Some(version) = self.best_locked(target, range) {
-                let key = (target.as_str().to_owned(), version.clone());
+                let key = registry_key(target.as_str(), &version);
                 if self.rows.contains_key(&key) {
                     return Ok(Ok(version));
                 }
@@ -546,7 +553,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
             return Ok(Err(Fail::new("npm_no_version", format!("no version of {} fits {}", target.as_str(), request_text(request)))));
         };
         let version = meta.version.as_str().to_owned();
-        if !self.rows.contains_key(&(target.as_str().to_owned(), version.clone())) {
+        if !self.rows.contains_key(&registry_key(target.as_str(), &version)) {
             match self.checked(target, meta) {
                 Ok(integrity) => self.add_fresh(target, meta.clone(), integrity, None)?,
                 Err(fail) => return Ok(Err(fail)),
@@ -582,11 +589,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
             if !seen.insert(key.clone()) {
                 continue;
             }
-            for (entry, edge) in locked.dependencies.iter().chain(&locked.peers) {
-                if let EdgeTarget::Version(version) = &edge.to {
-                    stack.push((edge.target(entry).to_owned(), version.clone()));
-                }
-            }
+            stack.extend(locked.dependencies.iter().chain(&locked.peers).filter_map(|(entry, edge)| edge_id(entry, edge)));
         }
         seen.into_iter().collect()
     }
@@ -640,7 +643,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
                     pin.as_str()
                 ));
             }
-            return Ok(Ok(Some(Edge { range: spec_text.to_owned(), name: alias, to: EdgeTarget::App })));
+            return Ok(Ok(Some(Edge { range: spec_text.to_owned(), name: alias, to: EdgeTarget::App, git: None })));
         }
         self.requests.push(PeerRequest {
             from: from.clone(),
@@ -804,7 +807,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
         for index in members {
             let reason = format!("no one version of {} satisfies every peer range of the set", name.as_str());
             let request = &self.requests[*index];
-            let text = format!("{}@{} → {}@{}: {reason}", request.from.0, request.from.1, clip(&request.key), clip(&request.spec));
+            let text = format!("{} → {}@{}: {reason}", self.label(&request.from), clip(&request.key), clip(&request.spec));
             let from = request.from.clone();
             self.failures.push(Failure { code: "npm_peer_conflict", detail: text, from, group: Some(name.clone()) });
         }
@@ -819,10 +822,9 @@ impl<'a, 'm> Resolver<'a, 'm> {
             if request.optional {
                 continue;
             }
+            let from = self.label(&request.from);
             self.warnings.insert(format!(
-                "npm_peer_unmet: {}@{} → {}@{}: the set has {} {}, outside the range; this peer gets its own copy {version}",
-                request.from.0,
-                request.from.1,
+                "npm_peer_unmet: {from} → {}@{}: the set has {} {}, outside the range; this peer gets its own copy {version}",
                 clip(&request.key),
                 clip(&request.spec),
                 name.as_str(),
@@ -835,6 +837,21 @@ impl<'a, 'm> Resolver<'a, 'm> {
         let request = &self.requests[index];
         let (from, key, spec, optional) = (request.from.clone(), request.key.clone(), request.spec.clone(), request.optional);
         self.edge_failed(&from, &key, &spec, optional, fail);
+    }
+
+    /// The text of a row in a message: `<name>@<version>`, with ` from <identity>` for a git row.
+    fn label(&self, key: &Key) -> String {
+        let version = match (&key.1, self.rows.get(key), self.lock.get(key)) {
+            (RowKey::Registry(version), _, _) => version.clone(),
+            (RowKey::Git(_), Some(Node::Fresh { meta, .. }), _) => meta.version.as_str().to_owned(),
+            (RowKey::Git(_), _, Some(locked)) => locked.row.version.clone(),
+            (RowKey::Git(_), _, None) => return key_text(key),
+        };
+        let git = match &key.1 {
+            RowKey::Git(git) => Some(git),
+            RowKey::Registry(_) => None,
+        };
+        row_label(&key.0, &version, git)
     }
 
     /// The highest locked version of `name` in `range`.
@@ -889,7 +906,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
         if meta.has_install_script {
             self.warnings.insert(format!("npm_install_script_skipped: {label}: its install script does not run"));
         }
-        let key = (name.as_str().to_owned(), meta.version.as_str().to_owned());
+        let key = registry_key(name.as_str(), meta.version.as_str());
         insert_sorted(self.chosen.entry(key.0.clone()).or_default(), &meta.version);
         self.frontier.push(key.clone());
         let node = Node::Fresh { meta: Box::new(meta), integrity, package, dependencies: Edges::new(), peers: Edges::new(), walked: false };
@@ -905,20 +922,20 @@ impl<'a, 'm> Resolver<'a, 'm> {
                 continue;
             }
             let Some(locked) = self.lock.get(&key) else {
-                return Err(DepsRefusal::one("npm_metadata", format!("the lock has no row {}@{}", clip(&key.0), clip(&key.1))));
+                return Err(DepsRefusal::one("npm_metadata", format!("the lock has no row {}", clip(&key_text(&key)))));
             };
-            for (edge_key, edge) in locked.dependencies.iter().chain(&locked.peers) {
-                if let EdgeTarget::Version(version) = &edge.to {
-                    stack.push((edge.target(edge_key).to_owned(), version.clone()));
-                }
-            }
+            stack.extend(locked.dependencies.iter().chain(&locked.peers).filter_map(|(edge_key, edge)| edge_id(edge_key, edge)));
             for (edge_key, edge) in &locked.peers {
-                if let EdgeTarget::Version(version) = &edge.to {
+                // A git row is never a peer decision (RL8): only a registry peer version binds it.
+                if let (EdgeTarget::Version(version), None) = (&edge.to, &edge.git) {
                     self.forced.entry(edge.target(edge_key).to_owned()).or_default().insert(version.clone());
                 }
             }
             self.check_row_budget()?;
-            insert_sorted(self.chosen.entry(key.0.clone()).or_default(), &locked.version);
+            // A git row never answers a range or a peer (R3, P4): it is no chosen version of its name.
+            if matches!(key.1, RowKey::Registry(_)) {
+                insert_sorted(self.chosen.entry(key.0.clone()).or_default(), &locked.version);
+            }
             self.rows.insert(key.clone(), Node::Locked(key));
         }
         Ok(())
@@ -936,7 +953,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
                 continue;
             };
             let alias = request.alias.then(|| request.target.as_str().to_owned());
-            let edge = Edge { range: request.spec, name: alias, to: EdgeTarget::Version(version.clone()) };
+            let edge = Edge { range: request.spec, name: alias, to: EdgeTarget::Version(version.clone()), git: None };
             if let Some(Node::Fresh { peers, .. }) = self.rows.get_mut(&request.from) {
                 peers.insert(request.key, (edge, request.optional));
             }
@@ -951,7 +968,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
             let row = match node {
                 Node::Fresh { meta, integrity, package, dependencies, peers, .. } => LockRow {
                     name: key.0.clone(),
-                    version: key.1.clone(),
+                    version: meta.version.as_str().to_owned(),
                     integrity: integrity.clone(),
                     resolved: meta.tarball.clone(),
                     package: package.clone(),
@@ -961,10 +978,11 @@ impl<'a, 'm> Resolver<'a, 'm> {
                     os: meta.os.clone(),
                     cpu: meta.cpu.clone(),
                     libc: meta.libc.clone(),
+                    git: None,
                 },
                 Node::Locked(locked) => {
                     let Some(locked) = self.lock.get(locked) else {
-                        return Err(DepsRefusal::one("npm_metadata", format!("the lock has no row {}@{}", clip(&key.0), clip(&key.1))));
+                        return Err(DepsRefusal::one("npm_metadata", format!("the lock has no row {}", clip(&key_text(key)))));
                     };
                     LockRow { optional, ..locked.row.clone() }
                 }
@@ -1019,7 +1037,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
             for (parent, entry) in new_drops {
                 let spec = self.edge_spec(&parent, &entry);
                 let warning =
-                    format!("npm_optional_skipped: {}@{} → {}@{}: {}", parent.0, parent.1, clip(&entry), clip(&spec), failure.detail);
+                    format!("npm_optional_skipped: {} → {}@{}: {}", self.label(&parent), clip(&entry), clip(&spec), failure.detail);
                 drops.entry((parent, entry)).or_insert(warning);
             }
             if let Some(group) = failure.group {
@@ -1061,17 +1079,16 @@ impl<'a, 'm> Resolver<'a, 'm> {
         match self.rows.get(key) {
             Some(Node::Fresh { dependencies, peers, .. }) => {
                 for (entry, (edge, optional)) in dependencies.iter().chain(peers) {
-                    if let EdgeTarget::Version(version) = &edge.to {
+                    if let Some(child) = edge_id(entry, edge) {
                         let kind = if *optional { EdgeKind::Optional } else { EdgeKind::Required };
-                        edges.push((entry.clone(), (edge.target(entry).to_owned(), version.clone()), kind));
+                        edges.push((entry.clone(), child, kind));
                     }
                 }
             }
             Some(Node::Locked(locked)) => {
                 if let Some(locked) = self.lock.get(locked) {
                     for (entry, edge) in locked.dependencies.iter().chain(&locked.peers) {
-                        if let EdgeTarget::Version(version) = &edge.to {
-                            let child = (edge.target(entry).to_owned(), version.clone());
+                        if let Some(child) = edge_id(entry, edge) {
                             let optional = self.lock.get(&child).is_some_and(|child| child.row.optional);
                             edges.push((entry.clone(), child, if optional { EdgeKind::Locked } else { EdgeKind::Required }));
                         }
@@ -1146,6 +1163,14 @@ fn regular_entries(meta: &VersionMeta) -> BTreeMap<&str, (&str, bool)> {
     entries
 }
 
+/// The text of a key with no row: `<name>@<version>`, or `<name> from <identity>` for a git key.
+fn key_text(key: &Key) -> String {
+    match &key.1 {
+        RowKey::Registry(version) => format!("{}@{version}", key.0),
+        RowKey::Git(git) => format!("{} from {}", key.0, git.text()),
+    }
+}
+
 /// Adds `version` to an ascending list that holds each version once.
 fn insert_sorted(versions: &mut Vec<NpmVersion>, version: &NpmVersion) {
     if let Err(at) = versions.binary_search(version) {
@@ -1176,17 +1201,18 @@ fn sound_lock(rows: &[LockRow]) -> BTreeMap<Key, LockedRow> {
             Some(LockedRow { row: row.clone(), version, dependencies, peers })
         });
         if let Some(locked) = read {
-            lock.insert((row.name.clone(), row.version.clone()), locked);
+            lock.insert(row_id(row), locked);
         }
     }
     loop {
         let broken: Vec<Key> = lock
             .iter()
             .filter(|(_, locked)| {
-                locked.dependencies.iter().chain(&locked.peers).any(|(key, edge)| match &edge.to {
-                    EdgeTarget::Version(version) => !lock.contains_key(&(edge.target(key).to_owned(), version.clone())),
-                    EdgeTarget::App => false,
-                })
+                locked
+                    .dependencies
+                    .iter()
+                    .chain(&locked.peers)
+                    .any(|(key, edge)| edge_id(key, edge).is_some_and(|target| !lock.contains_key(&target)))
             })
             .map(|(key, _)| key.clone())
             .collect();

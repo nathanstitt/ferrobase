@@ -166,13 +166,16 @@ fn reason_text(reason: &ChosenReason) -> String {
     }
 }
 
-/// The key of a lock row.
-fn key_of(row: &LockRow) -> (String, String) {
-    (row.name.clone(), row.version.clone())
+/// The key of a lock row: `(name, version, git text)`.
+fn key_of(row: &LockRow) -> (String, String, String) {
+    (row.name.clone(), row.version.clone(), row.git_text())
 }
 
-fn keys_json(rows: &BTreeSet<(String, String)>) -> Value {
-    Value::Array(rows.iter().map(|(name, version)| json!([name, version])).collect())
+/// `[name, version]` for a registry row, `[name, version, "<identity>"]` for a git row.
+fn keys_json(rows: &BTreeSet<(String, String, String)>) -> Value {
+    Value::Array(
+        rows.iter().map(|(name, version, git)| if git.is_empty() { json!([name, version]) } else { json!([name, version, git]) }).collect(),
+    )
 }
 
 /// The npm part of the plan JSON (ruling 22).
@@ -183,8 +186,7 @@ fn plan_json(solution: &Solution, work: &Work, rows: &[LockRow], locked: &[LockR
         .iter()
         .map(|each| {
             let version = each.version.as_str();
-            let integrity =
-                rows.iter().find(|row| row.name == each.npm.as_str() && row.version == version).map(|row| row.integrity.clone());
+            let integrity = rows.iter().find(|row| is_root_of(row, each)).map(|row| row.integrity.clone());
             let range = match work.asked.iter().find(|asked| asked.npm == each.npm) {
                 Some(asked) => work.kept_ranges.get(&each.npm).cloned().unwrap_or_else(|| stored_range(&asked.request, version)),
                 None => peer_range(version),
@@ -199,8 +201,8 @@ fn plan_json(solution: &Solution, work: &Work, rows: &[LockRow], locked: &[LockR
             })
         })
         .collect();
-    let new: BTreeSet<(String, String)> = rows.iter().map(key_of).collect();
-    let old: BTreeSet<(String, String)> = locked.iter().map(key_of).collect();
+    let new: BTreeSet<(String, String, String)> = rows.iter().map(key_of).collect();
+    let old: BTreeSet<(String, String, String)> = locked.iter().map(key_of).collect();
     json!({
         "packages": packages,
         "added": keys_json(&new.difference(&old).cloned().collect()),
@@ -338,6 +340,12 @@ pub(crate) async fn plan_npm(
         .map_err(|error| refusal("plan_internal_error", format!("the npm plan did not finish: {error}")))?
 }
 
+/// True when `row` is the root row of `each`: the row whose `package` is the chosen package (a git row and a registry
+/// row of one npm name and version can both be in the set; only the root row names the package).
+fn is_root_of(row: &LockRow, each: &Chosen) -> bool {
+    row.package.as_deref() == Some(each.package.as_str())
+}
+
 /// The directory of the module tree of the package `package` of `plan`: the link `sources/<package>/<version>`.
 ///
 /// # Errors
@@ -346,11 +354,14 @@ fn root_rows(plan: &NpmPlan) -> anyhow::Result<Vec<(&Chosen, &LockRow, NpmVersio
     plan.chosen
         .iter()
         .map(|each| {
-            let row = plan
-                .rows
-                .iter()
-                .find(|row| row.name == each.npm.as_str() && row.version == each.version.as_str())
-                .ok_or_else(|| anyhow::anyhow!("the plan has no lock row for {}@{}", each.npm.as_str(), each.version.as_str()))?;
+            let row = plan.rows.iter().find(|row| is_root_of(row, each)).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "the plan has no lock row for {}@{} (the root of {})",
+                    each.npm.as_str(),
+                    each.version.as_str(),
+                    each.package
+                )
+            })?;
             let version = NpmVersion::parse(each.version.as_str()).map_err(|error| anyhow::anyhow!("{error}"))?;
             Ok((each, row, version))
         })
@@ -382,8 +393,8 @@ pub(crate) fn scratch_npm(source: &NpmSource, plan: &NpmPlan) -> anyhow::Result<
 /// The link `sources/<package>/<version>` of each new npm package, and the directories that they name.
 fn link_roots(modules: &Modules, plan: &NpmPlan) -> anyhow::Result<Vec<(PackageName, PathBuf)>> {
     let mut linked = Vec::new();
-    for (each, _, version) in root_rows(plan)? {
-        let dir = modules.package_dir(&each.npm, &version);
+    for (each, row, version) in root_rows(plan)? {
+        let dir = modules.package_dir(&each.npm, &version, row.git.as_ref());
         let link = modules.link_source(&each.package, each.version.as_str(), &dir)?;
         linked.push((each.package.clone(), link));
     }
@@ -530,6 +541,7 @@ mod tests {
             os: Vec::new(),
             cpu: Vec::new(),
             libc: Vec::new(),
+            git: None,
         }
     }
 
@@ -555,7 +567,7 @@ mod tests {
         let modules = Modules::open(&data).unwrap();
         modules.materialize(source.store(), &[live.clone(), dep], &app).unwrap();
         let name = NpmName::parse("crm-lib").unwrap();
-        let entry = modules.package_dir(&name, &NpmVersion::parse("1.0.0").unwrap());
+        let entry = modules.package_dir(&name, &NpmVersion::parse("1.0.0").unwrap(), None);
         let top = entry.parent().and_then(Path::parent).unwrap().to_path_buf();
         let link = entry.parent().unwrap().join("dep");
         let (top_ino, target) = (std::fs::metadata(&top).unwrap().ino(), std::fs::read_link(&link).unwrap());

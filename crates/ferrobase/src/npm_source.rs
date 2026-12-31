@@ -436,7 +436,8 @@ fn make_tree(data: &Path, app: &Path, lock: &[LockRow], operator: &[NpmOperator]
     let modules = Modules::open(data)?;
     modules.materialize(&store, lock, app).map_err(|error| anyhow::anyhow!("{error}"))?;
     for (package, npm, version) in operator {
-        modules.link_source(package, version.as_str(), &modules.package_dir(npm, version))?;
+        // An operator package from npm has a registry root row (`git` is `None`).
+        modules.link_source(package, version.as_str(), &modules.package_dir(npm, version, None))?;
     }
     let pins = crate::app::npm_pins(app)?;
     let mut warnings = Vec::new();

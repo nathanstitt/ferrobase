@@ -261,7 +261,7 @@ async fn the_real_tarballs_unpack() {
     let report = modules.materialize(&store, &resolved.rows, app.path()).expect("the module tree is made");
     assert_eq!(report.made.len(), resolved.rows.len(), "{report:?}");
     // The `exports` map of `nanoid` is in its package.json, and its files are in the tree.
-    let nanoid = modules.package_dir(&name("nanoid"), &NpmVersion::parse("5.1.5").expect("version"));
+    let nanoid = modules.package_dir(&name("nanoid"), &NpmVersion::parse("5.1.5").expect("version"), None);
     let manifest = fs::read_to_string(nanoid.join("package.json")).expect("package.json");
     assert!(manifest.contains("\"exports\""), "nanoid has an exports map");
     make_writable_for_tests(data.path()).expect("writable");

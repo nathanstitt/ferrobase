@@ -2,9 +2,10 @@
 //! given, the edge text is kept byte for byte, `resolved` is never printed, and raw SQL cannot reach the table.
 use crate::support;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use ferrobase_data::package_lock::{LockChange, LockRow, lock_rows_on, replace_lock_on};
+use ferrobase_data::package_lock::{GitIdentity, LockChange, LockRow, is_repo_part, is_subdir_part, lock_rows_on, replace_lock_on};
 use ferrobase_data::{Database, Options, Origin, PackageName, Schema, TestClock};
 
 const SCHEMA: &str = r#"{
@@ -55,6 +56,7 @@ fn row(name: &str, version: &str, peers: &str) -> LockRow {
         os: Vec::new(),
         cpu: Vec::new(),
         libc: Vec::new(),
+        git: None,
     }
 }
 
@@ -115,8 +117,126 @@ fn a_write_needs_an_open_transaction_on_the_connection() {
     assert_eq!(read(&fx).len(), 1);
 }
 
-fn pair(name: &str, version: &str) -> (String, String) {
-    (name.to_string(), version.to_string())
+fn pair(name: &str, version: &str) -> (String, String, String) {
+    (name.to_string(), version.to_string(), String::new())
+}
+
+const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn identity(text: &str) -> GitIdentity {
+    GitIdentity::parse(text).unwrap()
+}
+
+/// The `(name, version, git text)` of each row.
+fn triples(rows: &[LockRow]) -> BTreeSet<(String, String, String)> {
+    rows.iter().map(|row| (row.name.clone(), row.version.clone(), row.git_text())).collect()
+}
+
+/// A git row and a registry row of one name and version are two rows of the table (PK `(name, version, git)`).
+#[test]
+fn a_git_row_and_a_registry_row_of_one_version_are_two_rows() {
+    let fx = open();
+    let registry = row("lib", "1.0.0", "{}");
+    let mut git = row("lib", "1.0.0", "{}");
+    let text = format!("github.com/acme/lib#{SHA_A}");
+    git.git = Some(identity(&text));
+    git.resolved = format!("git+https://{text}");
+    let change = replace(&fx, vec![registry.clone(), git.clone()]);
+    let written = triples(&[registry, git]);
+    assert_eq!(triples(&read(&fx)), written);
+    let added: BTreeSet<(String, String, String)> = change.added.into_iter().collect();
+    assert_eq!(added, written);
+    assert_eq!(
+        written,
+        BTreeSet::from([pair("lib", "1.0.0"), ("lib".to_string(), "1.0.0".to_string(), text)]),
+        "the git text of a registry row is empty"
+    );
+}
+
+/// Two rows of one `(name, version, git)` are refused before any write.
+#[test]
+fn two_rows_with_one_name_version_and_git_are_refused() {
+    let fx = open();
+    let before = vec![row("a", "1.0.0", "{}")];
+    replace(&fx, before.clone());
+    let mut first = row("lib", "1.0.0", "{}");
+    first.git = Some(identity(&format!("github.com/acme/lib#{SHA_A}")));
+    let mut twin = first.clone();
+    twin.integrity = "sha512-other".into();
+    assert_eq!(failed_code(&fx, vec![first.clone(), twin]), Some(rusqlite::ErrorCode::ConstraintViolation));
+    assert_eq!(read(&fx), before, "nothing was written");
+    let mut other_sha = first.clone();
+    other_sha.git = Some(identity(&format!("github.com/acme/lib#{}", "b".repeat(40))));
+    assert_eq!(failed_code(&fx, vec![first, other_sha]), None, "two SHAs are two rows");
+}
+
+/// A stored git text that is no identity does not read.
+#[test]
+fn a_bad_git_text_does_not_read() {
+    let fx = open();
+    fx.db
+        .with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO _package_lock (name, version, integrity, resolved, package, dependencies, peers, optional, os, cpu, libc, git) \
+                 VALUES ('lib', '1.0.0', 'sha512-x', 'x', NULL, '{}', '{}', 0, '[]', '[]', '[]', ?1)",
+                ["not an identity"],
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let read = fx.db.reader_read(|conn| Ok(lock_rows_on(conn))).unwrap();
+    assert!(matches!(read, Err(rusqlite::Error::FromSqlConversionFailure(11, _, _))), "{read:?}");
+}
+
+/// The identity text round-trips; each bad form is refused.
+#[test]
+fn identity_text_round_trips_and_refuses_bad_forms() {
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    for text in [
+        format!("github.com/acme/lib#{sha}"),
+        format!("git.example:8443/g/s/r#{sha}::path:packages/a"),
+        format!("[::1]:9/a/b#{sha}"),
+        format!("gitlab.com/{}#{sha}", vec!["p"; 21].join("/")),
+        format!("h/a/b#{sha}::path:{}", vec!["@x+y_z-1.2"; 64].join("/")),
+    ] {
+        assert_eq!(identity(&text).text(), text);
+        assert_eq!(format!("{:?}", identity(&text)), text, "Debug prints the text");
+    }
+    let parts = identity(&format!("git.example:8443/g/s/r#{sha}::path:packages/a"));
+    assert_eq!((parts.host(), parts.repo(), parts.path(), parts.sha()), ("git.example:8443", "g/s/r", Some("packages/a"), sha));
+    assert_eq!(GitIdentity::new("git.example:8443", "g/s/r", Some("packages/a"), sha).unwrap(), parts);
+    let bad = [
+        format!("github.com/acme/lib#{}", sha.to_uppercase()),
+        format!("github.com/acme/lib#{}", &sha[..39]),
+        "github.com/acme/lib".to_string(),
+        format!("github.com/acme/lib#{sha}::path:../x"),
+        format!("github.com/acme/..#{sha}"),
+        format!("github.com/{}#{sha}", vec!["p"; 22].join("/")),
+        format!("github.com/acme#{sha}"),
+        format!("GitHub.com/acme/lib#{sha}"),
+        format!("github.com:0/acme/lib#{sha}"),
+        format!("github.com:65536/acme/lib#{sha}"),
+        format!("github.com:08/acme/lib#{sha}"),
+        format!("[::g]/acme/lib#{sha}"),
+        format!("/acme/lib#{sha}"),
+        format!("github.com/acme/li b#{sha}"),
+        format!("github.com/acme/{}#{sha}", "x".repeat(101)),
+        format!("github.com/acme/lib#{sha}::path:"),
+        format!("github.com/acme/lib#{sha}::path:a//b"),
+        format!("github.com/acme/lib#{sha}::path:a/./b"),
+        format!("github.com/acme/lib#{sha}::path:a:b"),
+        format!("github.com/acme/lib#{sha}::path:{}", vec!["a"; 65].join("/")),
+        format!("github.com/acme/lib#{sha}::path:{}", vec!["x".repeat(100); 11].join("/")),
+        format!("github.com/acme/lib#{sha}x"),
+        String::new(),
+    ];
+    for text in &bad {
+        assert!(GitIdentity::parse(text).is_err(), "{text} must be refused");
+    }
+    assert!(GitIdentity::new("github.com/x", "acme/lib", None, sha).is_err(), "a host with '/'");
+    assert!(GitIdentity::new("github.com", "acme/lib", Some("a/../b"), sha).is_err());
+    assert!(is_repo_part("a.b_c-d") && !is_repo_part("..") && !is_repo_part(".") && !is_repo_part("") && !is_repo_part("a@b"));
+    assert!(is_subdir_part("@a+b") && !is_subdir_part("..") && !is_subdir_part("") && !is_subdir_part("a b"));
 }
 
 const ALIAS: &str = r#"{"string-width":{"range":"^5.1.2","to":"5.1.2"},"string-width-cjs":{"range":"npm:string-width@^4","name":"string-width","to":"4.2.3"}}"#;

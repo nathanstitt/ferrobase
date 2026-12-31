@@ -13,6 +13,7 @@ mod packument;
 #[cfg(feature = "test-support")]
 pub mod rawtar;
 mod registry;
+pub mod row_key;
 mod semver;
 mod spec;
 pub mod store;
@@ -25,6 +26,7 @@ pub use modules::{LinkFn, MODULE_TREE_MARKER, MaterializeReport, Modules, Module
 pub use name::{NpmName, parse_scope};
 pub use packument::{Packument, Platform, VersionMeta};
 pub use registry::{FetchError, HttpRegistry, MAX_PACKUMENT_BYTES, Registry, RegistrySettings, host_token_key};
+pub use row_key::{RowId, RowKey, edge_id, entry_dir_name, row_id};
 pub use semver::{NpmRange, NpmVersion};
 pub use spec::{DepSpec, InstallSpec, Request};
 pub use store::{Store, StoreError, TrimReport};
