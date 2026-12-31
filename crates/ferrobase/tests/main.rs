@@ -117,6 +117,7 @@ mod files_sign;
 mod files_thumbs;
 mod files_upload;
 mod files_v1;
+mod git_live;
 mod git_ops;
 mod grants_app;
 mod grants_commands;

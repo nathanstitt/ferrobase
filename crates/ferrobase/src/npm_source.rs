@@ -548,6 +548,18 @@ const REFILL_CODES: &[&str] = &[
     "tarball_entry",
     "tarball_format",
     "tarball_too_large",
+    // The codes of a refetch of a git row (`GitWork::refetch`) and of the start of the git client (`HttpForge::new`).
+    "git_host_unknown",
+    "git_spec",
+    "git_not_tls",
+    "git_url_credentials",
+    "git_auth",
+    "git_not_found",
+    "git_fetch_failed",
+    "git_too_large",
+    "git_archive_mismatch",
+    "git_integrity_mismatch",
+    "git_path",
 ];
 
 /// The error `error` as the text `code: message`: its own code when its text starts with a code of [`REFILL_CODES`], else
@@ -895,6 +907,24 @@ mod tests {
 
         // The twins: each code of the list keeps its place.
         assert!(REFILL_CODES.contains(&"package_store_missing") && REFILL_CODES.contains(&"npm_pin_missing"));
+        // Each code of a refetch of a git row (`GitWork::refetch`) and of the start of the git client keeps its place.
+        let git = [
+            "git_host_unknown",
+            "git_spec",
+            "git_not_tls",
+            "git_url_credentials",
+            "git_auth",
+            "git_not_found",
+            "git_fetch_failed",
+            "git_too_large",
+            "git_archive_mismatch",
+            "git_integrity_mismatch",
+            "git_path",
+        ];
+        for code in git {
+            let own = anyhow::anyhow!("{code}: a reason");
+            assert_eq!(coded(&own, "plan_internal_error").to_string(), format!("{code}: a reason"));
+        }
         for code in REFILL_CODES {
             let own = anyhow::anyhow!("{code}: a reason");
             assert_eq!(coded(&own, "storage").to_string(), format!("{code}: a reason"));

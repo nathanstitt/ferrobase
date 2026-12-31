@@ -93,14 +93,34 @@ fn archive(top: &str, sha: &str, files: &[(String, Vec<u8>)]) -> Vec<u8> {
 
 /// The forge of the tests. The `package.json` of `main` names the host of the forge, which is known only after the start:
 /// the archive of `main` is set after it.
-async fn forge() -> FakeForge {
+pub(crate) async fn forge() -> FakeForge {
     let forge = FakeForge::start(FakeKind::Gitea, repos()).await;
-    let host = forge.host_item();
-    forge.replace_archive(CRM, archive("crm-main", CRM, &crm_files(Some(crm_package_json(&host, "1.0.0", "")))));
-    let next = with_package_json(crm_version("1.1.0").files, Some(crm_package_json(&host, "1.1.0", "\"nanoid\":\"^5\",")));
-    forge.replace_archive(NEXT, archive("crm-next", NEXT, &next));
-    forge.replace_archive(SAME, archive("crm-same", SAME, &same_files(&host)));
+    set_archives(&forge, &forge.host_item());
     forge
+}
+
+/// The forge of [`forge`] as a private forge: each request needs the token header of `token`.
+pub(crate) async fn private_forge(token: &str) -> FakeForge {
+    let forge = FakeForge::start_private(FakeKind::Gitea, repos(), token).await;
+    set_archives(&forge, &forge.host_item());
+    forge
+}
+
+/// A public forge with the archives of the commits of [`forge`] whose `package.json` names the forge at `host`, which it
+/// serves at `/codeload/…`: the download host of a redirect of `redirect_archives`.
+pub(crate) async fn codeload_forge(host: &str) -> FakeForge {
+    let forge = FakeForge::start(FakeKind::Gitea, repos()).await;
+    set_archives(&forge, host);
+    forge.serve_codeload();
+    forge
+}
+
+/// The archives of `forge` whose `package.json` names the forge at `host`.
+fn set_archives(forge: &FakeForge, host: &str) {
+    forge.replace_archive(CRM, archive("crm-main", CRM, &crm_files(Some(crm_package_json(host, "1.0.0", "")))));
+    let next = with_package_json(crm_version("1.1.0").files, Some(crm_package_json(host, "1.1.0", "\"nanoid\":\"^5\",")));
+    forge.replace_archive(NEXT, archive("crm-next", NEXT, &next));
+    forge.replace_archive(SAME, archive("crm-same", SAME, &same_files(host)));
 }
 
 fn repos() -> Vec<FakeRepo> {
@@ -177,26 +197,54 @@ fn manifest_of(name: &str, fields: &str) -> String {
 }
 
 /// The git spec of the tag `v2` of `acme/calendar`.
-fn calendar_spec(forge: &FakeForge) -> String {
+pub(crate) fn calendar_spec(forge: &FakeForge) -> String {
     format!("git+http://{}/acme/calendar#v2", forge.host_item())
 }
 
+/// The archive path of the commit `sha` of `acme/<repo>` on a gitea forge.
+pub(crate) fn archive_path(repo: &str, sha: &str) -> String {
+    format!("/api/v1/repos/acme/{repo}/archive/{sha}.tar.gz")
+}
+
 /// The env of the registry and of the forge.
-fn env_of(registry: &FakeRegistry, forge: &FakeForge) -> Vec<(&'static str, String)> {
+pub(crate) fn env_of(registry: &FakeRegistry, forge: &FakeForge) -> Vec<(&'static str, String)> {
     let mut env = registry_env(registry);
     env.push(("FERROBASE_PACKAGES_GIT_HOSTS", format!("{}=gitea", forge.host_item())));
     env
 }
 
 /// The fixture with a database: the app started once.
-fn started() -> Fixture {
+pub(crate) fn started() -> Fixture {
     let fixture = Fixture::new();
     drop(start_app(&fixture.app, fixture.data()));
     fixture
 }
 
-fn crm_spec(forge: &FakeForge, committish: &str) -> String {
+pub(crate) fn crm_spec(forge: &FakeForge, committish: &str) -> String {
     format!("git+http://{}/acme/crm#{committish}", forge.host_item())
+}
+
+/// `config secret set packages.gitTokens` of the item `<host of forge>=<token>`, with no server running.
+pub(crate) fn store_git_token(data: &std::path::Path, forge: &FakeForge, token: &str) {
+    let mut set = common::ferrobase(&["config", "secret", "set", "packages.gitTokens", "--value-stdin"]);
+    set.arg("--data").arg(data).arg("--public-url").arg("http://127.0.0.1:1");
+    set.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = set.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(format!("{}={token}\n", forge.host_item()).as_bytes()).unwrap();
+    let done = child.wait_with_output().unwrap();
+    assert!(done.status.success(), "{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+}
+
+/// The hex text of the store entry of a tree value `ftree-sha512-<base64>`.
+pub(crate) fn tree_hex(integrity: &str) -> String {
+    let value = integrity.strip_prefix("ftree-sha512-").unwrap_or_else(|| panic!("not a tree value: {integrity}"));
+    data_encoding::HEXLOWER.encode(&data_encoding::BASE64.decode(value.as_bytes()).unwrap())
+}
+
+/// The store entry of a tree value.
+pub(crate) fn tree_entry(fixture: &Fixture, integrity: &str) -> std::path::PathBuf {
+    let hex = tree_hex(integrity);
+    fixture.data().join("packages/store/ftree-sha512").join(&hex[..2]).join(&hex[2..4]).join(&hex)
 }
 
 /// `(name, version, git != '')` of each lock row.
@@ -768,4 +816,149 @@ async fn a_registry_peer_source_cannot_reach_a_private_forge() {
     assert_eq!(run.refused(), "git_host_unknown", "{}", run.stdout);
     assert_eq!(forge.requests(), Vec::new(), "no request on the forge");
     assert_eq!(fixture.database_digest(), before);
+}
+
+// ---- the start fill and `package fetch` (Task 13) ----
+
+/// The tree value of the lock row of `name`.
+fn lock_integrity(fixture: &Fixture, name: &str) -> String {
+    strings(&database(fixture.data()), "SELECT integrity FROM _package_lock WHERE name = ?1", [name]).remove(0).remove(0)
+}
+
+/// The paths of the requests of `forge` after the first `before`.
+fn paths_after(forge: &FakeForge, before: usize) -> BTreeSet<String> {
+    forge.requests().into_iter().skip(before).map(|request| request.path).collect()
+}
+
+/// R1, Review Focus 1: after the branch moved, `package fetch` of a lost store fetches the locked commit of each git row,
+/// never the head of the branch, and reads no refs. Each tree lands at the store entry of its locked value, the module
+/// tree and the `sources/` link of the git package are made from the identity, and the next start serves the locked code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_refill_fetches_the_locked_sha_after_the_branch_moved() {
+    let (registry, forge) = (registry().await, forge().await);
+    let fixture = started();
+    let env = env_of(&registry, &forge);
+    fixture.op(&["install", &crm_spec(&forge, "main")], &env).done();
+    let (crm, lib) = (lock_integrity(&fixture, "@acme/crm"), lock_integrity(&fixture, "lib"));
+    let identities = lock_git(&fixture, "@acme/crm");
+    fixture.lose_the_store(&["modules", "sources"]);
+    forge.set_ref("refs/heads/main", NEXT);
+    let before = forge.requests().len();
+
+    let run = fixture.op(&["fetch"], &env);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    let fetched: BTreeSet<String> = run.json()["fetched"].as_array().unwrap().iter().filter_map(Value::as_str).map(str::to_owned).collect();
+    let expected = ["@acme/crm@1.0.0", "debug@4.0.0", "lib@1.0.0", "ms@2.1.0"].map(str::to_owned);
+    assert_eq!(fetched, BTreeSet::from(expected), "{}", run.stdout);
+    assert_eq!(paths_after(&forge, before), BTreeSet::from([archive_path("crm", CRM), archive_path("lib", LIB)]), "no refs read");
+
+    let entries: BTreeSet<_> = fixture.store_entries().into_iter().collect();
+    for integrity in [&crm, &lib] {
+        assert!(entries.contains(&tree_entry(&fixture, integrity)), "{integrity}: {entries:?}");
+    }
+    assert_eq!(entries.len(), 4, "{entries:?}");
+    let modules = module_entries(&fixture);
+    assert!(modules.iter().any(|name| name.ends_with(&format!("-git-{}", hex16(&identities[0])))), "{modules:?}");
+    let links = source_links(&fixture);
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert!(links.values().all(|target| target.contains(&format!("-git-{}/", hex16(&identities[0])))), "{links:?}");
+    assert_eq!(hello(&fixture), "crm 1.0.0 debug-4.0.0+ms-2.1.0");
+}
+
+/// R11, R14: a start after a restore whose archive of the locked commit has other files stops with
+/// `package_store_missing`, which names the row and `git_integrity_mismatch`; the database and the store entry of the row
+/// are not written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_archive_stops_the_start() {
+    let (registry, forge) = (registry().await, forge().await);
+    let fixture = started();
+    let env = env_of(&registry, &forge);
+    fixture.op(&["install", &crm_spec(&forge, "main")], &env).done();
+    let crm = lock_integrity(&fixture, "@acme/crm");
+    fixture.lose_the_store(&["modules", "sources"]);
+    let mut files = crm_files(Some(crm_package_json(&forge.host_item(), "1.0.0", "")));
+    files.push(file("added.js", "export default 'not the first install'\n"));
+    forge.replace_archive(CRM, archive("crm-main", CRM, &files));
+    let digest = fixture.database_digest();
+
+    let run = fixture.refused_start(&env);
+    assert_ne!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    for text in ["package_store_missing", "@acme/crm@1.0.0: git_integrity_mismatch"] {
+        assert!(run.stderr.contains(text), "{text}: {}", run.stderr);
+    }
+    assert_eq!(fixture.database_digest(), digest, "the refill ran before the first write");
+    assert!(!tree_entry(&fixture, &crm).exists(), "no store entry of the changed archive");
+    assert!(common::npm_scene::entries_below(&fixture.data().join("packages/store/tmp"), 1).is_empty(), "no temporary entry");
+}
+
+/// R14: a start after a restore whose locked commit is gone from the forge (404) stops with `package_store_missing`,
+/// which names the row and `git_not_found`; nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_repo_stops_the_start() {
+    let (registry, forge) = (registry().await, forge().await);
+    let fixture = started();
+    let env = env_of(&registry, &forge);
+    fixture.op(&["install", &crm_spec(&forge, "main")], &env).done();
+    let crm = lock_integrity(&fixture, "@acme/crm");
+    fixture.lose_the_store(&["modules", "sources"]);
+    forge.answer(&archive_path("crm", CRM), 404);
+    let digest = fixture.database_digest();
+
+    let run = fixture.refused_start(&env);
+    assert_ne!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    for text in ["package_store_missing", "@acme/crm@1.0.0: git_not_found"] {
+        assert!(run.stderr.contains(text), "{text}: {}", run.stderr);
+    }
+    assert_eq!(fixture.database_digest(), digest);
+    assert!(!tree_entry(&fixture, &crm).exists());
+}
+
+/// R6, R15: a start after a restore (a backup set of a data directory with a stored git token, restored to a new data
+/// directory with the key file) sends no request, so no token, for a git root that is recorded as not trusted: it stops
+/// with `git_host_unknown`. The twin: the same root recorded as trusted is fetched with the restored token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_untrusted_root_sends_no_token() {
+    const TOKEN: &str = "git-restore-token-3";
+    let (registry, forge) = (registry().await, private_forge(TOKEN).await);
+    let fixture = started();
+    let env = env_of(&registry, &forge);
+    store_git_token(fixture.data(), &forge, TOKEN);
+    fixture.op(&["install", &calendar_spec(&forge)], &env).done();
+    let installed = forge.requests();
+    assert!(!installed.is_empty() && installed.iter().all(|request| request.authorized), "{installed:?}");
+    set_trusted(&fixture, false);
+
+    let mut now = common::ferrobase(&["backup", "now", "--json", "--public-url", "http://127.0.0.1:1"]);
+    let made = Run::of(now.arg("--data").arg(fixture.data()));
+    assert_eq!(made.code, Some(0), "{}\n{}", made.stdout, made.stderr);
+    let set = made.json()["set"].as_str().unwrap().to_owned();
+    let restored = Fixture::new();
+    let config = restored.root.path().join("ferrobase.toml");
+    std::fs::write(&config, format!("[backup]\ndir = {:?}\n", fixture.data().join("backups/local").display().to_string())).unwrap();
+    std::fs::set_permissions(&config, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let mut restore = common::ferrobase(&["backup", "restore", &set, "--json"]);
+    let done = Run::of(restore.arg("--data").arg(restored.data()).arg("--config").arg(&config));
+    assert_eq!(done.code, Some(0), "{}\n{}", done.stdout, done.stderr);
+    std::fs::copy(fixture.data().join("secret.key"), restored.data().join("secret.key")).unwrap();
+
+    let before = forge.requests().len();
+    let run = restored.refused_start(&env);
+    assert!(run.stderr.contains("package_store_missing") && run.stderr.contains("git_host_unknown"), "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(forge.requests().len(), before, "no request on the forge, so no token");
+
+    set_trusted(&restored, true);
+    drop(restored.serve(&env));
+    let fetched: Vec<_> = forge.requests().into_iter().skip(before).collect();
+    assert_eq!(fetched.iter().map(|request| request.path.clone()).collect::<Vec<_>>(), [archive_path("calendar", CALENDAR)]);
+    assert!(fetched.iter().all(|request| request.authorized), "the restored token goes to the trusted root: {fetched:?}");
+}
+
+/// Writes the `trusted` flag of the source of `calendar` (an untrusted chain cannot reach the loopback fake, so the test
+/// writes the record).
+fn set_trusted(fixture: &Fixture, trusted: bool) {
+    let conn = ferrobase_data::connection::open(fixture.data().join("db/data.sqlite")).unwrap();
+    let changed = conn
+        .execute("UPDATE _packages SET source = json_set(source, '$.trusted', json(?1)) WHERE name = 'calendar'", [trusted.to_string()])
+        .unwrap();
+    assert_eq!(changed, 1);
 }
