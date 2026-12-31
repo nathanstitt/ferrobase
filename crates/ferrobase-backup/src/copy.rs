@@ -159,7 +159,7 @@ fn run_steps(
     pacer: &dyn Pacer,
     hooks: Option<&dyn CopyHooks>,
 ) -> Result<(u32, u32), BackupError> {
-    let backup = Backup::new(source, target).map_err(sqlite_error)?;
+    let mut backup = Backup::new(source, &mut *target).map_err(sqlite_error)?;
     let mut steps = 0_u32;
     let mut restarts = 0_u32;
     let mut busy_in_row = 0_u32;
@@ -170,7 +170,23 @@ fn run_steps(
             return Err(BackupError::Cancelled);
         }
         let pages = if restarts >= RESTARTS_BEFORE_WHOLE { -1 } else { COPY_STEP_PAGES };
-        match backup.step(pages).map_err(sqlite_error)? {
+        let step = match backup.step(pages) {
+            // rusqlite names `Busy` and `Locked` only for the two primary codes. An extended code of them, such as
+            // `SQLITE_BUSY_RECOVERY`, comes as an error, and SQLite keeps it in the backup object: each later step of
+            // that object gives it back and copies nothing. So the next try needs a new object, which starts at the
+            // first page. Progress that is lost counts as a restart, so the loop still ends.
+            Err(error) if is_busy(&error) => {
+                drop(backup);
+                backup = Backup::new(source, &mut *target).map_err(sqlite_error)?;
+                if last_remaining != i32::MAX {
+                    restarts += 1;
+                    last_remaining = i32::MAX;
+                }
+                StepResult::Busy
+            }
+            step => step.map_err(sqlite_error)?,
+        };
+        match step {
             StepResult::Done => return Ok((steps + 1, restarts)),
             StepResult::More => {
                 busy_in_row = 0;
@@ -194,6 +210,11 @@ fn run_steps(
             }
         }
     }
+}
+
+/// Whether the primary code of `error` is `SQLITE_BUSY` or `SQLITE_LOCKED`.
+fn is_busy(error: &rusqlite::Error) -> bool {
+    matches!(error.sqlite_error_code(), Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked))
 }
 
 pub(crate) fn check_integrity(target: &Connection) -> Result<(), BackupError> {
