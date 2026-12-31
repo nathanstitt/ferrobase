@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use ferrobase_packages::npm::git::{Advertisement, Committish, MAX_REFS, MAX_REFS_BYTES, Picked, PickedKind, parse_advertisement, pick};
+use ferrobase_packages::npm::git::{
+    Advertisement, Committish, MAX_REFS, MAX_REFS_BYTES, Picked, PickedKind, Selector, parse_advertisement, pick,
+};
 
 const TYPE: &str = "application/x-git-upload-pack-advertisement";
 const ZERO: &str = "0000000000000000000000000000000000000000";
@@ -151,6 +153,8 @@ fn the_pick_rules() {
             (&b, "refs/heads/dev"),
             (&c, "refs/heads/both"),
             (&d, "refs/pull/1/head"),
+            (&sha('7'), "refs/merge-requests/1/head"),
+            (&sha('8'), "refs/remotes/origin/x"),
             (&c, "refs/tags/both"),
             (&e, "refs/tags/ann"),
             (&f, "refs/tags/ann^{}"),
@@ -170,10 +174,18 @@ fn the_pick_rules() {
         let seen = got.as_ref().map(|picked| (picked.sha.as_str(), picked.warnings.len(), picked.kind.clone()));
         assert_eq!(seen, Ok((tip.as_str(), 0, PickedKind::Sha)), "{tip}");
     }
-    let stranger = sha('9');
-    let warnings = picked(&adv, &stranger).map_or_default(|picked| picked.warnings);
-    assert_eq!(warnings.len(), 1);
-    assert!(warnings.iter().all(|warning| warning.starts_with("git_sha_unadvertised: ")), "{warnings:?}");
+    // A commit of no ref, and the tips of the refs that a forge fills with the commits of other people.
+    for stranger in [&sha('9'), &d, &sha('7'), &sha('8')] {
+        let warnings = picked(&adv, stranger).map_or_default(|picked| picked.warnings);
+        assert_eq!(warnings.len(), 1, "{stranger}");
+        assert!(warnings.iter().all(|warning| warning.starts_with("git_sha_unadvertised: ")), "{warnings:?}");
+    }
+
+    // A committish that was not parsed cannot reach a stranger ref either.
+    for name in ["refs/pull/1/head", "refs/merge-requests/1/head", "refs/remotes/origin/x"] {
+        let committish = Committish { selector: Selector::Ref(name.to_owned()), path: None };
+        assert_eq!(pick(&adv, &committish).err().map(|error| error.code), Some("git_spec_unsupported"), "{name}");
+    }
 
     // No symref: the `HEAD` line.
     let bare = read(&body("agent=x", &[(&b, "HEAD")]));
@@ -217,6 +229,13 @@ fn the_semver_pick() {
     assert_eq!(semver(&two, "^1").err(), Some("git_ref_ambiguous"));
     let builds = read(&body("agent=x", &[(&a, "refs/tags/1.0.0+a"), (&b, "refs/tags/v1.0.0+b")]));
     assert_eq!(semver(&builds, "^1").err(), Some("git_ref_ambiguous"));
+    // The message names the range of the spec, and no text of a tag.
+    let marked = read(&body("agent=x", &[(&a, "refs/tags/1.0.0+secretmark"), (&b, "refs/tags/v1.0.0+secretmark")]));
+    let message = Committish::parse("semver:^1").ok().and_then(|asked| pick(&marked, &asked).err()).map(|error| error.message);
+    assert!(
+        message.as_deref().is_some_and(|text| text.contains("^1") && !text.contains("secretmark") && !text.contains("1.0.0")),
+        "{message:?}"
+    );
     let same = read(&body("agent=x", &[(&a, "refs/tags/1.0.0"), (&a, "refs/tags/v1.0.0")]));
     assert_eq!(semver(&same, "^1"), want(&a, "1.0.0", "1.0.0"));
     // Two SHAs of a lower version do not matter.

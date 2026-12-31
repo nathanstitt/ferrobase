@@ -33,7 +33,9 @@ fn every_accepted_form_parses() {
     let long = "p".repeat(100);
     let long_text = format!("github:a/{long}.git");
     let long_parts = format!("a/{long}");
-    let table: [(&str, &str, &str, &str, Option<&str>); 20] = [
+    let table: [(&str, &str, &str, &str, Option<&str>); 22] = [
+        ("github:Acme/CRM.GIT", "github", "Acme/CRM", "default", None),
+        ("git+https://h.example/a/b.Git", "https h.example None", "a/b", "default", None),
         ("github:acme/crm", "github", "acme/crm", "default", None),
         ("GitHub:Acme/CRM.git", "github", "Acme/CRM", "default", None),
         ("gitlab:group/sub/repo", "gitlab", "group/sub/repo", "default", None),
@@ -139,6 +141,7 @@ fn every_refused_form_has_its_code() {
         ("github:a/..", "git_spec"),
         ("github:a/...git", "git_spec"),
         ("github:a/.git", "git_spec"),
+        ("github:a/.GIT", "git_spec"),
         (&long_part, "git_spec"),
         ("github:a/b#", "git_spec"),
         ("github:a/b#main::", "git_spec"),

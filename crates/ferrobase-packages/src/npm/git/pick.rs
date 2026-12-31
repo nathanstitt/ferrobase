@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 
 use super::super::{NpmError, NpmRange, NpmVersion, clip};
+use super::spec::STRANGER_REFS;
 use super::{Advertisement, Committish, Selector, Sha40};
 
 const HEADS: &str = "refs/heads/";
@@ -71,6 +72,10 @@ fn pick_default(adv: &Advertisement) -> Result<Picked, NpmError> {
 }
 
 fn pick_ref(adv: &Advertisement, asked: &str) -> Result<Picked, NpmError> {
+    // The grammar refuses these too; a `Selector` can be built without it.
+    if STRANGER_REFS.iter().any(|prefix| asked.starts_with(prefix)) {
+        return Err(NpmError::new("git_spec_unsupported", "a ref of the commits of other people is not supported"));
+    }
     let names = if asked.starts_with("refs/") { vec![asked.to_owned()] } else { vec![format!("{HEADS}{asked}"), format!("{TAGS}{asked}")] };
     let mut found = names.iter().filter_map(|name| tip(adv, name).map(|sha| (name, sha)));
     let Some((name, sha)) = found.next() else {
@@ -92,7 +97,9 @@ fn pick_ref(adv: &Advertisement, asked: &str) -> Result<Picked, NpmError> {
 /// A commit that no ref names is taken, with a warning: a forge can serve a commit of a fork under the URL of the repo.
 fn pick_sha(adv: &Advertisement, sha: &Sha40) -> Picked {
     let mut picked = Picked::new(sha, PickedKind::Sha);
-    if !adv.refs.values().chain(adv.peeled.values()).any(|tip| tip == sha) {
+    // The tips of the refs that hold the commits of other people do not count.
+    let is_own = |name: &str| !STRANGER_REFS.iter().any(|prefix| name.starts_with(prefix));
+    if !adv.refs.iter().chain(&adv.peeled).any(|(name, tip)| tip == sha && is_own(name)) {
         picked.warnings.push(format!(
             "git_sha_unadvertised: {} is the tip of no branch or tag; check that the commit is of this repo and not of a fork",
             sha.as_str()
@@ -131,7 +138,11 @@ fn pick_semver(adv: &Advertisement, range: &NpmRange) -> Result<Picked, NpmError
         return Err(NpmError::new("git_no_version", format!("no version tag of the repo fits \"{}\"", clip(range.as_str()))));
     };
     if is_ambiguous {
-        return Err(NpmError::new("git_ref_ambiguous", format!("two tags of version {} name two commits", clip(version.as_str()))));
+        // Not the version: its text is the tag name, which the host chose.
+        return Err(NpmError::new(
+            "git_ref_ambiguous",
+            format!("two tags of the highest version that fits \"{}\" name two commits", clip(range.as_str())),
+        ));
     }
     Ok(Picked::new(sha, PickedKind::Semver { tag: tag.to_owned(), version }))
 }

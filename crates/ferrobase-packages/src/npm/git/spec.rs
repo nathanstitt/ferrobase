@@ -18,7 +18,7 @@ const MAX_SUBDIR_PARTS: usize = 64;
 /// The fewest hex digits that make an attribute a short SHA.
 const SHORT_SHA_BYTES: usize = 7;
 /// The ref names that a forge fills with the commits of other people.
-const STRANGER_REFS: [&str; 3] = ["refs/pull/", "refs/merge-requests/", "refs/remotes/"];
+pub(super) const STRANGER_REFS: [&str; 3] = ["refs/pull/", "refs/merge-requests/", "refs/remotes/"];
 /// The git forms that Ferrobase refuses. `git+` is last: it takes each protocol that the accepted forms do not name.
 const REFUSED_PREFIXES: [&str; 7] = ["git+ssh://", "ssh://", "git://", "git+file:", "gist:", "git:", "git+"];
 
@@ -285,7 +285,11 @@ fn split_committish(rest: &str) -> Result<(&str, Committish), NpmError> {
 
 /// The parts of a repo path, with the `.git` end of the last one cut.
 fn repo_parts(path: &str, max: usize) -> Result<Vec<String>, NpmError> {
-    let path = path.strip_suffix(".git").unwrap_or(path);
+    // In any case: `Repo.GIT` and `Repo` would be two identities of one repo.
+    let path = match path.split_at_checked(path.len().saturating_sub(4)) {
+        Some((head, end)) if end.eq_ignore_ascii_case(".git") => head,
+        _ => path,
+    };
     let parts = || path.split('/');
     if !(2..=max).contains(&parts().count()) || !parts().all(is_repo_part) {
         return Err(refused(format!("a repo path has 2 to {max} parts, each of 1 to 100 bytes of [A-Za-z0-9._-] and not . or ..")));
