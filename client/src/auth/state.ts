@@ -18,6 +18,8 @@ export interface AuthFields {
     lastUserId: string | null
     /** The target of a live impersonation (1c spec section 21), or null. */
     impersonating: UserView | null
+    /** True while a sign-in on web waits for the refresh lock (G175): at most `SIGN_IN_STEAL_MS`. */
+    signInWaiting: boolean
 }
 
 export interface AuthStore {
@@ -28,7 +30,7 @@ export interface AuthStore {
 }
 
 export function createAuthStore(): AuthStore {
-    let fields: AuthFields = { state: 'unknown', user: null, session: null, pending: null, lastUserId: null, impersonating: null }
+    let fields: AuthFields = { state: 'unknown', user: null, session: null, pending: null, lastUserId: null, impersonating: null, signInWaiting: false }
     const listeners = new Set<() => void>()
     return {
         get fields() {

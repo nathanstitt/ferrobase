@@ -95,16 +95,33 @@ A write with no queue is sent again, with its key, after `server_busy` and after
 
 ## The refresh of `createAuth`
 
-The client gets a new access token with `POST /api/auth/refresh`. One refresh runs at a time (on web, across the tabs, with the Web Lock `REFRESH_LOCK`). On web, the requests of a sign-in and of a sign-out run under the same lock, so a sign-in can wait for a refresh that runs.
+The client gets a new access token with `POST /api/auth/refresh`. One refresh runs at a time (on web, across the tabs, with the Web Lock `REFRESH_LOCK`). On web, the requests of a sign-in and of a sign-out run under the same lock, as they change the refresh cookie.
 
 - **Timeout.** The client waits at most `REFRESH_TIMEOUT_MS` (25 s) for the answer, or `requestTimeoutMs` when that is shorter.
 - **One retry.** When the answer is lost or late, the client sends the request one time more, after the first one ended.
 - **Backoff.** When both requests fail because of the network, the next request waits 5 s, then 15 s, 45 s, and 60 s for each later failure, each ±20 %. A call in that time sends nothing and rejects with a `TypeError`, as `fetch` does. A successful refresh or a sign-in resets the wait.
-- **`refresh_superseded`.** The server got a token that is behind a newer one. The session lives. With a stored token, the client reads `storage` again and sends a newer token one time. Else the call rejects with a `TypeError`, the state stays `signedIn`, and a later call sends the newer token or cookie.
+- **Renew now: `auth.renewNow()`.** It ends the wait and renews, as `accessToken()` does. Call it from a "Try again" button. Within `RENEW_NOW_GAP_MS` (5 s) of the last failed refresh it first waits for the rest of that time, so a loop of calls does not use up the lost answers that the server permits. The count of failed refreshes stays: when this one fails too, the next wait is the longer one. A second `start()` after a start that failed offline ends the wait in the same way. When `reconnectNow()` of the attached connection throws, `renewNow()` reports the error with `reportError` and renews. On web, the client calls it at the `online` event and when the page becomes visible. React Native has neither event: call `auth.renewNow()` when `AppState` becomes `active`, and when NetInfo reports a connection.
+- **`refresh_superseded`.** The server got a token that is behind a newer one. The session lives. With a stored token, the client reads `storage` again and sends a newer token one time. Else the call rejects with a `TypeError`, the state stays `signedIn`, and a later call sends the newer token or cookie. A sign-out after `refresh_superseded` with no live access token: when this process wrote the refresh token of its session, it sends R4 with that token, which ends the session; `signOutAll()` then reports `refresh_superseded`, as the other sessions of the user did not end and no API token was revoked (also with `apiTokens: true`). The stored token can be of another process, also of another user: R4 never goes with it. With no token of its own (for example, a process that was not started), the sign-out sends nothing more and reports `refresh_superseded`. On web, it sends R3 one time more with the cookie; when that answer is also `refresh_superseded`, it sends nothing more and reports `refresh_superseded`.
 - **The grace time.** The server setting `auth.refreshGraceSeconds` (default 60) must be at least 2 × the timeout + 10 s. With a lower value, a slow network can sign the user out.
 - **Lost answers.** The server permits only some uses of one refresh token. How many lost answers in a row recover depends on the channel and on the time between the requests. A body token (native) recovers from 3 to 7. A cookie (web) recovers from 3 to 23. The low number is for requests that are one grace time or more apart. The high number needs each new pair to get all its repeats inside its grace time. The use after the last one that can recover ends the session: at the low number the 5th use of the token, at the high number the 9th use of a body token and the 25th of a cookie. A request that does not reach the server does not count.
-- **A sign-out** ends the session with any refresh token of it, also an old one.
+- **A sign-out** ends the session with any refresh token of it, also an old one. With a known user, the store can hold the token of another process, also of another user: R4 then carries only the refresh token that this process wrote for its session, or the token of an R3 answer of the same user, and a bearer ends its own session. With no known user (a process that was not started, with no `lastUserId`), the stored token is the only credential: `signOut()` sends it in R4, and `signOutAll()` sends R3 with it and then R5.
 - **A late close of a socket.** A close of an old socket, or of an old session, never signs out the current session. The connection connects again with the current session.
+
+**A sign-in and the lock (web).** A sign-in does not wait behind a refresh or a sign-out that hangs.
+
+- Each sign-in (`signIn`, `adoptSession`, `acceptInvite`, `setup`, `verifyMfa`, `confirmMfaEnrol` with a pending step, `verifyOtp`, and `finishProvider` of a sign-in) aborts the refresh or sign-out of each tab of the origin that holds the lock or waits for it. It tells the other tabs on the BroadcastChannel `YIELD_CHANNEL`. The message has its post time (`Date.now()`) and no token and no user id. A message that comes late aborts only the requests that started at or before its post. When the system clock changes between the start of a request and the post, the request can stay. A request that holds the lock stops at the steal. A request that waits for the lock runs after the sign-in: a sign-out then ends the new session.
+- When the lock is not free after at most `SIGN_IN_STEAL_MS` (2 s), the sign-in takes the lock from its holder. A tab that does not give way is frozen, or does not read the channel. A request of the client whose lock was taken stops when its tab runs again, and gives way.
+- `auth.signInWaiting` is true while a sign-in waits for the lock, and `subscribe` reports each change. The sign-in first asks for the lock only if it is free (`ifAvailable`). When the lock is free, `signInWaiting` stays false. Show it on the sign-in button.
+- A refresh that gives way rejects with a `TypeError`, as `fetch` does. It starts no wait, and the next call sends a refresh at once.
+- A sign-out that gives way gives `(await result.server).error.code === 'aborted'`, with `serverEnded: false`. The local sign-out already ended. The session can still be live on the server.
+- A sign-out never aborts another sign-out. A sign-out behind the held sign-out of another tab is sent when that one ends.
+- In React Native and in Node, the refresh token is in the client's own store: a sign-in runs at once, and tells no tab.
+
+**Known limits.**
+
+- **A. A holder that does not give way.** A tab can hold the lock and not abort its request: a page that the browser stops fully, or a script that holds `REFRESH_LOCK` outside the client. (A page that Chromium freezes through DevTools still gets the message of the channel, and gives way.) The sign-in takes the lock after 2 s, but the request of that tab is already on the network. The browser keeps the cookie of its late answer: Chromium sets the refresh cookie of the session before again (e2e/auth-yield.spec.ts). Then the next refresh of each tab gives that session, of the same user, until the next sign-in. The session of the new sign-in stays live on the server until its idle end: no cookie of this browser has it. A session of another user is caught at that refresh (`user_changed`). Chrome's energy saver does not freeze a page that holds a Web Lock.
+- **B. A request that is on its way.** An abort does not stop a request that already reached the server. A sign-out that gave way can still end the session on the server. When it ends the session of the new sign-in, the server closes its socket (4003), and the app shows the sign-in again.
+- **C. The order on the network.** The client sends the request of the sign-in only after the aborted request failed. The browser can still send both on the network in the other order.
 
 ## Server functions: `call()`
 
@@ -178,6 +195,20 @@ stop()
 - **The end.** The returned function sends `unwatch`, which takes no token of the rate. No handler runs after it.
 
 This client speaks protocol 9. A server of protocol 8 refuses it, and a server of protocol 9 refuses a client of protocol 8.
+
+## Connect now: `reconnectNow`
+
+After a close or a failed attempt, the connection waits before the next one (`RECONNECT_DELAYS_MS`: 250 ms up to 10 s, each ±20 %). `connection.reconnectNow()` ends that wait and connects now. Call it from a "Try again" button.
+
+- One call ends the reconnect wait, and the refresh wait of an `Auth` when the connection needs a new access token (see "Renew now" above). `connection.reconnectNow()` does it through its token request, and `auth.renewNow()` calls `reconnectNow()` of the attached connection. A token function gets the reason `now`. When the access token is still valid, the connection uses it, and the refresh wait stays.
+- An `Auth` has one attached connection: the last one that it was given. With more than one connection, call `reconnectNow()` of each. `auth.renewNow()` ends the wait of the attached one only.
+- It does nothing while the socket is open or connecting, after `close()` or `signOut()`, after a close 4005 (`stale`), and after each other stop for good.
+- Within `RECONNECT_NOW_GAP_MS` (1 s) of the start of the last attempt, it connects at the end of that time, or at the time of the back-off when that is sooner. So a loop of calls makes at most one attempt in each second.
+- The count of failed attempts stays: when this one fails too, the next wait is the longer one.
+- `connect()` throws a `TypeError` when `url` does not start with `ws://` or `wss://`.
+- When `new WebSocket` throws a `SyntaxError` or a `SecurityError` (a bad URL, or `ws:` from an `https:` page), the connection stops for good with an `invalid_url` error.
+- When it throws another error, or `webSocketFactory` throws, the attempt failed: the connection reports an `offline` error (`onProtocolError`, else `reportError`) and waits for the next attempt. `connect()` and `reconnectNow()` do not throw it.
+- On web, the connection calls it at the `online` event and when the page becomes visible. React Native has neither event: call `connection.reconnectNow()` when `AppState` becomes `active`, and when NetInfo reports a connection.
 
 ## A stale client: `onStale`
 

@@ -17,7 +17,6 @@ import type {
     SessionAnswer,
     SignedIn,
 } from './http.ts'
-import { underCookieLock } from './refresh.ts'
 
 function isObject(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -117,7 +116,7 @@ export function mfaHelpers(context: MfaContext): MfaHelpers {
         async verifyMfa(proof) {
             const step = pendingOf('mfa_verify')
             const began = context.generation()
-            return underCookieLock(async () => sessionOf(await withPending(step, post('/mfa/verify', { pending: step.token, ...proof })), began))
+            return context.signInLock(async () => sessionOf(await withPending(step, post('/mfa/verify', { pending: step.token, ...proof })), began))
         },
         async startMfaEnrol() {
             const step = enrolStep()
@@ -131,7 +130,7 @@ export function mfaHelpers(context: MfaContext): MfaHelpers {
                 return { recoveryCodes: recoveryCodesOf(await authed(post('/mfa/enrol/confirm', { code }))) }
             }
             const began = context.generation()
-            return underCookieLock(async (): Promise<MfaConfirmed> => {
+            return context.signInLock(async (): Promise<MfaConfirmed> => {
                 const answer = await withPending(step, post('/mfa/enrol/confirm', { pending: step.token, code }))
                 let recoveryCodes: string[]
                 try {
@@ -171,7 +170,7 @@ export function mfaHelpers(context: MfaContext): MfaHelpers {
         },
         async verifyOtp(otpId, code) {
             const began = context.generation()
-            return underCookieLock(async () => context.signedInWith(await route(post('/otp/verify', { otpId, code })), began))
+            return context.signInLock(async () => context.signedInWith(await route(post('/otp/verify', { otpId, code })), began))
         },
         async listApiTokens() {
             const answer = await authed({ method: 'GET', path: '/tokens' })

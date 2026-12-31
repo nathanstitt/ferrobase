@@ -4,7 +4,6 @@
 
 import { FerrobaseError } from '../protocol.ts'
 import type { InviteView, RouteRequest, SetupArgs, SignedIn } from './http.ts'
-import { underCookieLock } from './refresh.ts'
 
 /**
  * The token of the fragment of a link (`#token=…`), as an app's page reads it from `location.hash`; the leading `#` may
@@ -37,6 +36,11 @@ export interface AccountContext {
     signedInWith(answer: unknown, began: number): Promise<SignedIn>
     /** The generation of the auth object now: a sign-in or a sign-out raises it. */
     generation(): number
+    /**
+     * Runs the request of a sign-in, which sets the cookie on web: the refresh and sign-out requests of each tab give
+     * way to it (G175, `CookieLock.signIn`).
+     */
+    signInLock<T>(work: () => Promise<T>): Promise<T>
 }
 
 /** The helpers of the auth object for plan Task 23. */
@@ -99,11 +103,11 @@ export function accountHelpers(context: AccountContext): AccountHelpers {
         },
         async acceptInvite(token, name, password) {
             const began = context.generation()
-            return underCookieLock(async () => context.signedInWith(await route(post('/invite/accept', { token, name, password })), began))
+            return context.signInLock(async () => context.signedInWith(await route(post('/invite/accept', { token, name, password })), began))
         },
         async setup(args) {
             const began = context.generation()
-            return underCookieLock(async () => context.signedInWith(await route(post('/setup', args)), began))
+            return context.signInLock(async () => context.signedInWith(await route(post('/setup', args)), began))
         },
         tokenFromLocation,
     }

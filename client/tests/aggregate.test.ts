@@ -171,6 +171,7 @@ describe('ferrobaseAggregate on a fake socket', () => {
             connection.close()
         }
         vi.useRealTimers()
+        vi.unstubAllGlobals()
     })
 
     function openFake() {
@@ -664,6 +665,58 @@ describe('ferrobaseAggregate on a fake socket', () => {
         expect(plain(collection.get('["draft"]'))).toEqual({ key: '["draft"]', state: 'draft', total: 7, mean: 1.5, anyUndone: false, latest: 1_700_000_000_000 })
         expect(plain(collection.get('["done"]'))).toEqual({ key: '["done"]', state: 'done', total: null, mean: null, anyUndone: null, latest: null })
         expectTypeOf(collection.toArray[0]?.total).toEqualTypeOf<number | null | undefined>()
+    })
+
+    it('a refresh on a connection that stops for good with invalid_url is reported once, by the connection', async () => {
+        const fakes = fakeSockets()
+        let made = 0
+        // The default factory: the first socket opens, and `WebSocket` refuses the URL at the reconnect.
+        vi.stubGlobal(
+            'WebSocket',
+            class {
+                constructor(url: string) {
+                    made += 1
+                    if (made > 1) throw new DOMException('refused', 'SecurityError')
+                    return fakes.factory(url)
+                }
+            }
+        )
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken(ALICE), random: () => 0.5, onProtocolError: (error) => reports.push(error) })
+        connections.push(connection)
+        let handlers: Parameters<Connection['aggregate']>[2] | undefined
+        const watched = {
+            aggregate: (...args: Parameters<Connection['aggregate']>) => {
+                handlers = args[2]
+                return connection.aggregate(...args)
+            },
+        } as unknown as Connection
+        const config = ferrobaseAggregate({ connection: watched, package: 'notes', collection: schema.notes, groupBy: ['owner'], measures: [{ fn: 'count', as: 'notes' }] })
+        let refuse = false
+        const params = {
+            begin: () => {},
+            write: () => {
+                if (refuse) throw new Error('store refused')
+            },
+            commit: () => true,
+            markReady: () => {},
+            reportError: (error: FerrobaseError) => reports.push(error),
+            reportHealthy: () => {},
+            fail: (error: FerrobaseError) => reports.push(error),
+            truncate: () => {},
+            invalidateLoadedSubsets: () => {},
+        }
+        config.sync.sync(params as unknown as Parameters<typeof config.sync.sync>[0])
+        const [socket] = fakes.sockets
+        if (socket === undefined) throw new Error('no socket')
+        socket.fireOpen()
+        socket.receive(ready())
+        handlers?.onSnapshot([group(['alice'], { notes: 1 })])
+        refuse = true
+        expect(() => handlers?.onChange([group(['bob'], { notes: 1 })], [])).toThrow('store refused')
+        socket.fireClose(1006)
+        await vi.advanceTimersByTimeAsync(Math.max(...RECONNECT_DELAYS_MS) * 2)
+        expect(made).toBe(2)
+        expect(reports.map((error) => error.code)).toEqual(['invalid_url'])
     })
 })
 

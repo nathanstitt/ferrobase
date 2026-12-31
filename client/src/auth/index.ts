@@ -38,7 +38,8 @@ import { setAuthLink, type TokenReason } from './link.ts'
 import { type MfaHelpers, mfaHelpers } from './mfa.ts'
 import { type ProviderHelpers, providerHelpers } from './provider.ts'
 import { type PushHelpers, pushHelpers } from './push.ts'
-import { shared, underCookieLock, underRefreshLock } from './refresh.ts'
+import { onPageBack } from '../page-events.ts'
+import { cookieLock, onWeb, shared, underRefreshLock } from './refresh.ts'
 import { type AuthState, createAuthStore } from './state.ts'
 import { deletedTagsKeyOf, inKeyOrder, type KeyOrder, keyOrdered, keysOf, localStorageOf, memoryStorage, signedOutKeyOf, STORAGE_TIMEOUT_MS, type TokenStorage } from './storage.ts'
 import { clockOffsetOf, sessionOfToken } from './token-claims.ts'
@@ -89,7 +90,7 @@ export type { MfaHelpers } from './mfa.ts'
 export type { NewPushDevice, PushDevice, PushHelpers } from './push.ts'
 export type { FinishProviderOptions, ProviderHelpers, ProviderPurpose, StartProviderOptions } from './provider.ts'
 export type { TokenReason } from './link.ts'
-export { REFRESH_LOCK } from './refresh.ts'
+export { REFRESH_LOCK, SIGN_IN_STEAL_MS, YIELD_CHANNEL } from './refresh.ts'
 export type { AuthState } from './state.ts'
 export { localStorageOf, memoryStorage } from './storage.ts'
 export type { TokenStorage } from './storage.ts'
@@ -143,6 +144,9 @@ export const REFRESH_TIMEOUT_MS = 25_000
 
 /** The waits after failed refresh cycles; the last one is for each later failure. */
 const REFRESH_BACKOFF_MS = [5_000, 15_000, 45_000, 60_000] as const
+
+/** The shortest time from the end of a failed refresh cycle to a cycle that `renewNow` starts. */
+export const RENEW_NOW_GAP_MS = 5_000
 
 export { STORAGE_TIMEOUT_MS } from './storage.ts'
 
@@ -285,6 +289,12 @@ export interface Auth extends AccountHelpers, MfaHelpers, ProviderHelpers {
      * keep it.
      */
     readonly lastUserId: string | null
+    /**
+     * True while a sign-in on web waits for the refresh lock (G175): the sign-in aborted the refresh or sign-out of each
+     * tab, and waits until the lock is free, or until it takes the lock after {@link SIGN_IN_STEAL_MS}. It stays false
+     * when the lock is free at the sign-in. Show it on the sign-in button. Always false in React Native and in Node.
+     */
+    readonly signInWaiting: boolean
     /** Calls `listener` one time for each change of the fields above. The result ends the listening. */
     subscribe(listener: () => void): () => void
     /**
@@ -299,6 +309,12 @@ export interface Auth extends AccountHelpers, MfaHelpers, ProviderHelpers {
      * socket of an attached connection is open it asks with the `token` frame, else with a refresh (R3).
      */
     accessToken(): Promise<string | null>
+    /**
+     * Ends the wait after failed refresh cycles and renews now: as `accessToken()`. Within {@link RENEW_NOW_GAP_MS} of
+     * the last failed cycle it waits for the rest of that time first. The count of failed cycles stays. It also calls
+     * `reconnectNow()` of the attached connection.
+     */
+    renewNow(): Promise<string | null>
     /**
      * `fetch` with the bearer of the session. A path that starts with `/` is on the server's URL. After `token_expired` it
      * gets a new token and tries one time more; when it gets none (the session ended, or a sign-out came), it rejects with
@@ -435,12 +451,18 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // The session of the refresh token that the last write put in `storage`, so that the end of a session never removes
     // the token of another one. Null when this process wrote none.
     let storedSession: string | null = null
+    // The refresh token that this process wrote last, in memory. A sign-out after `refresh_superseded` ends its own
+    // session with it (R4): the store can hold the token of another process by then, also of another user. Null when this
+    // process wrote none, or when its session ended here.
+    let storedToken: string | null = null
     // The sessions that ended here: an answer of one that comes late (a refresh that the server answered before the end)
     // is dropped, so that it never signs that session in again.
     const endedSessions = new Set<string>()
     // The connection whose `token` frame `accessToken()` may use.
     let attached: Connection | null = null
     let starting: Promise<void> | null = null
+    // The last `start()` failed because of the network: the next call of it is the app's "try again".
+    let startFailed = false
     // A sign-in or a sign-out set `lastUserId` already: the read at the start must not write over it.
     let lastUserSet = false
     // Raised by each sign-in and sign-out: a refresh or a `token` frame answer that began before is dropped, so that it
@@ -464,15 +486,21 @@ export function createAuth(options: CreateAuthOptions): Auth {
     const baseUrl = new URL(base)
 
     const requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS
-    const route = (request: RouteRequest) => callRoute(fetcher, base, request, requestTimeoutMs)
+    const route = (request: RouteRequest, signal?: AbortSignal) => callRoute(fetcher, base, request, requestTimeoutMs, signal)
     // R3 has the shorter limit (see `REFRESH_TIMEOUT_MS`); a shorter limit of the app keeps the rule too.
-    const refreshRoute = (token: string | null) =>
+    const refreshRoute = (token: string | null, signal: AbortSignal) =>
         callRoute(
             fetcher,
             base,
             { method: 'POST', path: '/refresh', body: token === null ? {} : { refreshToken: token } },
-            Math.min(requestTimeoutMs, REFRESH_TIMEOUT_MS)
+            Math.min(requestTimeoutMs, REFRESH_TIMEOUT_MS),
+            signal
         )
+    // The requests that change the cookie on web, and the sign-ins that take them over (G175).
+    const cookie = cookieLock({ onWaiting: (waiting) => store.update({ signInWaiting: waiting }) })
+    const refreshGaveWay = () => new TypeError('A sign-in in this browser came: the refresh gave way')
+    const signOutGaveWay = () =>
+        new FerrobaseError('aborted', 'A sign-in in this browser came before the server answered: the sign-out request was aborted')
 
     // The refresh cycles that failed in a row, and the time from the last one until which no R3 is sent: each lost
     // answer can use one reissue of the server, which permits few of them.
@@ -490,19 +518,36 @@ export function createAuth(options: CreateAuthOptions): Auth {
     }
     // A clock that went back ends the wait: else it would last as long as the step of the clock.
     const inBackoff = () => backoff !== null && Date.now() >= backoff.from && Date.now() < backoff.until
+    // Ends the wait after a failed cycle, no sooner than RENEW_NOW_GAP_MS after that failure: so a loop of callers
+    // sends cycles no faster than the first step of the back-off. `failedCycles` stays. The callers share one timer. The
+    // time is read again after it: a timer can fire before the clock is there, and a later cycle can fail meanwhile.
+    const endWait = shared(async () => {
+        while (backoff !== null) {
+            const gapEnd = backoff.from + RENEW_NOW_GAP_MS
+            backoff.until = Math.min(backoff.until, gapEnd)
+            const now = Date.now()
+            // A clock that went back ends the wait, as in `inBackoff`.
+            if (now < backoff.from || now >= gapEnd) return
+            await new Promise((resolve) => setTimeout(resolve, gapEnd - now))
+        }
+    })
 
     // One refresh cycle: R3, and one time more when its answer is lost (the grace time of the server gives the same
     // pair). `began` is the generation of the caller: the failure of a session that is gone does not delay the next one.
-    async function refreshCycle(token: string | null, began: number): Promise<unknown> {
+    // A refresh that gave way to a sign-in (`signal`) sends no second request and starts no wait: the network is good.
+    async function refreshCycle(token: string | null, began: number, signal: AbortSignal): Promise<unknown> {
         try {
-            return await refreshRoute(token)
+            return await refreshRoute(token, signal)
         } catch (error) {
             if (!isNetworkFailure(error)) throw error
+            if (signal.aborted) throw refreshGaveWay()
         }
         try {
-            return await refreshRoute(token)
+            return await refreshRoute(token, signal)
         } catch (error) {
-            if (isNetworkFailure(error) && began === generation) cycleFailed()
+            if (!isNetworkFailure(error)) throw error
+            if (signal.aborted) throw refreshGaveWay()
+            if (began === generation) cycleFailed()
             throw error
         }
     }
@@ -510,16 +555,16 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // The answer of R3 with the stored token (or the cookie). After `refresh_superseded` the store can hold the newer
     // token, which another process wrote: it is sent one time. With the cookie there is nothing to read; the next call
     // sends the cookie that the browser has then. The server answered, so this is no failed cycle.
-    async function askRefresh(token: string | null, began: number): Promise<unknown> {
+    async function askRefresh(token: string | null, began: number, signal: AbortSignal): Promise<unknown> {
         try {
-            return await refreshCycle(token, began)
+            return await refreshCycle(token, began, signal)
         } catch (error) {
             if (!isSuperseded(error)) throw error
         }
         const newer = token === null ? null : await storage.get(keys.refresh)
         if (newer === null || newer === token || began !== generation) throw supersededFailure()
         try {
-            return await refreshRoute(newer)
+            return await refreshRoute(newer, signal)
         } catch (error) {
             throw isSuperseded(error) ? supersededFailure() : error
         }
@@ -570,6 +615,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
                         return false
                     }
                     storedSession = answer.session.id
+                    storedToken = answer.refreshToken
                 }
                 lastUserSet = true
                 await plainStorage.set(keys.user, answer.user.id)
@@ -606,6 +652,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // plain store does already.
     async function refuseSignIn(user: string, current: boolean): Promise<void> {
         storedSession = null
+        storedToken = null
         if (current) {
             // A refresh or a `token` frame answer of the session before, asked for while the sign-in wrote, is dropped.
             generation += 1
@@ -629,6 +676,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
         acting.drop()
         const gone = store.fields.session?.id ?? null
         if (gone !== null) endedSessions.add(gone)
+        storedToken = null
         store.update({ state: 'signedOut', user: null, session: null, pending: null })
         // A sign-in that writes now comes before this removal in the order of the writes: its token stays. An unknown
         // session (of either side) counts as the ended one.
@@ -679,6 +727,18 @@ export function createAuth(options: CreateAuthOptions): Auth {
         if (event.key === deletedKey) forgetInflightWritesTagged(tagsOf(event.newValue), reportKept)
     })
 
+    // The network or the page came back: the wait after failed cycles ends. These listeners live as long as the page, as
+    // the one above. React Native has neither event, and the app calls `renewNow` there.
+    const cameBack = () => {
+        const state = store.fields.state
+        if (backoff === null || (state !== 'unknown' && state !== 'signedIn')) return
+        renewNow().catch((error: unknown) => {
+            // The network is not back yet: a later event or call tries again.
+            if (!isNetworkFailure(error)) reportKept(error)
+        })
+    }
+    onPageBack(cameBack)
+
     // The user that a refresh which starts now is for, or null when none is known. At a cold start the id comes from the
     // read of `lastUserId`, taken before a sign-out can clear the store.
     async function refreshUser(): Promise<string | null> {
@@ -711,39 +771,42 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // cycle it sends nothing and fails as the network does.
     // After a local sign-out no refresh runs until a new sign-in, also in a new process (review of Task 16): on web the
     // cookie may still be live when R4 failed.
+    // On web a sign-in of any tab makes it give way (`cookie.yielding`): it rejects with a `TypeError`, as the network does.
     const refresh = shared(() =>
-        underRefreshLock(async () => {
-            const began = generation
-            const user = await refreshUser()
-            // The mark names the user who signed out: it does not stop the tab of another user.
-            const mark = markedSignedOut ? null : await plainStorage.get(signedOutKey)
-            if (markedSignedOut || (mark !== null && (stopsEachUser(mark) || user === null || mark === user))) {
-                if (began === generation && store.fields.state !== 'signedOut') await ended()
-                return null
-            }
-            if (inBackoff()) throw new TypeError('The last refresh failed: no request is sent yet')
-            const token = await storage.get(keys.refresh)
-            let answer: unknown
-            try {
-                answer = await askRefresh(token, began)
-            } catch (error) {
-                if (error instanceof FerrobaseError && ENDED_CODES.has(error.code)) {
-                    if (began === generation) await ended()
-                    return null
-                }
-                throw error
-            }
-            const session = sessionAnswerOf(answer)
-            resetBackoff()
-            if (isAnotherUser(session, user)) {
-                if (began === generation) await loseUser()
-                return null
-            }
-            // A sign-in or a sign-out that came while the request ran, or while the store wrote, drops the answer: it is
-            // of the session before it.
-            return (await accept(session, began)) ? session.accessToken : null
-        })
+        onWeb() ? cookie.yielding(refreshRun, refreshGaveWay) : underRefreshLock(() => refreshRun(new AbortController().signal))
     )
+
+    async function refreshRun(signal: AbortSignal): Promise<string | null> {
+        const began = generation
+        const user = await refreshUser()
+        // The mark names the user who signed out: it does not stop the tab of another user.
+        const mark = markedSignedOut ? null : await plainStorage.get(signedOutKey)
+        if (markedSignedOut || (mark !== null && (stopsEachUser(mark) || user === null || mark === user))) {
+            if (began === generation && store.fields.state !== 'signedOut') await ended()
+            return null
+        }
+        if (inBackoff()) throw new TypeError('The last refresh failed: no request is sent yet')
+        const token = await storage.get(keys.refresh)
+        let answer: unknown
+        try {
+            answer = await askRefresh(token, began, signal)
+        } catch (error) {
+            if (error instanceof FerrobaseError && ENDED_CODES.has(error.code)) {
+                if (began === generation) await ended()
+                return null
+            }
+            throw error
+        }
+        const session = sessionAnswerOf(answer)
+        resetBackoff()
+        if (isAnotherUser(session, user)) {
+            if (began === generation) await loseUser()
+            return null
+        }
+        // A sign-in or a sign-out that came while the request ran, or while the store wrote, drops the answer: it is
+        // of the session before it.
+        return (await accept(session, began)) ? session.accessToken : null
+    }
 
     // A new access token, never the one in memory: the `token` frame while a socket is open, else R3. One at a time. The
     // answer of the frame is taken only when its token is of the current session (review of Task 16).
@@ -801,6 +864,22 @@ export function createAuth(options: CreateAuthOptions): Auth {
             if (began !== generation) return null
             throw error
         }
+    }
+
+    // An async function, so that no error goes out of the call before the promise: the page listeners and the app get
+    // each failure in their `catch`.
+    async function renewNow(): Promise<string | null> {
+        // A connection that waits to retry connects now; its token request waits for the same end. A throw of it (a
+        // socket factory that fails, a wrapper of a connection with no such member) is reported, and the renewal goes
+        // on: else the page listener could not tell it from a failure of the network, and would drop it.
+        try {
+            attached?.reconnectNow()
+        } catch (error) {
+            reportKept(error)
+        }
+        // With no user there is nothing to renew, and no wait to sit out.
+        if (givesNoToken(store.fields.state)) return null
+        return endWait().then(accessToken)
     }
 
     // The access token in memory while it is valid for ACCESS_TOKEN_MARGIN_MS more on the server clock, else null.
@@ -882,6 +961,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
         generation += 1
         named = null
         access = null
+        storedToken = null
         // The server ends the impersonation with the own session (R4, R5): here it ends at once.
         acting.drop()
         markedSignedOut = true
@@ -986,6 +1066,13 @@ export function createAuth(options: CreateAuthOptions): Auth {
         return { stored: false, error: first instanceof FerrobaseError ? first : new FerrobaseError('storage', message), markInMemoryOnly: !marked }
     }
 
+    // The refresh token that this process wrote for the session that is signed in now, else null. Read at the call of a
+    // sign-out, before it clears the state.
+    const ownRefresh = (): string | null => {
+        const session = store.fields.session?.id
+        return session !== undefined && storedSession === session ? storedToken : null
+    }
+
     // The stored refresh token, for the server call of a sign-out. A store that fails makes the call fail with `storage`,
     // which the result's `server` reports (review of Task 18).
     function readRefresh(): Promise<string | null> {
@@ -998,9 +1085,17 @@ export function createAuth(options: CreateAuthOptions): Auth {
     }
 
     // An access token for R4 or R5 of a sign-out, from R3 with `token` (or the cookie). Not kept: the sign-out drops the
-    // session.
-    async function bearerForSignOut(token: string | null, user: string | null, foundOther: () => void): Promise<SessionAnswer> {
-        const session = sessionAnswerOf(await refreshRoute(token))
+    // session. After `refresh_superseded` with the cookie, R3 goes one time more, with the cookie that the browser has then.
+    // A stored token is not read again: the store can have the token of a later sign-in by then.
+    async function bearerForSignOut(token: string | null, user: string | null, foundOther: () => void, signal: AbortSignal): Promise<SessionAnswer> {
+        let answer: unknown
+        try {
+            answer = await refreshRoute(token, signal)
+        } catch (error) {
+            if (!isSuperseded(error) || token !== null) throw error
+            answer = await refreshRoute(null, signal)
+        }
+        const session = sessionAnswerOf(answer)
         if (isAnotherUser(session, user)) {
             userLost = true
             foundOther()
@@ -1012,29 +1107,40 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // R4 or R5 of a sign-out. A browser would send the cookie with it, which another tab may have changed: a refresh
     // tells whose it is first. A bearer of the own session goes with no cookie, as a tab can change the cookie also after
     // that refresh. So R4 ends nothing when the cookie is of another user, and R5, which reads only the bearer, goes with
-    // a live one. The caller runs it under `underCookieLock`: its requests read and clear the cookie, so on web no R3 of
-    // another tab is in flight while they run.
+    // a live one. The caller runs it under `cookie.yielding`: its requests read and clear the cookie, so on web no R3 of
+    // another tab is in flight while they run. A sign-in aborts them (`signal`); a sign-out never aborts another one.
     async function sendSignOut(
         request: { path: '/sign-out' | '/sign-out-all'; body: (refreshToken: string | null) => object },
         stored: Promise<string | null>,
         live: string | undefined,
+        ownToken: string | null,
         user: Promise<string | null>,
-        foundOther: () => void
+        foundOther: () => void,
+        signal: AbortSignal
     ): Promise<unknown> {
         const refreshToken = await stored
         const own = await user
         const everywhere = request.path === '/sign-out-all'
         const send = (token: string | null, bearer: string | undefined, credentials?: 'omit') =>
-            route({
-                method: 'POST',
-                path: request.path,
-                body: request.body(token),
-                ...(bearer === undefined ? {} : { bearer }),
-                ...(credentials === undefined ? {} : { credentials }),
-            })
+            route(
+                {
+                    method: 'POST',
+                    path: request.path,
+                    body: request.body(token),
+                    ...(bearer === undefined ? {} : { bearer }),
+                    ...(credentials === undefined ? {} : { credentials }),
+                },
+                signal
+            )
+        // The two paths treat the stored token differently. With no known user, the stored token is the only credential
+        // of this client, and a sign-out ends its session (G141): with nothing sent, that session would stay live. With a
+        // known user, the store can hold the token of another user (another process wrote it), and R4 ends the session of
+        // each token that it gets: R4 then carries only `ownToken` or a token that a checked R3 gave, and a bearer ends
+        // the own session.
+        //
         // With no known user there is nothing to compare with. R4 ends the session of the cookie, the only one that this
         // browser has. R5 ends every session of its user, so it does not go on a cookie that may be of another tab's user.
-        // A stored refresh token is of this client only: R5 goes through it.
+        // R5 goes through the stored token.
         if (own === null) {
             if (live !== undefined) return send(refreshToken, live, 'omit')
             if (!everywhere) return send(refreshToken, live)
@@ -1042,12 +1148,25 @@ export function createAuth(options: CreateAuthOptions): Auth {
         }
         let session: SessionAnswer
         try {
-            session = await bearerForSignOut(refreshToken, own, foundOther)
+            session = await bearerForSignOut(refreshToken, own, foundOther, signal)
         } catch (error) {
             const changed = error instanceof FerrobaseError && error.code === 'user_changed'
-            if (live !== undefined && (everywhere || !changed)) return send(refreshToken, live, 'omit')
-            throw error
+            if (live !== undefined && (everywhere || !changed)) return send(ownToken, live, 'omit')
+            // A superseded stored token and no live bearer: R4 ends a session with a refresh token of any generation of it.
+            // It goes only with the token that this process wrote for the session of the sign-out: the stored token can
+            // be of another process, also of another user, whose session R4 would end. With no such token, or with the
+            // cookie (its user is not known), nothing is sent.
+            if (!isSuperseded(error) || refreshToken === null || ownToken === null) throw error
+            const ended = await route({ method: 'POST', path: '/sign-out', body: { refreshToken: ownToken }, credentials: 'omit' }, signal)
+            if (everywhere) {
+                throw new FerrobaseError(
+                    'refresh_superseded',
+                    'This session ended on the server; the other sessions of the user did not end, and no API token was revoked: R5 needs a live access token'
+                )
+            }
+            return ended
         }
+        // The R3 answer was checked to be of the own user (or no user is known): its token can go.
         return send(session.refreshToken ?? refreshToken, session.accessToken, 'omit')
     }
 
@@ -1087,7 +1206,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
         }
     }
 
-    const context = { route, authed, signedInWith, generation: () => generation }
+    const context = { route, authed, signedInWith, generation: () => generation, signInLock: cookie.signIn }
     const helpers = accountHelpers(context)
     const mfa = mfaHelpers({
         ...context,
@@ -1115,6 +1234,9 @@ export function createAuth(options: CreateAuthOptions): Auth {
         get lastUserId() {
             return store.fields.lastUserId
         },
+        get signInWaiting() {
+            return store.fields.signInWaiting
+        },
         get impersonating() {
             return store.fields.impersonating
         },
@@ -1138,17 +1260,21 @@ export function createAuth(options: CreateAuthOptions): Auth {
                     if (store.fields.state === 'unknown') store.update({ state: 'signedOut' })
                     return
                 }
+                // A second `start()` after an offline one is the app's "try again": it does not sit out the wait.
+                if (startFailed) await endWait()
                 try {
                     await refresh()
                 } catch (error) {
                     // Offline: the state stays `unknown`, and a later call tries again.
                     starting = null
                     if (!isNetworkFailure(error)) throw error
+                    startFailed = true
                 }
             })()
             return starting
         },
         accessToken,
+        renewNow,
         async fetch(input, init) {
             const url = input.startsWith('/') ? `${base}${input}` : input
             // The bearer goes only to the server's own origin, and over plain http only to the local machine.
@@ -1195,8 +1321,8 @@ export function createAuth(options: CreateAuthOptions): Auth {
         },
         async signIn(name, password) {
             const began = generation
-            // As each request that sets the cookie: see `underCookieLock`.
-            return underCookieLock(async () => signedInWith(await route({ method: 'POST', path: '/sign-in', body: { name, password } }), began))
+            // As each request that sets the cookie: see `cookieLock`.
+            return cookie.signIn(async () => signedInWith(await route({ method: 'POST', path: '/sign-in', body: { name, password } }), began))
         },
         async adoptSession(answer) {
             const problem = sessionAnswerProblem(answer)
@@ -1204,7 +1330,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
                 throw new TypeError(`auth.adoptSession: not a session answer: ${problem} is missing or of the wrong type`)
             }
             const began = generation
-            await underCookieLock(() => signedInWith(answer, began))
+            await cookie.signIn(() => signedInWith(answer, began))
         },
         ...helpers,
         ...mfa,
@@ -1217,10 +1343,11 @@ export function createAuth(options: CreateAuthOptions): Auth {
             // The stored token is read with the server call, in the background: the local sign-out waits for no store
             // (review of Task 18). The read starts now, before the sign-out's own writes.
             const token = readRefresh()
+            const own = ownRefresh()
             const body = (refreshToken: string | null) => (refreshToken === null ? {} : { refreshToken })
-            // The lock is asked for at once: a sign-in that comes after this call waits behind it.
+            // The lock is asked for at once. A sign-in that comes after this call makes it give way.
             return signedOut((user, foundOther) =>
-                underCookieLock(() => sendSignOut({ path: '/sign-out', body }, token, bearer, user, foundOther))
+                cookie.yielding((signal) => sendSignOut({ path: '/sign-out', body }, token, bearer, own, user, foundOther, signal), signOutGaveWay)
             )
         },
         async signOutAll(options = {}) {
@@ -1229,9 +1356,10 @@ export function createAuth(options: CreateAuthOptions): Auth {
             if (userLost) return signedOutAlready()
             const live = liveToken() ?? undefined
             const token = readRefresh()
+            const own = ownRefresh()
             const body = () => ({ apiTokens: options.apiTokens === true })
             return signedOut((user, foundOther) =>
-                underCookieLock(() => sendSignOut({ path: '/sign-out-all', body }, token, live, user, foundOther))
+                cookie.yielding((signal) => sendSignOut({ path: '/sign-out-all', body }, token, live, own, user, foundOther, signal), signOutGaveWay)
             )
         },
         async reauth(proof) {
@@ -1321,7 +1449,8 @@ export function createAuth(options: CreateAuthOptions): Auth {
             // is): when a sign-in ended while the refresh ran, the refresh gives null (it is of the session before), and
             // the token of the new session goes in its place.
             const began = generation
-            const renewed = reason === 'refused' ? refresh() : accessToken()
+            // `now` is `reconnectNow`: the app wants no wait, also not the one after failed refresh cycles.
+            const renewed = reason === 'refused' ? refresh() : reason === 'now' ? endWait().then(accessToken) : accessToken()
             return renewed.then((token) => {
                 if (began === generation) return token
                 return givesNoToken(store.fields.state) ? null : liveToken()

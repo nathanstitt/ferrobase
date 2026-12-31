@@ -134,8 +134,19 @@ describe('a revoke on the real server', () => {
                 for (const listener of [...snapshotListeners]) listener()
             },
         })
+        const untilSnapshots = (count: number) =>
+            untilEvent(
+                (listener) => {
+                    snapshotListeners.add(listener)
+                    return () => snapshotListeners.delete(listener)
+                },
+                () => snapshots >= count
+            )
         await untilReadyCount(connection, 1)
         expect(connection.user).toEqual({ id: bob, role: 'member' })
+        // The `sub` goes out at the `ready`, and its snapshot comes later. When the role change closes the socket before
+        // that snapshot, the sub of the new socket gives the only snapshot, and a wait for 2 never ends.
+        await untilSnapshots(1)
         const changed = await server.cli(['set-role', '--user', bob, '--role', 'editor'])
         expect(changed.ok).toBe(true)
         await sockets.untilClose(4004)
@@ -143,13 +154,7 @@ describe('a revoke on the real server', () => {
         expect(connection.user).toEqual({ id: bob, role: 'editor' })
         expect(sockets.opens()).toBe(2)
         expect(auth.state).toBe('signedIn')
-        await untilEvent(
-            (listener) => {
-                snapshotListeners.add(listener)
-                return () => snapshotListeners.delete(listener)
-            },
-            () => snapshots >= 2
-        )
+        await untilSnapshots(2)
         expect(snapshots).toBe(2)
     })
 

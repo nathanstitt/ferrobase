@@ -7,7 +7,6 @@
 import { FerrobaseError } from '../protocol.ts'
 import type { AccountContext } from './account.ts'
 import type { IdentityView, Proof, RouteRequest, SignedIn } from './http.ts'
-import { underCookieLock } from './refresh.ts'
 import { sha256Hex } from './storage.ts'
 
 /** What a provider flow is for (R34). */
@@ -273,12 +272,12 @@ export function providerHelpers(context: ProviderContext): ProviderHelpers {
             }
             const request: RouteRequest = { method: 'POST', path: '/oauth/exchange', body }
             const began = context.generation()
-            // A sign-in sets the cookie: see `underCookieLock`. `link` and `reauth` do not, and their bearer call can need
-            // a refresh, which takes that lock.
+            // A sign-in sets the cookie: see `signInLock`. `link` and `reauth` do not, and their bearer call can need a
+            // refresh, which takes that lock.
             const result =
                 flow.purpose === 'link' || flow.purpose === 'reauth'
                     ? await outcome(flow.purpose, await authed(request), began)
-                    : await underCookieLock(async() => outcome(flow.purpose, await route(request), began))
+                    : await context.signInLock(async () => outcome(flow.purpose, await route(request), began))
             clearPageFragment(url)
             return result
         },

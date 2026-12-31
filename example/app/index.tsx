@@ -46,8 +46,10 @@ function useQueue() {
     // Signing out deletes the stored queue of the user (the unsent writes too; the connection does it through
     // `auth.onSignOut`), ends the session on the server, and closes the connection. The layout then shows the sign-in page.
     const signOut = () => void auth.signOut()
+    // The same for this session and each other one of the user.
+    const signOutAll = () => void auth.signOutAll()
 
-    return { status, refused, problem, dismiss, signOut }
+    return { status, refused, problem, dismiss, signOut, signOutAll }
 }
 
 interface RefusedRowProps {
@@ -655,6 +657,9 @@ export default function NotesScreen() {
                 <Text testID="queue-saving">{saving}</Text>
                 <Pressable style={styles.button} onPress={queue.signOut} testID="sign-out">
                     <Text>Sign out</Text>
+                </Pressable>
+                <Pressable style={styles.button} onPress={queue.signOutAll} testID="sign-out-all">
+                    <Text>Sign out everywhere</Text>
                 </Pressable>
             </View>
             {refusedRows}
