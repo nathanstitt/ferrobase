@@ -1,7 +1,8 @@
 //! The attempt of an automatic upgrade in one window (lane D, G15; spec section 9, I6 to I9 and the outcome table).
 //!
-//! One attempt is one operator run of the group `packages`. It reads the operator packages from npm, asks for the new
-//! version of each, and moves them all in one operation. A move never changes the major version ([`in_major`]).
+//! One attempt is one operator run of the group `packages`. It reads the operator packages from npm and from git, asks for
+//! the new version of each, and moves them all in one operation. A move never changes the major version ([`in_major`]),
+//! and never takes the installed version again. Of git, only a package of a `semver:` ref moves (U3, R12).
 //!
 //! The record of sets (`_operator_upgrades`) keeps an attempt from a second try: the window row is written before the
 //! first step, and the set is `attempting` before the operation starts. A stop in the middle leaves `attempting` rows,
@@ -37,13 +38,26 @@ pub const WAY_BACK_CODES: &[&str] = &["swap_failed"];
 /// A future of [`UpgradeOps`]. It owns what it needs: the attempt spawns it.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-/// One operator package from npm.
+/// One operator package from npm or from git.
 #[derive(Debug, Clone)]
 pub struct Candidate {
     /// The name.
     pub name: String,
     /// The installed version.
     pub version: String,
+    /// The stored ref of a package from git; `None` for a package from npm.
+    pub git: Option<GitCandidate>,
+}
+
+/// What an attempt knows of the stored ref of a package from git (U3).
+#[derive(Debug, Clone)]
+pub struct GitCandidate {
+    /// True when the stored ref is `semver:<range>`: the only git package that an attempt moves.
+    pub semver: bool,
+    /// True when the stored ref moves: the default branch or a branch. Such a package is left out (`git_moving_ref`).
+    pub moving: bool,
+    /// The installed commit: the way back is a downgrade to it.
+    pub sha: String,
 }
 
 /// A refusal or a failure of a call of [`UpgradeOps`].
@@ -70,9 +84,10 @@ pub struct OpEnd {
     pub backup_set: Option<String>,
 }
 
-/// The package operations of an attempt. A spec is `<name>@=<version>`.
+/// The package operations of an attempt. A spec is `<name>@=<version>`; the way back of a package from git is
+/// `<name>@<installed commit>`.
 pub trait UpgradeOps: Send + Sync {
-    /// Each operator package from npm, with its installed version.
+    /// Each operator package from npm or from git, with its installed version.
     fn candidates(&self) -> BoxFuture<Result<Vec<Candidate>, OpsError>>;
     /// The new version of the package `name` in its stored range, from a dry run; `None` (or the error
     /// `not_an_upgrade`) when there is none.
@@ -145,6 +160,8 @@ struct Move {
     name: String,
     from: String,
     to: String,
+    /// The spec of the way back: `<name>@=<from>` of npm, `<name>@<installed commit>` of git.
+    back: String,
 }
 
 /// The end of the steps of an attempt, before it is written.
@@ -434,9 +451,23 @@ impl Steps<'_> {
     /// Step 1: the packages that have a new version that the attempt may take.
     async fn candidates(&self, plan: &mut Plan) -> Result<(), Box<End>> {
         let candidates = self.patient(|| self.ops.candidates()).await.map_err(|error| Box::new(End::failed(&error.code)))?;
-        for Candidate { name, version: from } in candidates {
+        for Candidate { name, version: from, git } in candidates {
+            // U3: only a `semver:` ref of git moves. A branch runs code that no one reviewed, and a tag or a commit has no
+            // new version.
+            let back = match &git {
+                None => format!("{name}@={from}"),
+                Some(git) if git.semver => format!("{name}@{}", git.sha),
+                Some(git) => {
+                    if git.moving {
+                        plan.left_out.push(json!({"name": name, "from": from, "reason": "git_moving_ref"}));
+                    }
+                    continue;
+                }
+            };
             match self.patient(|| self.ops.dry_upgrade(&name)).await {
-                Ok(Some(to)) if in_major(&from, &to) => plan.moves.push(Move { name, from, to }),
+                // R12: an equal version is no move, also when it is a new commit of git.
+                Ok(Some(to)) if to == from => {}
+                Ok(Some(to)) if in_major(&from, &to) => plan.moves.push(Move { name, from, to, back }),
                 Ok(Some(to)) => plan.left_out.push(json!({"name": name, "from": from, "to": to, "reason": "major"})),
                 Ok(None) => {}
                 Err(error) if error.code == "not_an_upgrade" => {}
@@ -565,7 +596,7 @@ impl Steps<'_> {
     /// The way back (I9): one downgrade of the whole set, with no data loss, tried one time. Gives its operation, or the
     /// code that stopped it; `None` when the server stops.
     async fn way_back(&self, plan: &Plan) -> Option<Result<String, String>> {
-        let specs: Vec<String> = plan.moves.iter().map(|one| format!("{}@={}", one.name, one.from)).collect();
+        let specs: Vec<String> = plan.moves.iter().map(|one| one.back.clone()).collect();
         let started = match self.patient(|| self.ops.dry_downgrade(&specs)).await {
             Ok(()) => self.patient(|| self.ops.run_downgrade(&specs)).await,
             Err(error) => Err(error),

@@ -2095,7 +2095,7 @@ An app package (origin `app`) gets each capability that its manifest asks for. I
 
 ### Automatic upgrades
 
-`serve` can upgrade the operator packages that come from npm. Set `upgrades.auto` to `on` (see "Configuration" for the four keys). A package of the app and a local package do not change.
+`serve` can upgrade the operator packages that come from npm or from git. Set `upgrades.auto` to `on` (see "Configuration" for the four keys). A package of the app and a local package do not change.
 
 **Where it runs.** Only `serve` of an app source runs automatic upgrades. `dev`, `test-server`, `serve --prebuilt` and an org of a shard do not. A server of this kind with `upgrades.auto` `on` at its start writes one `warn` line (`auto_upgrades_not_here`). It accepts a write of an `upgrades.*` value. When `upgrades.auto` is `on` after the write, it writes that line again.
 
@@ -2103,7 +2103,7 @@ An app package (origin `app`) gets each capability that its manifest asks for. I
 
 **The steps.** An attempt has no permission for data loss and gives no grant.
 
-1. For each package, a dry run finds the newest version in the stored npm range. A package is left out when the move changes the major version (for `0.x`, the minor version; for `0.0.x`, the patch), when the new version is a pre-release, or when the dry run of that package refuses. `result.leftOut` names each one with its `reason`.
+1. For each package, a dry run finds the newest version in the stored npm range. A package is left out when the move changes the major version (for `0.x`, the minor version; for `0.0.x`, the patch), when the new version is a pre-release, or when the dry run of that package refuses. `result.leftOut` names each one with its `reason`. A new version that is equal to the installed version is never taken. A git package moves only when its committish is `semver:`. A branch is left out with `git_moving_ref`. An equal version with a new commit is never taken. See "Packages from git".
 2. The set of new versions is compared with the record. A set that failed or was refused is not tried again.
 3. A dry run of the whole set finds a refusal, such as data loss or a missing grant. Then nothing changes. A refusal of the set itself marks the set as refused. Do that upgrade with `ferrobase package upgrade`.
 4. The server records the set, then runs one upgrade operation with the actor `system`. The stored npm range of each package stays.
@@ -2129,7 +2129,7 @@ While another operation or a seed run has the server, the attempt tries again ev
 | The end of the upgrade is not known | `failed`, the code | failed | `{kind: "manual", code, preMigrationSet}` |
 | The server stops during the attempt | `interrupted` at the next start | failed, when the server had recorded the set | `{kind: "manual", preMigrationSet}` |
 
-**The way back.** It is one downgrade of the whole set to the old versions, with no permission for data loss. It keeps the stored npm range. The server tries it one time. When `wayBack.kind` is `manual`, look at the server. To restore the data of before the upgrade, stop the server and restore the set `preMigrationSet` (see "Backup and restore of an operation"). `preMigrationSet` is `null` when the operation made no such set.
+**The way back.** It is one downgrade of the whole set to the old versions, with no permission for data loss. It keeps the stored npm range. For a git package, the way back is a downgrade to the installed commit SHA (`<name>@<sha>`), and the stored `semver:` committish stays. The server tries it one time. When `wayBack.kind` is `manual`, look at the server. To restore the data of before the upgrade, stop the server and restore the set `preMigrationSet` (see "Backup and restore of an operation"). `preMigrationSet` is `null` when the operation made no such set.
 
 **The record of sets.** The server keeps one row for each window and for each set of new versions. A set that failed or was refused is not tried again while its row is there. A newer version of one package makes a new set. The server keeps the newest 1,000 rows of windows and of sets that are done, and keeps the other rows for 365 days.
 
@@ -2198,7 +2198,9 @@ The settings of the registries replace the lines of an `.npmrc`. Ferrobase does 
 | `packages.npmScopes` | One item for each scope, `@<scope>=<registry URL>`. A scope that is given twice is `invalid_config` | `@scope:registry=` |
 | `packages.npmToken` | A secret: the token of the default registry | `//host/:_authToken=` of the default registry |
 | `packages.npmTokens` | A secret: one item for each host, `<host>[:<port>]=<token>` | `//host/:_authToken=` |
-| `packages.maxUnpackedMb` | The most megabytes of one unpacked tarball (1 to 4096, default 256) | none |
+| `packages.maxUnpackedMb` | The most megabytes of one unpacked tarball or git archive (1 to 4096, default 256) | none |
+| `packages.gitTokens` | A secret: one item for each forge host, `<host>[:<port>]=<token>` (see "Packages from git") | none |
+| `packages.gitHosts` | One item for each git host that is not built in, `<host>[:<port>]=<kind>` (see "Packages from git") | none |
 
 An example: the scope `@acme` comes from a private registry, and each other package comes from public npm.
 
@@ -2233,7 +2235,8 @@ The registry of a package is the registry of its scope when the scope has one, e
 The server reads the dependencies of an npm package with a named subset of the rules of npm. Each item here is on purpose.
 
 - A dependency is a range of npm, a dist-tag, or an alias `npm:<name>[@<range or tag>]` (the key of the entry is the directory name, the target is fetched). An alias of an alias is `npm_spec_unsupported`.
-- `workspace:`, `file:`, `link:`, `git+...`, `git://`, `github:`, `user/repo`, `http(s)://` tarballs, `catalog:` and `jsr:` are `npm_spec_unsupported`. A package that uses one cannot be installed until its author publishes a range.
+- `workspace:`, `file:`, `link:`, `http(s)://` tarballs, `catalog:` and `jsr:` are `npm_spec_unsupported`. A package that uses one cannot be installed until its author publishes a range.
+- A git dependency is read as in "Packages from git".
 - `devDependencies` are never read. `engines` is ignored.
 - An `optionalDependencies` entry that does not resolve, does not fetch, or does not fit the platform (`os`, `cpu`, `libc` of the server) is skipped with the warning `npm_optional_skipped`. A required dependency that does not fit the platform is `npm_platform`.
 - `bundleDependencies` are not resolved: their files come in the tarball.
@@ -2290,7 +2293,7 @@ A package from npm builds like a local one: its server code, its schema and its 
 | Code | Meaning |
 |---|---|
 | `npm_name`, `npm_version`, `npm_range`, `npm_spec` | A name, a version, a range or a spec that does not parse |
-| `npm_spec_unsupported` | A dependency of a form that the subset does not read (git, file, workspace, URL, alias of an alias) |
+| `npm_spec_unsupported` | A dependency of a form that the subset does not read (file, workspace, URL, alias of an alias) |
 | `npm_registry_not_tls`, `npm_tarball_url` | A registry URL or a tarball URL that is not allowed |
 | `npm_not_found`, `npm_no_version`, `npm_auth`, `npm_fetch_failed`, `npm_too_large`, `npm_metadata` | The registry has no such package or version, refuses the token, fails, sends too much, or sends metadata that is not valid |
 | `npm_integrity_missing`, `npm_integrity_mismatch` | No `sha512` value, or bytes that do not match it |
@@ -2303,7 +2306,195 @@ A package from npm builds like a local one: its server code, its schema and its 
 | `package_list` | `ferrobase.packages` is not a list of names |
 | `no_solution`, `peer_missing`, `package_name_taken`, `package_name_reserved_by_binary` | The solve fails |
 
-The warnings are `npm_overrides_ignored`, `npm_install_script_skipped`, `npm_peer_range_unmet`, `npm_peer_unmet`, `npm_duplicate_of_app`, `npm_optional_skipped`, `npm_deprecated` and `npm_name_changed`. A plan shows them in `npm.warnings`. The key `npm` of the plan JSON is `null` with no npm work, else `{packages, added, removed, warnings}`; each package has its npm name, version, integrity, range and reason (`asked`, or `peer of <name>`), each list is sorted, and no `resolved` URL is in it.
+The warnings are `npm_overrides_ignored`, `npm_install_script_skipped`, `npm_peer_range_unmet`, `npm_peer_unmet`, `npm_duplicate_of_app`, `npm_optional_skipped`, `npm_deprecated` and `npm_name_changed`. A plan shows them in `npm.warnings`. The key `npm` of the plan JSON is `null` with no npm work, else `{packages, added, removed, gitFetches, warnings}`; each package has its npm name, version, integrity, range, reason (`asked`, or `peer of <name>`) and `git` (see "Packages from git"), each list is sorted, and no `resolved` URL is in it.
+
+## Packages from git
+
+An operator can install a Ferrobase package from a git repo, and an npm package can have a dependency from git. The server reads the refs of the repo and one archive of the commit from the forge, in Rust. It needs no `git` program and no SSH. All the rules of "Packages from npm" apply, unless this part gives a different rule.
+
+### The forms
+
+```bash
+ferrobase package install github:acme/crm --data /var/lib/ferrobase
+ferrobase package install github:acme/crm#v1.4.0 --data /var/lib/ferrobase
+ferrobase package install 'gitlab:acme/tools/crm#semver:^1.4' --data /var/lib/ferrobase
+ferrobase package install 'bitbucket:acme/crm#main::path:packages/crm' --data /var/lib/ferrobase
+ferrobase package install 'git+https://git.acme.example/acme/crm.git#refs/tags/v1.4.0' --data /var/lib/ferrobase
+```
+
+The last example needs an item of `packages.gitHosts` for `git.acme.example` (see "Hosts and kinds").
+
+These forms are accepted:
+
+| Form | Where |
+|---|---|
+| `github:<owner>/<repo>[#<committish>]` | the command line and `package.json` |
+| `gitlab:<group>[/<subgroup>...]/<repo>[#<committish>]` | the command line and `package.json` |
+| `bitbucket:<owner>/<repo>[#<committish>]` | the command line and `package.json` |
+| `git+https://<host>[:<port>]/<path>[.git][#<committish>]` | the command line and `package.json` |
+| `git+http://<host>[:<port>]/<path>[#<committish>]` | only for a loopback host of `packages.gitHosts` (tests) |
+| `<owner>/<repo>[#<committish>]` | only in `package.json`; it is `github:` |
+
+- **The committish** is one or more attributes, split by `::`, in the syntax of npm. An attribute is a ref (a branch, a tag, or a full `refs/...` name), a commit SHA of 40 lower-case hex digits, `semver:<npm range>`, or `path:<subdir>`. Give at most one of a ref, a SHA and `semver:`. With none, the server uses the default branch of the repo.
+- **A ref** has the characters `A-Z`, `a-z`, `0-9`, `.`, `_`, `/` and `-`, and has 1 to 255 bytes. It cannot have `..` or `//`, start with `/` or `-`, or end with `.lock`. A branch and a tag of one name is `git_ref_ambiguous`: write `refs/heads/<name>` or `refs/tags/<name>`. `refs/pull/`, `refs/pull-requests/`, `refs/merge-requests/` and `refs/remotes/` are `git_spec_unsupported`, because they hold commits of other people.
+- **A short SHA** is `git_spec`. A repo with SHA-256 commits is not supported. A SHA that is not the tip of an advertised ref gets the warning `git_sha_unadvertised` (a forge can serve a commit of a fork under the URL of its parent).
+- **Owner, repo and group** parts have the characters `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`, and have 1 to 100 bytes. A part cannot be `.` or `..`. A GitLab path has at most 20 group parts. A percent escape in a `git+https` path is `git_spec`.
+- **A `git+https` URL** with a user name or a password is `git_url_credentials`. A token in a spec would go into the source, the plan and the backups. A URL with a query is `git_spec`.
+- **Forms that are refused** with `git_spec_unsupported`: `git+ssh://`, `ssh://`, `git@<host>:`, `git://`, `git+file:`, `gist:`, `git+http://` to a host that is not a loopback host of `packages.gitHosts`, and a `::` attribute that is not `semver:` or `path:`. A plain `https://` URL is a tarball URL, and stays `npm_spec_unsupported`.
+
+**The command line needs a prefix.** On the command line, `acme/crm` is a local directory, not a GitHub repo. Write `github:acme/crm`. This rule prevents a typo of a local path from becoming a fetch of the repo of a stranger. In a `package.json`, there are no local paths, so `acme/crm` there is GitHub, as in npm.
+
+**The order of the parse** of a spec on the command line is: `npm:`, then the git prefixes (`github:`, `gitlab:`, `bitbucket:`, `git+`, and the refused `git:`, `ssh:` and `git@`), then `@`, then a path, then a name. A local directory whose name starts with `github:` is written `./github:...`.
+
+### Hosts and kinds
+
+The built-in hosts are `github.com`, `gitlab.com` and `bitbucket.org`. They need TLS and have no explicit port: a port is `git_host_unknown`. Each other host needs an item of `packages.gitHosts` that names its kind: `github-enterprise`, `gitlab` or `gitea` (Gitea and Forgejo). A host that is not built in and has no item is `git_host_unknown`, before the server sends a request. The server uses `https` for each host, and `http` only for a loopback host of `packages.gitHosts`.
+
+The server reads the refs with `GET <repo>.git/info/refs?service=git-upload-pack`. It reads the tree as one gzip tar from the archive endpoint of the forge, by commit SHA only. A ref name never goes into a URL. A host with no archive endpoint (a plain `git http-backend`) cannot be used.
+
+### Pinning and the lock
+
+- **A spec resolves to a commit SHA when the server makes the plan.** The plan, the lock and `_packages.source` hold the SHA. A branch is its head now. A tag is the commit of the tag (an annotated tag is peeled). `semver:<range>` reads the tags `v<version>` and `<version>`. It picks the highest version that the range accepts, with the pre-release rule of npm. When no tag fits, the error is `git_no_version`.
+- **The version** of a git package is the `version` of its `package.json`. It is a plain npm version, with no build part.
+- **The lock row** of a git package has the `git` column: `<host>[:<port>]/<owner>/<repo>#<sha>[::path:<subdir>]`. For GitHub and Bitbucket, owner and repo are in lower case, so `github:Acme/CRM` and `git+https://github.com/acme/crm.git` are one repo. A registry row has an empty `git` value. The key of a row is `(name, version, git)`, so two commits of one version are two rows. The `resolved` value of a git row is `git+https://<git value>`. It holds no token and no signed URL, and it is never printed. Each fetch makes the archive URL and the token again from the settings in force at that time.
+- **An edge to a git row** stores the spec text: `{"range": "github:acme/lib#main", "to": "1.2.0", "git": "<git value>"}`. A registry edge has no `git` field.
+- **Reuse.** A git edge reuses a lock row when the repo, the subdirectory and the spec text are the same. So a dependency on a branch stays on its locked commit, as in `package-lock.json`. A range edge never resolves to a git row, and a git edge never resolves to a registry row. A peer edge and a framework pin never take a git row. A git spec in `peerDependencies` is `git_spec_unsupported`.
+- **The module directory** of a git row is `modules/<name>@<version>-git-<16 hex>/`. The 16 hex digits are the start of the SHA-512 of the `git` value. So it is never the directory of a registry row or of another git row.
+- **The `sources/` link** of a git package is `sources/<package>/<version>-git-<16 hex>`. The 16 hex digits are the start of the SHA-512 of `<sha>[::path:<subdir>]`. So two commits of one version have two links, and a dry run or a plan never moves the live link.
+- **The source JSON** of an operator git package is `{"git": "<spec with no committish>", "ref": "<the selector>", "path": "<subdir>", "sha": "<40 hex>", "integrity": "ftree-sha512-...", "trusted": true}`. `ref` is the selector alone (a branch, a tag, a SHA or `semver:<range>`), or `null` for the default branch. `path` is `null` for the root of the repo. `trusted` is the record of the consent of the operator (see "What the server protects").
+- **The plan JSON.** Each entry of `npm.packages` has `git`: `null` for a registry package, else `{spec, sha}`, with `fromSha` for an upgrade or a downgrade. An upgrade to another commit of the installed version has `sameVersion: true`. `npm.gitFetches` lists each git fetch of the resolve as `{name, repo, sha, token}`; `token` is `true` when the fetch may use a token.
+
+### Integrity
+
+The forges do not keep the bytes of an archive stable (a forge can change its gzip). So the integrity value of a git package is a SHA-512 of the unpacked tree, not of the archive: `ftree-sha512-<base64>`. The input is `ferrobase-tree-v1` and a newline, then for each file `f\0<path>\0<length>\0<SHA-512 of the content, 128 lower-case hex>`, and for each link `l\0<path>\0<target>\0`, sorted by the bytes of the path. The paths are relative to the `path:` directory, in UTF-8. Directories and modes are not in it.
+
+- **Trust on first use.** The first plan takes the value from the archive that it reads, as `npm install` of a git dependency does. The apply must give the same value. Each later fetch (a start after a restore, `package fetch`) must also give it. The server compares in constant time. A different value is `git_integrity_mismatch`, and nothing is written. The server computes the value from the bytes as it writes them, before it moves the tree into the store.
+- **The store** keeps git trees in `store/ftree-sha512/<aa>/<bb>/<hex>/`, apart from the tarballs. A tree value can never name a tarball entry.
+- **The binding to the commit.** The archive must have one top directory. An entry outside it is `tarball_entry`. `git archive` writes the commit SHA in the pax global header (`comment=<sha>`). For GitHub, GitHub Enterprise, GitLab and Gitea, this header is required: a missing or a different SHA is `git_archive_mismatch`. For Bitbucket, the server checks the header when it is there. The data of the pax global header has a limit of 64 KiB (`tarball_too_large`).
+
+### Build: no script runs
+
+npm runs `prepare` for a git dependency. Ferrobase runs no script, as for npm.
+
+- A `package.json` with `prepare`, `prepack` or an install script gets the warning `git_prepare_skipped`.
+- A package whose `main`, `module`, `browser` (the text form) or a literal `exports` target names a file that the tree does not have is refused with `git_build_needed`. The text names the field and the path. Then ask the author for a committed build or a published version. The check does not read `*` patterns.
+- A tree with `.gitmodules` gets the warning `git_submodules_skipped`: an archive has no files of a submodule. A file that starts with `version https://git-lfs.github.com/spec/v1` gets the warning `git_lfs_pointer`: the archive has the pointer, not the object.
+- **Bundled names.** A name of `bundleDependencies` stays bundled only when the tree has `node_modules/<name>/package.json`. Else the server resolves it as a usual dependency.
+- The native-addon check of the build (`server_native_addon`) applies.
+
+### Monorepos: `path:`
+
+`::path:<subdir>` installs the package in a subdirectory of the repo. The subdirectory has at most 1024 bytes and 64 parts. Each part has the characters `A-Z`, `a-z`, `0-9`, `.`, `_`, `@`, `+` and `-`, and cannot be empty, `.` or `..`. The directory must hold a `package.json`, else the error is `git_path`. Only the entries below it are written, but each entry of the archive counts in the limit of entries. A link that leaves the directory is refused.
+
+A `workspace:` spec in that `package.json` stays `npm_spec_unsupported`. So most pnpm and Yarn monorepos cannot be installed until their author publishes ranges.
+
+### Names
+
+- The tree must have a `package.json` with a valid npm `name` and a semver `version`, else the error is `git_package_json`. With no `path:`, the `package.json` must be at the root of the tree.
+- On the command line, the npm name is that `name`. The package name comes from `manifest.ts`, as for npm.
+- In a dependency, the key must be the `name` of the `package.json`, else the error is `git_name_mismatch`. npm lets the key win. Ferrobase refuses it, so the path of a module is always the name of the package.
+- A git dependency that is a Ferrobase package is `npm_dependency_is_package`, as for npm.
+- A second install of a package that is installed (by git or by npm) is `package_installed`. Upgrade or downgrade it instead.
+
+### `peerSources` from git
+
+A value of `peerSources` can be a git spec in a form of the command line (a prefix is necessary): `peerSources: { calendar: 'github:acme/ferrobase-calendar#semver:^2' }`.
+
+### Upgrade and downgrade
+
+- **`package upgrade <name>`** resolves the stored committish again. A branch or the default branch moves to its head now. `semver:` moves to the highest tag in the range. A tag moves to the commit of the tag now; when the tag moved, the plan has the warning `git_tag_moved` with the old and the new SHA. A package that is pinned to a SHA is `not_an_upgrade`.
+- The new version must be equal to or higher than the installed version, else the error is `not_an_upgrade` (use `downgrade`). The installed commit again is `not_an_upgrade`. An equal version with another commit is allowed, and the plan has `sameVersion: true`: the migration files can be different.
+- An upgrade to a commit whose `package.json` has another `name` is `git_name_mismatch`, and nothing changes.
+- **`package upgrade <name>@<committish>`** moves to that committish and stores it.
+- **`package downgrade <name>@<committish>`** needs a SHA or a tag, else the error is `git_spec`. It stores the SHA, as `=<version>` for npm, so a later `upgrade <name>` is `not_an_upgrade`.
+- **Git dependencies** below the root keep their locked commit, unless the spec text of their dependant changed.
+- **Automatic upgrades** (`upgrades.auto`) move a git package only when its stored committish is `semver:`. The rules of npm apply: the same major version, and no pre-release. A branch is left out with `leftOut.reason` `git_moving_ref`, because a move of a branch runs code that no one reviewed. The default branch and each ref that is not a full `refs/tags/<tag>` name are also left out with `git_moving_ref`. The stored text cannot tell such a ref from a branch. A tag (`refs/tags/<tag>`) or a SHA has no new version. An equal version with a new commit is never taken. The way back of a failed set is a downgrade to the installed SHA. To follow a branch, run `package upgrade` by hand.
+- An upgrade keeps the trust of the installed source (see below). It never makes an untrusted source trusted.
+
+### The settings
+
+| Key | What it is | Environment |
+|---|---|---|
+| `packages.gitTokens` | A secret: one item for each forge host, `<host>[:<port>]=<token>` | `FERROBASE_PACKAGES_GIT_TOKENS` (items split on `,`) |
+| `packages.gitHosts` | One item for each host that is not built in, `<host>[:<port>]=<kind>`. The kind is `github-enterprise`, `gitlab` or `gitea`. A host that is given twice, a built-in host, or another kind is `invalid_config` | `FERROBASE_PACKAGES_GIT_HOSTS` (items split on `,`) |
+
+```toml
+# <data>/ferrobase.toml
+[packages]
+gitHosts = ["git.acme.example=gitea"]
+```
+
+```bash
+printf '%s\n' 'git.acme.example=s3cret-token' | ferrobase config secret set packages.gitTokens --value-stdin --data /var/lib/ferrobase
+ferrobase config secret remove packages.gitTokens git.acme.example --data /var/lib/ferrobase
+```
+
+These commands work as for `packages.npmTokens`. The operator settings route cannot write `packages.gitTokens` or `packages.gitHosts`, as for `packages.npm*`. A token is never in a log line, a plan, an error, `GET packages` or a backup set: a backup holds the tokens as it holds `packages.npmTokens`.
+
+### What the server protects
+
+The protections of npm apply to git, with these rules:
+
+- **TLS only.** A `git+https` spec needs TLS. `git+http` is allowed only for a loopback host of `packages.gitHosts`. A redirect to `http` that is not such a host is `git_not_tls`.
+- **A token goes only to the origins of its forge.** The items of `packages.gitTokens` are keyed by forge host. The token goes to that host only. The one exception is the pair `github.com` and `api.github.com` (the API of GitHub), in one direction: the token of `github.com` also goes to `api.github.com`. A redirect is followed by hand (at most 5 hops). Each hop gets its token again from its own URL. A hop to another origin (a download host, a storage URL, the origin of another forge) carries no token.
+- **No request to a private address.** The `EgressGuard` of npm applies. The hosts of `packages.gitHosts` are open, because the operator configured them. Only these exact origins (scheme, host and port) use the open client. The built-in forges are public.
+- **Who gets a token (the consent of the operator).** A git spec of the command of the operator, and a git edge below an operator git package, are trusted: they can use a token and a private origin of `packages.gitHosts`. A git edge below a registry package is untrusted. An example is a public npm package that names `github:victim/private` or an internal host. An untrusted fetch gets no token. It cannot use a host of `packages.gitHosts`, also when `fetch.allowCidr` covers its address. The error is then `git_auth` or `git_host_unknown`. The cost: a public npm package with a private git dependency cannot be installed.
+- **Trust is a fixed point of the lock graph.** A git row is trusted when a trusted edge of the resolve reaches it. The order of the edges does not change the result. When an untrusted edge reaches a locked row that was fetched with a token, and no trusted edge reaches it, the server fetches the row again with no token. When that fetch fails, the error is `git_auth`.
+- **An untrusted root stays untrusted.** A git package that the solver installs through the `peerSources` of an untrusted chain is recorded with `trusted: false` in its source JSON. An upgrade, `package fetch` and each start fetch it untrusted. Such a package becomes trusted only when the operator uninstalls it and then installs it again by its spec. An upgrade names the package, not its source, so it is no consent. When a trusted package names an untrusted root, the fetch of that root is trusted, and the stored `trusted` value stays `false`.
+- **Limits.** An archive stops at `packages.maxUnpackedMb` compressed (`git_too_large`) and unpacked (`tarball_too_large`). An archive has at most 100 000 entries, also the entries outside `path:` (`tarball_too_large`). A refs answer stops at 16 MiB and 200 000 refs, and a ref name has at most 255 bytes (`git_refs`). A request has 30 s to connect and 300 s to end. At most 4 refs requests of one forge client run at one time. The archives share the 2 tarball permits of npm. One resolve reads at most 64 repos (`git_too_many`), and its git work has 600 s (`git_too_large`, "the git fetches took longer than 600 s"). Git rows count in the budgets of npm (2 000 names, 10 000 rows).
+- **The refs answer** must have the content type `application/x-git-upload-pack-advertisement`. A bad pkt-line length, a SHA that is not lower-case hex, two SHAs for one ref, a peeled line with no tag, two `symref=HEAD` values, or a `symref` to a ref that is not listed, is `git_refs`. An error never shows an advertised ref name.
+- **The hostile-tarball rules** of npm apply to the archive.
+- **An error names only the forge host and the repo.** A signed redirect URL (such as a `?token=` URL of a download host) is never stored, logged or put in an error.
+
+### Durability
+
+A package from git needs its commit on the forge after the install. A start after a restore, or `ferrobase package fetch` on a new machine, fetches each git tree again by its locked SHA. It never fetches the head of a branch. The forge can lose the commit: a force-push followed by garbage collection, a deleted repo, or a revoked token. Then the start stops with `package_store_missing` and writes nothing.
+
+- Run `ferrobase package fetch` on a new machine before the first start.
+- Keep the tags and the commits of each installed version on the forge.
+
+### Known limits
+
+- **Trust on first use.** The integrity value proves that the files are the files of the first install. It does not prove that they are the files of the commit: that needs the git objects. The binding to the commit is only the pax `comment` header and TLS to the forge.
+- **`export-subst`.** A repo whose `.gitattributes` has `export-subst` with a format that depends on the time (such as `%ar`) gives a different tree at each fetch. Such a repo installs, but a later fetch of it is `git_integrity_mismatch`.
+- **`workspace:` in monorepos** is `npm_spec_unsupported` (see "Monorepos: `path:`").
+- **A force-push with garbage collection** can remove a locked commit. Then a start after a restore stops with `package_store_missing` (see "Durability").
+- **Submodules** are not in an archive (`git_submodules_skipped`).
+- **Git LFS** files are pointers in an archive, not the objects (`git_lfs_pointer`).
+- **SSH** and the `git` protocol are not supported. A host with no archive endpoint cannot be used.
+
+### Codes
+
+| Code | Meaning |
+|---|---|
+| `git_spec` | A git spec that does not parse: a short SHA, a bad ref, a bad part, a percent escape, a query, two selectors |
+| `git_spec_unsupported` | A form that is refused (SSH, `git://`, `gist:`, `git+file:`, `git+http` to a host that is not a loopback host of `packages.gitHosts`, a ref of other people, another `::` attribute), or a git spec in `peerDependencies` |
+| `git_url_credentials` | A `git+https` URL, or a redirect, with a user name or a password |
+| `git_host_unknown` | A host that is not built in and has no item of `packages.gitHosts`, a port on a built-in host, or a host of `packages.gitHosts` for an untrusted fetch |
+| `git_not_tls` | A redirect to `http` that is not a loopback host of `packages.gitHosts` |
+| `git_refs` | The refs answer is not valid, or is too large |
+| `git_ref_not_found` | The repo has no such branch or tag, or has no default branch |
+| `git_ref_ambiguous` | A branch and a tag of one name |
+| `git_no_version` | No tag fits the `semver:` range |
+| `git_auth` | The forge refuses the token, or an untrusted fetch needs a token |
+| `git_not_found` | The forge has no such repo or commit |
+| `git_fetch_failed` | The forge fails or does not answer |
+| `git_too_large` | An archive is larger than `packages.maxUnpackedMb`, or the git work of a resolve took more than 600 s |
+| `git_too_many` | One resolve reads more than 64 repos |
+| `git_archive_mismatch` | The pax header of the archive has no SHA, or another SHA |
+| `git_integrity_mismatch` | A later fetch gives another tree value |
+| `git_package_json` | The tree has no valid `package.json` |
+| `git_name_mismatch` | The key of a dependency, or the `package.json` of an upgrade, has another npm name |
+| `git_path` | The `path:` directory has no `package.json` |
+| `git_build_needed` | A field of `package.json` names a file that the tree does not have |
+| `tarball_entry`, `tarball_too_large`, `tarball_format` | The archive fails a check of the unpack |
+| `not_an_upgrade` | An upgrade to the installed commit, to a lower version, or of a package pinned to a SHA |
+| `npm_peer_conflict` | Two commits for one peer |
+| `npm_dependency_is_package` | A git dependency that is a Ferrobase package |
+| `package_store_missing` | A start or a fetch cannot get a locked tree from the forge |
+| `operations_need_serve` | `ferrobase dev` and `test-server` run no git operation |
+
+The warnings are `git_prepare_skipped`, `git_submodules_skipped`, `git_lfs_pointer`, `git_sha_unadvertised` and `git_tag_moved`. A plan shows them in `npm.warnings`. `git_moving_ref` is the `leftOut.reason` of an automatic upgrade.
 
 ## Seed data
 

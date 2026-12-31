@@ -24,12 +24,12 @@ use ferrobase_packages::npm::{
 };
 use serde_json::{Value, json};
 
-const CRM: &str = "1111111111111111111111111111111111111111";
+pub(crate) const CRM: &str = "1111111111111111111111111111111111111111";
 const NEEDS_BUILD: &str = "2222222222222222222222222222222222222222";
 const LIB: &str = "3333333333333333333333333333333333333333";
 const MONO: &str = "4444444444444444444444444444444444444444";
 /// `@acme/crm@1.1.0` (on `nanoid` too); `main` moves to it in the upgrade tests.
-const NEXT: &str = "5555555555555555555555555555555555555555";
+pub(crate) const NEXT: &str = "5555555555555555555555555555555555555555";
 /// `@acme/crm@1.0.0` again, with another server route.
 const SAME: &str = "6666666666666666666666666666666666666666";
 /// A `package.json` of another npm name.

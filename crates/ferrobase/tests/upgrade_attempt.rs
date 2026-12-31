@@ -11,7 +11,8 @@ use std::time::Duration;
 use ferrobase::operator_http::RunBoard;
 use ferrobase::upgrade_settings::ResultJob;
 use ferrobase::upgrades::attempt::{
-    AttemptContext, AttemptEnd, BUSY_RETRY_MS, BoxFuture, Candidate, OpEnd, OpsError, UpgradeOps, attempt, in_major, mark_at_start,
+    AttemptContext, AttemptEnd, BUSY_RETRY_MS, BoxFuture, Candidate, GitCandidate, OpEnd, OpsError, UpgradeOps, attempt, in_major,
+    mark_at_start,
 };
 use ferrobase_auth::test_support::TestAuth;
 use ferrobase_data::Clock;
@@ -64,11 +65,18 @@ impl FakeOps {
         {
             let mut script = ops.script();
             for (name, from, to) in moves {
-                script.installed.push(Candidate { name: (*name).to_string(), version: (*from).to_string() });
+                script.installed.push(Candidate { name: (*name).to_string(), version: (*from).to_string(), git: None });
                 script.dry_upgrade.entry((*name).to_string()).or_default().push_back(Ok(Some((*to).to_string())));
             }
         }
         ops
+    }
+
+    /// The package `name` at `from` from git, of the kind `git`, with the new version `to`.
+    fn git_package(&self, name: &str, from: &str, git: GitCandidate, to: &str) {
+        let mut script = self.script();
+        script.installed.push(Candidate { name: name.to_string(), version: from.to_string(), git: Some(git) });
+        script.dry_upgrade.entry(name.to_string()).or_default().push_back(Ok(Some(to.to_string())));
     }
 }
 
@@ -689,6 +697,57 @@ async fn a_job_of_a_package_that_is_not_installed_is_not_enqueued() {
     assert_eq!(warns.len(), 1, "{:?}", captured.events);
     assert_eq!(warns[0].level, tracing::Level::WARN);
     assert!(scene.jobs().is_empty());
+}
+
+const SHA: &str = "1111111111111111111111111111111111111111";
+
+fn git(semver: bool, moving: bool) -> GitCandidate {
+    GitCandidate { semver, moving, sha: SHA.to_string() }
+}
+
+/// U3: a package from git on a branch is left out with `git_moving_ref`; one on a tag or a commit has no new version. No
+/// dry run asks for either.
+#[tokio::test]
+async fn a_branch_package_is_left_out() {
+    let scene = scene().await;
+    let ops = FakeOps::upgrades(ONE);
+    ops.git_package("branch", "1.0.0", git(false, true), "1.1.0");
+    ops.git_package("pinned", "1.0.0", git(false, false), "1.1.0");
+    let outcome = scene.run(&ops).await;
+    assert_eq!(state(&outcome), (RunState::Done, None));
+    assert_eq!(result(&outcome)["packages"], moved());
+    assert_eq!(result(&outcome)["leftOut"], json!([{"name": "branch", "from": "1.0.0", "reason": "git_moving_ref"}]));
+    assert_eq!((ops.count("dry_upgrade branch"), ops.count("dry_upgrade pinned")), (0, 0), "{:?}", ops.calls());
+    assert!(ops.calls().contains(&"dry_set crm@=1.1.0".to_string()), "{:?}", ops.calls());
+}
+
+/// R12: an equal version (of git: a new commit of the installed version) is never moved, of npm or of git.
+#[tokio::test]
+async fn an_equal_version_is_never_moved() {
+    let scene = scene().await;
+    let ops = FakeOps::upgrades(&[("crm", "1.0.0", "1.0.0")]);
+    ops.git_package("lib", "2.0.0", git(true, false), "2.0.0");
+    let outcome = scene.run(&ops).await;
+    assert_eq!(state(&outcome), (RunState::Done, None));
+    assert_eq!(result(&outcome), json!({"packages": [], "operation": null, "wayBack": null}));
+    assert_eq!((ops.count("dry_set"), ops.count("run_set")), (0, 0), "{:?}", ops.calls());
+}
+
+/// The way back of a move of a package from git is a downgrade to its installed commit; of npm to its installed version.
+#[tokio::test]
+async fn the_way_back_of_a_git_move_names_its_sha() {
+    let scene = scene().await;
+    let ops = FakeOps::default();
+    ops.git_package("crm", "1.0.0", git(true, false), "1.1.0");
+    swap_failed(&ops);
+    let outcome = scene.run(&ops).await;
+    assert_eq!(state(&outcome), (RunState::DoneWithErrors, Some("swap_failed")));
+    assert_eq!(result(&outcome)["packages"], moved());
+    assert_eq!(result(&outcome)["wayBack"], json!({"kind": "downgraded", "operation": "op-down"}));
+    let calls = ops.calls();
+    assert!(calls.contains(&"run_set crm@=1.1.0 expect crm=1.0.0".to_string()), "{calls:?}");
+    assert!(calls.contains(&format!("dry_downgrade crm@{SHA}")), "{calls:?}");
+    assert!(calls.contains(&format!("run_downgrade crm@{SHA}")), "{calls:?}");
 }
 
 #[test]

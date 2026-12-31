@@ -22,11 +22,12 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::common::npm_scene::{
-    Fixture, OldCrm, Serving, back_to_1_0_0, crm_version, database, get, registry_env, stored, strings, system_op,
+    Fixture, OldCrm, Serving, back_to_1_0_0, crm_version, database, get, registry, registry_env, stored, strings, system_op,
 };
 use crate::common::operator_scene::patch;
 use crate::common::{auth_json, exit_output, ferrobase, token_for};
 use crate::dev_server::{dev_command, dev_copy, start_dev_command};
+use crate::git_ops::{CRM, NEXT, crm_spec, env_of, forge};
 use crate::remote_support::request;
 
 const HOUR: i64 = 60 * 60 * 1000;
@@ -243,6 +244,27 @@ async fn an_automatic_upgrade_keeps_the_stored_range() {
     let rows = crm.op_rows();
     let last = rows.last().unwrap();
     assert_eq!((last[1].as_str(), last[2].as_str()), ("upgrade", "system"), "{rows:?}");
+}
+
+/// U3: a package from git whose stored ref is `semver:^1` moves to the highest tag in its range, and keeps the ref.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_semver_git_package_upgrades_in_its_window() {
+    let (registry, forge) = (registry().await, forge().await);
+    forge.set_ref("refs/tags/v1.0.0", CRM);
+    let fixture = Arc::new(Fixture::new());
+    let serving = fixture.serve(&env_of(&registry, &forge));
+    let data = fixture.data().to_path_buf();
+    let token = ferrobase_log::spawn_blocking(move || token_for(&data, "ann")).await.unwrap();
+    fixture.op_async(&["install", &crm_spec(&forge, "semver:^1")]).await.done();
+    forge.set_ref("refs/tags/v1.1.0", NEXT);
+    let crm = OldCrm { registry, fixture, serving, token };
+
+    let (_, run) = auto_upgrade(&crm, window_now(60)).await;
+    assert_eq!((run.state.as_str(), run.error.as_str()), ("done", ""), "{}", run.result);
+    assert_eq!(run.result["packages"], moved(), "{}", run.result);
+    let rows = strings(&database(crm.fixture.data()), "SELECT version, source FROM _packages WHERE name = 'crm'", []);
+    let source: Value = serde_json::from_str(&rows[0][1]).unwrap();
+    assert_eq!((rows[0][0].as_str(), &source["ref"], &source["sha"]), ("1.1.0", &json!("semver:^1"), &json!(NEXT)), "{source}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
