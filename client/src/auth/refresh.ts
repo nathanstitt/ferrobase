@@ -63,19 +63,45 @@ export interface CookieLock {
 /** The longest time that a sign-in on web waits for REFRESH_LOCK before it takes the lock from its holder (G175). */
 export const SIGN_IN_STEAL_MS = 2_000
 
-const isYield = (data: unknown) => typeof data === 'object' && data !== null && (data as { t?: unknown }).t === 'yield'
+/**
+ * The time now in ms on the clock that each page of the browser shares (`performance.timeOrigin + performance.now()`),
+ * or undefined on a platform with no such clock.
+ */
+function sharedNow(): number | undefined {
+    const clock = (globalThis as { performance?: { timeOrigin?: unknown; now?: unknown } }).performance
+    if (clock === undefined || typeof clock.timeOrigin !== 'number' || typeof clock.now !== 'function') return undefined
+    return clock.timeOrigin + (clock.now as () => number).call(clock)
+}
+
+/**
+ * The post time of a yield message: a number, `undefined` for a message with no time (from a platform with no shared
+ * clock), or null when `data` is not a yield.
+ */
+function yieldTime(data: unknown): number | undefined | null {
+    if (typeof data !== 'object' || data === null || (data as { t?: unknown }).t !== 'yield') return null
+    const at = (data as { at?: unknown }).at
+    if (at === undefined || typeof at === 'number') return at
+    return null
+}
 
 /**
  * The cookie lock of one `Auth`. On web it opens one BroadcastChannel of {@link YIELD_CHANNEL} for the life of the page
  * (as the `storage` listener: `Auth` has no dispose), when the platform has `BroadcastChannel`. `onWaiting` gets true
- * when a sign-in of this Auth starts to wait for the lock, and false when no sign-in of it waits any more.
+ * when a sign-in of this Auth did not get the lock in the turn of its request, and false when no sign-in of it waits
+ * any more.
  */
 export function cookieLock(options: { onWaiting: (waiting: boolean) => void }): CookieLock {
-    // The controllers of the yielding requests in flight of this Auth. Each request removes its own at its end.
-    const yielders = new Set<AbortController>()
-    const giveWay = () => {
-        for (const controller of [...yielders]) controller.abort()
+    // The controllers of the yielding requests in flight of this Auth, each with the time at which it started (see
+    // `sharedNow`). Each request removes its own at its end.
+    const yielders = new Map<AbortController, number | undefined>()
+    // Aborts each yielding request that started at or before `at`; with no `at`, each one. A yield that comes late does
+    // not abort a request that started after its post: that request came after the sign-in.
+    const giveWayUpTo = (at: number | undefined) => {
+        for (const [controller, started] of [...yielders]) {
+            if (at === undefined || started === undefined || started <= at) controller.abort()
+        }
     }
+    const giveWay = () => giveWayUpTo(undefined)
     // The sign-ins of this Auth that wait for the lock.
     let waiting = 0
     const changeWaiting = (step: 1 | -1) => {
@@ -86,7 +112,8 @@ export function cookieLock(options: { onWaiting: (waiting: boolean) => void }): 
     const channel = onWeb() && typeof BroadcastChannel === 'function' ? new BroadcastChannel(YIELD_CHANNEL) : null
     if (channel !== null) {
         channel.onmessage = (event: MessageEvent) => {
-            if (isYield(event.data)) giveWay()
+            const at = yieldTime(event.data)
+            if (at !== null) giveWayUpTo(at)
         }
         // Node: the channel must not keep the process alive. A browser has no `unref`.
         ;(channel as { unref?: () => void }).unref?.()
@@ -96,16 +123,29 @@ export function cookieLock(options: { onWaiting: (waiting: boolean) => void }): 
         async yielding(work, gaveWay) {
             const controller = new AbortController()
             if (!onWeb()) return work(controller.signal)
-            yielders.add(controller)
+            yielders.set(controller, sharedNow())
+            // `work` runs, and has not ended: a failure of the lock request then means that a sign-in took the lock.
+            let running = false
             try {
                 // The lock request gets no `signal`: Node's lock manager calls `throwIfAborted` on it, which an
                 // AbortSignal of React Native's polyfill does not have. A request that gave way while it waited leaves
                 // the queue at its grant instead, and sends nothing.
                 return await underLock(REFRESH_LOCK, {}, async () => {
                     if (controller.signal.aborted) throw gaveWay()
-                    return work(controller.signal)
+                    running = true
+                    try {
+                        return await work(controller.signal)
+                    } finally {
+                        running = false
+                    }
                 })
             } catch (error) {
+                // A sign-in took the lock from this request, which never got the yield (a frozen tab): it stops now, so
+                // that it sends nothing more outside the lock, and it gave way.
+                if (running) {
+                    controller.abort()
+                    throw gaveWay()
+                }
                 // The abort of the request on the network. An error answer of the server (a FerrobaseError) that came
                 // before the abort stays as it is.
                 if (controller.signal.aborted && !(error instanceof FerrobaseError)) throw gaveWay()
@@ -117,7 +157,8 @@ export function cookieLock(options: { onWaiting: (waiting: boolean) => void }): 
         async signIn(work) {
             if (!onWeb()) return work()
             giveWay()
-            channel?.postMessage({ t: 'yield' })
+            const at = sharedNow()
+            channel?.postMessage(at === undefined ? { t: 'yield' } : { t: 'yield', at })
             const locks = locksOf()
             if (locks === undefined) return work()
             return new Promise((resolve, reject) => {
@@ -125,11 +166,19 @@ export function cookieLock(options: { onWaiting: (waiting: boolean) => void }): 
                 // first one that is granted runs it, one time; the other one then ends at its grant and sends nothing.
                 let started = false
                 let timer: ReturnType<typeof setTimeout> | undefined
+                // The sign-in counts as waiting only when the grant did not come in the turn of the request: a free lock
+                // shows no wait.
+                let counted = false
+                const waits = setTimeout(() => {
+                    counted = true
+                    changeWaiting(1)
+                }, 0)
                 const start = () => {
                     if (started) return false
                     started = true
                     clearTimeout(timer)
-                    changeWaiting(-1)
+                    clearTimeout(waits)
+                    if (counted) changeWaiting(-1)
                     return true
                 }
                 // The lock stays held until `work` ends.
@@ -144,7 +193,6 @@ export function cookieLock(options: { onWaiting: (waiting: boolean) => void }): 
                 const failed = (error: unknown) => {
                     if (start()) reject(error)
                 }
-                changeWaiting(1)
                 // The request in the queue gets no `signal` (see `yielding`): after a steal it stays in the queue, and
                 // ends at its grant.
                 locks.request(REFRESH_LOCK, run).catch(failed)

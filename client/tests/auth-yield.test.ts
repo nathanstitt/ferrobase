@@ -224,6 +224,34 @@ describe('web: a sign-in gives way to no held request (G175)', () => {
         expect(await held).toBeInstanceOf(TypeError)
     })
 
+    it('a yield that comes late aborts no request that started after its post: that sign-out is sent and confirmed', async () => {
+        const plainStorage = memoryStorage()
+        // R4 of B waits until B has the yield: the yield comes while the request is in flight.
+        const release = deferred<void>()
+        const b = tab(
+            {
+                [SIGN_IN]: () => json(answer('A', 's1')),
+                [REFRESH]: () => json(answer('A', 's1')),
+                [SIGN_OUT]: () => release.promise.then(() => new Response(null, { status: 204 })),
+            },
+            plainStorage
+        )
+        await b.auth.signIn('a', 'pw')
+        b.fake.events.length = 0
+        const c = tab({ [SIGN_IN]: () => json(answer('A', 's2')) }, plainStorage)
+        // The probe is made after B: Node gives it the message after B.
+        const seenByB = nextYield()
+        const entering = c.auth.signIn('a', 'pw')
+        // The yield is posted; it comes to B in a later task. The sign-out starts before that.
+        const left = await b.auth.signOut()
+        await seenByB
+        release.resolve()
+        await entering
+        expect(await left.server).toEqual({ serverEnded: true, error: null })
+        expect(b.fake.sent()).toEqual([REFRESH, SIGN_OUT])
+        expect(c.auth.state).toBe('signedIn')
+    })
+
     it("a sign-out does not abort a sign-out: one behind another tab's held sign-out is sent and confirmed", async () => {
         const plainStorage = memoryStorage()
         const release = deferred<Response>()
@@ -475,6 +503,58 @@ describe('web: the steal and the wait state (G175)', () => {
         expect([a.auth.state, b.auth.state]).toEqual(['signedIn', 'signedIn'])
         expect([...a.fake.sent(), ...b.fake.sent()]).toEqual([SIGN_IN, SIGN_IN])
         expect(signIns.most()).toBe(1)
+    })
+
+    it('signInWaiting stays false when the lock is free', async () => {
+        const { auth } = tab({ [SIGN_IN]: () => json(answer('A', 's1')) }, memoryStorage())
+        const seen = waitingValues(auth)
+        await auth.signIn('a', 'pw')
+        await vi.advanceTimersByTimeAsync(SIGN_IN_STEAL_MS)
+        expect(auth.state).toBe('signedIn')
+        expect(seen).toEqual([])
+    })
+
+    // Review Focus 4: a tab of a real client that is frozen. It never gets the yield, and its fetch does not stop at the
+    // abort. Its lock is stolen; its answer comes after the new sign-in.
+    it.each([
+        ['the session answer of s1', () => json(answer('A', 's1'))],
+        ['a failure of the network', () => Promise.reject(new TypeError('fetch failed (the test lost it)'))],
+    ])('a client holder whose lock is stolen stops, and its late answer changes no tab: %s', async (_name, late) => {
+        const plainStorage = memoryStorage()
+        const Real = globalThis.BroadcastChannel
+        // The channel of A hears nothing, as a frozen page.
+        vi.stubGlobal(
+            'BroadcastChannel',
+            class {
+                onmessage: unknown = null
+                postMessage(): void {}
+                close(): void {}
+            }
+        )
+        const release = deferred<void>()
+        const lateAnswer = release.promise.then(late)
+        lateAnswer.catch(() => undefined)
+        const a = tab({ [SIGN_IN]: () => json(answer('A', 's1', Date.now() + 1000)), [REFRESH]: () => ({ deaf: lateAnswer }) }, plainStorage)
+        vi.stubGlobal('BroadcastChannel', Real)
+        await a.auth.signIn('a', 'pw')
+        const call = outcomeOf(a.auth.accessToken())
+        await a.fake.until(`sent ${REFRESH}`)
+        const c = tab({ [SIGN_IN]: () => json(answer('A', 's2')) }, plainStorage)
+        const entering = c.auth.signIn('a', 'pw')
+        await vi.advanceTimersByTimeAsync(SIGN_IN_STEAL_MS)
+        await entering
+        const error = await call
+        expect(error).toBeInstanceOf(TypeError)
+        expect(error).not.toBeInstanceOf(FerrobaseError)
+        release.resolve()
+        await lateAnswer.catch(() => undefined)
+        // Each step that a late answer could start (a second R3, the writes of `accept`) has its turn.
+        await vi.advanceTimersByTimeAsync(SIGN_IN_STEAL_MS)
+        expect(a.fake.count(REFRESH)).toBe(1)
+        expect([c.auth.state, c.auth.session?.id]).toEqual(['signedIn', 's2'])
+        expect([...c.storage.values.values()]).toEqual(['fb_rt_s2'])
+        // The holder stays signed in as the same user (limit A).
+        expect([a.auth.state, a.auth.user?.id]).toEqual(['signedIn', 'A'])
     })
 })
 
