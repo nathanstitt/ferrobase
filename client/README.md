@@ -200,7 +200,8 @@ This client speaks protocol 9. A server of protocol 8 refuses it, and a server o
 
 After a close or a failed attempt, the connection waits before the next one (`RECONNECT_DELAYS_MS`: 250 ms up to 10 s, each ±20 %). `connection.reconnectNow()` ends that wait and connects now. Call it from a "Try again" button.
 
-- One call ends both waits: the reconnect wait, and the refresh wait of an `Auth` (see "Renew now" above). `connection.reconnectNow()` does it through its token request, and `auth.renewNow()` calls `reconnectNow()` of the attached connection. A token function gets the reason `now`.
+- One call ends the reconnect wait, and the refresh wait of an `Auth` when the connection needs a new access token (see "Renew now" above). `connection.reconnectNow()` does it through its token request, and `auth.renewNow()` calls `reconnectNow()` of the attached connection. A token function gets the reason `now`. When the access token is still valid, the connection uses it, and the refresh wait stays.
+- An `Auth` has one attached connection: the last one that it was given. With more than one connection, call `reconnectNow()` of each. `auth.renewNow()` ends the wait of the attached one only.
 - It does nothing while the socket is open or connecting, after `close()` or `signOut()`, after a close 4005 (`stale`), and after each other stop for good.
 - Within `RECONNECT_NOW_GAP_MS` (1 s) of the start of the last attempt, it connects at the end of that time, or at the time of the back-off when that is sooner. So a loop of calls makes at most one attempt in each second.
 - The count of failed attempts stays: when this one fails too, the next wait is the longer one.
