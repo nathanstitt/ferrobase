@@ -547,26 +547,55 @@ describe('a refresh that loses an answer (G114)', () => {
     }
 
     /** A client that was not started, with no access token, whose stored refresh token another process superseded. */
-    async function supersededClient(): Promise<{ auth: Auth; proxy: RefreshProxy; newer: string }> {
+    async function supersededClient(): Promise<{ auth: Auth; paths: string[]; newer: string }> {
         const { storage, plainStorage, proxy } = await client()
         const [, token] = stored(storage)
         const newer = (await otherProcess({ refreshToken: token })).refreshToken!
-        const auth = createAuth({ url: server.url, storage, plainStorage, fetch: proxy.fetch })
-        return { auth, proxy, newer }
+        const recorded = recordPaths(proxy.fetch)
+        const auth = createAuth({ url: server.url, storage, plainStorage, fetch: recorded.fetch })
+        return { auth, paths: recorded.paths, newer }
     }
 
-    it('a sign-out with a superseded stored token and no access token ends the session on the server', async () => {
-        const { auth, newer } = await supersededClient()
-        expect(await (await auth.signOut()).server).toEqual({ serverEnded: true, error: null })
-        expect(await refreshAnswer({ refreshToken: newer })).toEqual([401, 'invalid_refresh'])
+    /** A `fetch` that records the path of each request, in order, and then sends it with `fetcher`. */
+    function recordPaths(fetcher: typeof fetch): { fetch: typeof fetch; paths: string[] } {
+        const paths: string[] = []
+        const recording = ((input: string | URL | Request, init?: RequestInit) => {
+            paths.push(new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url).pathname)
+            return fetcher(input, init)
+        }) as typeof fetch
+        return { fetch: recording, paths }
+    }
+
+    const SIGN_OUT = '/api/auth/sign-out'
+
+    it('a sign-out of a process that wrote no refresh token sends no R4 after refresh_superseded, and reports it', async () => {
+        // Not started: the stored token is of another process, which can be of another user.
+        const { auth, paths, newer } = await supersededClient()
+        const outcome = await (await auth.signOut()).server
+        expect([outcome.serverEnded, outcome.error?.code]).toEqual([false, 'refresh_superseded'])
+        expect(paths).toEqual([REFRESH])
+        expect((await refreshAnswer({ refreshToken: newer }))[0]).toBe(200)
     })
 
-    it('signOutAll with a superseded stored token ends this session and reports refresh_superseded', async () => {
-        const { auth, newer } = await supersededClient()
+    it('signOutAll after refresh_superseded ends this session with its own token, and not the session of a stored token of another user', async () => {
+        await server.createUser('bob')
+        const bobStorage = memoryStorage()
+        await createAuth({ url: server.url, storage: bobStorage, plainStorage: memoryStorage() }).signIn('bob@example.test', PASSWORD)
+        const [, bobToken] = stored(bobStorage)
+        const bobNewer = (await otherProcess({ refreshToken: bobToken })).refreshToken!
+        const proxy = newProxy()
+        const recorded = recordPaths(proxy.fetch)
+        const { auth, storage } = await client({ fetch: recorded.fetch }, proxy)
+        const [key, own] = stored(storage)
+        // Another process of this browser wrote the superseded token of bob.
+        await storage.set(key, bobToken)
+        recorded.paths.length = 0
         const outcome = await (await auth.signOutAll({ apiTokens: true })).server
         expect([outcome.serverEnded, outcome.error?.code]).toEqual([false, 'refresh_superseded'])
         expect(outcome.error?.message).toContain('no API token was revoked')
-        expect(await refreshAnswer({ refreshToken: newer })).toEqual([401, 'invalid_refresh'])
+        expect(recorded.paths).toEqual([REFRESH, SIGN_OUT])
+        expect(await refreshAnswer({ refreshToken: own })).toEqual([401, 'invalid_refresh'])
+        expect((await refreshAnswer({ refreshToken: bobNewer }))[0]).toBe(200)
     })
 
     it('a sign-out after a superseded R3 does not use the stored token of a later sign-in', async () => {
