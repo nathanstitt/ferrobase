@@ -166,11 +166,13 @@ impl World {
 }
 
 /// The packuments of the registry and the git trees by spec text. A git spec of no tree is `git_not_found`. Each ask is
-/// recorded with its trust; as the loader, a tree that an untrusted ask gets says that it sent no token.
+/// recorded with its trust; as the loader, a tree that an untrusted ask gets says that it sent no token. A spec of
+/// `private` is a private repo: an untrusted ask of it is `git_auth`.
 struct GitMeta {
     packuments: BTreeMap<NpmName, Arc<Packument>>,
     trees: BTreeMap<String, Arc<GitTree>>,
     asked: Vec<(String, Trust)>,
+    private: BTreeSet<String>,
 }
 
 impl GitMeta {
@@ -179,6 +181,7 @@ impl GitMeta {
             packuments: packuments.into_iter().map(|packument| (packument.name.clone(), packument)).collect(),
             trees: trees.into_iter().collect(),
             asked: Vec::new(),
+            private: BTreeSet::new(),
         }
     }
 }
@@ -190,6 +193,9 @@ impl Metadata for GitMeta {
 
     fn git_tree(&mut self, spec: &GitSpec, trust: Trust) -> Result<Arc<GitTree>, FetchError> {
         self.asked.push((spec.text().to_owned(), trust));
+        if trust == Trust::Untrusted && self.private.contains(spec.text()) {
+            return Err(FetchError { code: "git_auth", message: "the host asks for a token".to_owned() });
+        }
         let tree = self
             .trees
             .get(spec.text())
@@ -638,7 +644,63 @@ async fn an_untrusted_edge_does_not_reuse_a_trusted_locked_row() {
     work.locked = locked;
     let resolved = work.resolve().expect("resolved");
     assert_eq!(asks(&meta), vec![(lib_spec, false), (mid_spec, false)]);
-    assert!(resolved.git_fetches.iter().all(|(.., token)| !token), "{:?}", resolved.git_fetches);
+    let fetches = vec![fetch("lib", &world.label("lib"), MAIN, false), fetch("mid", &world.label("mid"), MID, false)];
+    assert_eq!(resolved.git_fetches, fetches, "the trusted locked rows are fetched again, untrusted");
+}
+
+/// The lock of a trusted resolve: the git root `@acme/crm` → mid → lib#main, all trusted.
+async fn trusted_lock(world: &World, trees: &[(String, Arc<GitTree>)]) -> (Arc<GitTree>, Vec<LockRow>) {
+    let crm = world.tree(&world.spec("crm", "")).await;
+    let mut meta = GitMeta::new(Vec::new(), trees.to_vec());
+    let locked = run(vec![git_root(&crm)], &mut meta).resolve().expect("resolved").rows;
+    (crm, locked)
+}
+
+/// With a lock, a registry root and the git root reach the locked mid. Both orders of the roots give the same rows
+/// and fetches: the trusted edge reaches mid, so the untrusted edge may use its locked row (RL11).
+#[tokio::test]
+async fn a_shared_locked_row_does_not_depend_on_the_order() {
+    let world = World::new().await;
+    let (mid_spec, lib_spec) = (world.spec("mid", ""), world.spec("lib", "#main"));
+    let trees = vec![(mid_spec.clone(), world.tree(&mid_spec).await), (lib_spec.clone(), world.tree(&lib_spec).await)];
+    let (crm, locked) = trusted_lock(&world, &trees).await;
+    let mut results = Vec::new();
+    for npm in ["0reg", "zreg"] {
+        let mut meta = GitMeta::new(Vec::new(), trees.clone());
+        let reg = registry_root_of("reg", npm, &deps("dependencies", &[("mid", &mid_spec)]));
+        let mut work = run(vec![reg, git_root(&crm)], &mut meta);
+        work.locked = locked.clone();
+        let resolved = work.resolve().unwrap_or_else(|refusal| panic!("{npm}: {refusal:?}"));
+        let rows: Vec<LockRow> = resolved.rows.iter().filter(|row| row.name != npm).cloned().collect();
+        results.push((rows, resolved.git_fetches.clone()));
+    }
+    assert_eq!(results[0], results[1], "the order of the roots changes the result");
+    let unchanged: Vec<&LockRow> = locked.iter().filter(|row| row.name == "mid" || row.name == "lib").collect();
+    let reused: Vec<&LockRow> = results[0].0.iter().filter(|row| row.name == "mid" || row.name == "lib").collect();
+    assert_eq!(reused, unchanged, "mid and lib are the locked rows");
+    assert_eq!(results[0].1, vec![fetch("@acme/crm", &world.label("crm"), CRM, true)]);
+}
+
+/// A private repo (an untrusted ask is `git_auth`) that a registry root and the git root both name: the untrusted
+/// fetch fails in both orders, with and without a lock (D7: fail closed).
+#[tokio::test]
+async fn a_private_repo_of_an_untrusted_edge_fails_in_both_orders() {
+    let world = World::new().await;
+    let (mid_spec, lib_spec) = (world.spec("mid", ""), world.spec("lib", "#main"));
+    let trees = vec![(mid_spec.clone(), world.tree(&mid_spec).await), (lib_spec.clone(), world.tree(&lib_spec).await)];
+    let (crm, locked) = trusted_lock(&world, &trees).await;
+    for lock in [Vec::new(), locked] {
+        for npm in ["0reg", "zreg"] {
+            let mut meta = GitMeta::new(Vec::new(), trees.clone());
+            meta.private.insert(lib_spec.clone());
+            let reg = registry_root_of("reg", npm, &deps("dependencies", &[("lib", &lib_spec)]));
+            let mut work = run(vec![reg, git_root(&crm)], &mut meta);
+            work.locked = lock.clone();
+            let refusal = work.resolve().expect_err("refused");
+            assert_eq!(refusal.code, "git_auth", "{npm}, lock {}", !lock.is_empty());
+            assert_eq!(refusal.details, vec![format!("{npm}@1.0.0 → lib@{lib_spec}: the host asks for a token")]);
+        }
+    }
 }
 
 /// A git tree counts in the name budget of one resolve with the packuments (C3): 1000 packuments and 1000 git specs
