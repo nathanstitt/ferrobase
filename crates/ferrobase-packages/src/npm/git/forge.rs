@@ -127,7 +127,9 @@ fn built_in(host: &str) -> Option<ForgeKind> {
 }
 
 /// The git hosts of one operation and their tokens. Its `Debug` text has the hosts, their kinds and the hosts that have
-/// a token, never a token.
+/// a token, never a token. A clone holds its own copy of each token, which is zeroed when it drops: the forge holds one
+/// value and the loader of one operation reads another.
+#[derive(Clone)]
 pub struct GitSettings {
     hosts: BTreeMap<String, ForgeKind>,
     tokens: BTreeMap<String, Zeroizing<String>>,
