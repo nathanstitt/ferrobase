@@ -1,16 +1,25 @@
-//! Tests of the git archive unpack, the tree hash `ftree-sha512` and the git store namespace (lane git, Task 5).
+//! Tests of the git archive unpack, the tree hash `ftree-sha512` and the git store namespace (lane git, Task 5); of the
+//! git tree loader, its `package.json` and build checks, its budgets and the trust of git rows (lane git, Task 6).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use ferrobase_data::package_lock::{GitIdentity, LockRow};
-use ferrobase_packages::npm::git::{Sha40, SubPath, TreeIntegrity};
+use ferrobase_packages::npm::git::fake::{FakeComment, FakeCommit, FakeForge, FakeKind, FakeRepo, git_archive_tgz};
+use ferrobase_packages::npm::git::{
+    Forge, GIT_BUDGET, GitSettings, GitSpec, GitTree, GitWork, HttpForge, MAX_REPOS, Sha40, SubPath, TreeIntegrity, Trust, check_build,
+    git_trust,
+};
 use ferrobase_packages::npm::rawtar::{RawEntry, raw_tgz};
 use ferrobase_packages::npm::store::make_writable_for_tests;
-use ferrobase_packages::npm::{GitUnpack, Integrity, RowIntegrity, Store, StoreError, TarballError, UnpackLimits};
+use ferrobase_packages::npm::{GitUnpack, Integrity, NpmError, RowId, RowIntegrity, Store, StoreError, TarballError, UnpackLimits, row_id};
+use tokio::sync::Semaphore;
+use zeroize::Zeroizing;
 
 const LIMITS: UnpackLimits = UnpackLimits { max_bytes: 256 * 1024 * 1024, max_entries: 100_000 };
 
@@ -532,4 +541,319 @@ fn a_git_row_needs_a_tree_value() {
     for bad in [format!("{VECTOR} {VECTOR}"), "ftree-sha512-!!!".to_owned()] {
         assert_eq!(RowIntegrity::parse(&bad).expect_err(&bad).code, "npm_metadata", "{bad:?}");
     }
+}
+
+// ---- The git tree loader (Task 6) ----
+
+const HANG_GUARD: Duration = Duration::from_secs(60);
+const MAIN: &str = "1111111111111111111111111111111111111111";
+const TOKEN: &str = "tree-forge-token";
+const CRM_JSON: &str =
+    r#"{"name":"@acme/crm","version":"1.2.3","main":"lib/index.js","dependencies":{"left-pad":"^1.0.0"},"scripts":{"prepare":"tsc"}}"#;
+
+/// The files of a commit: paths below its top directory and their bytes.
+type Files = Vec<(String, Vec<u8>)>;
+
+fn files(list: &[(&str, &str)]) -> Files {
+    list.iter().map(|(path, data)| ((*path).to_owned(), b(data))).collect()
+}
+
+/// A repo whose `main` branch (and `HEAD`) is the one commit `MAIN` with `files`.
+fn one_repo(parts: &[&str], files: Vec<(String, Vec<u8>)>) -> FakeRepo {
+    FakeRepo {
+        parts: parts.iter().map(|part| (*part).to_owned()).collect(),
+        refs: vec![("refs/heads/main".to_owned(), MAIN.to_owned())],
+        peeled: Vec::new(),
+        head: Some("refs/heads/main".to_owned()),
+        commits: vec![FakeCommit { sha: MAIN.to_owned(), files, comment: FakeComment::Sha }],
+    }
+}
+
+fn crm_files() -> Vec<(String, Vec<u8>)> {
+    files(&[("package.json", CRM_JSON), ("lib/index.js", "module.exports = 1\n")])
+}
+
+/// The settings that name `fake` in `packages.gitHosts`, with its token when `token` is true.
+fn settings_of(fake: &FakeForge, token: bool) -> GitSettings {
+    let settings = GitSettings::new(LIMITS.max_bytes).with_host(&fake.host_item(), fake.kind().setting()).expect("the host item");
+    if token { settings.with_token(&fake.host_item(), Zeroizing::new(TOKEN.to_owned())).expect("the token item") } else { settings }
+}
+
+fn work_of(fake: &FakeForge, token: bool, budget: Duration) -> GitWork {
+    let forge: Arc<dyn Forge> = Arc::new(HttpForge::new(settings_of(fake, token), Arc::new(Semaphore::new(2))).expect("the forge"));
+    GitWork::new(forge, budget)
+}
+
+fn spec_of(fake: &FakeForge, parts: &[&str], committish: &str) -> GitSpec {
+    GitSpec::parse_top(&format!("git+http://{}/{}{committish}", fake.host_item(), parts.join("/"))).expect("the spec").expect("a git spec")
+}
+
+async fn load(work: &GitWork, spec: &GitSpec, settings: &GitSettings, store: &Store, trust: Trust) -> Result<GitTree, NpmError> {
+    tokio::time::timeout(HANG_GUARD, work.tree(spec, settings, store, &LIMITS, trust)).await.expect("the tree did not end")
+}
+
+/// The hex names of the entries of `store/ftree-sha512`.
+fn tree_entries(data: &Data) -> BTreeSet<String> {
+    tree_of(&data.store_dir("ftree-sha512"))
+        .into_iter()
+        .filter_map(|path| {
+            let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+            (parts.len() == 3).then(|| parts[2].to_owned())
+        })
+        .collect()
+}
+
+/// The codes of warnings `<code>: <text>`.
+fn codes(warnings: &[String]) -> BTreeSet<String> {
+    warnings.iter().map(|warning| warning.split(':').next().unwrap_or_default().to_owned()).collect()
+}
+
+fn set(items: &[&str]) -> BTreeSet<String> {
+    items.iter().map(|item| (*item).to_owned()).collect()
+}
+
+#[tokio::test]
+async fn a_tree_of_each_form() {
+    for (kind, parts) in [
+        (FakeKind::GithubEnterprise, vec!["acme", "crm"]),
+        (FakeKind::Gitlab, vec!["acme", "tools", "crm"]),
+        (FakeKind::Gitea, vec!["acme", "crm"]),
+    ] {
+        let data = Data::new();
+        let store = data.store();
+        let fake = FakeForge::start(kind, vec![one_repo(&parts, crm_files())]).await;
+        let work = work_of(&fake, false, GIT_BUDGET);
+        let tree = load(&work, &spec_of(&fake, &parts, ""), &settings_of(&fake, false), &store, Trust::Trusted).await.expect("the tree");
+
+        let identity = format!("{}/{}#{MAIN}", fake.host_item(), parts.join("/"));
+        assert_eq!(tree.name.as_str(), "@acme/crm", "{kind:?}");
+        assert_eq!(tree.identity.text(), identity, "{kind:?}");
+        assert_eq!(tree.picked.sha.as_str(), MAIN, "{kind:?}");
+        assert_eq!(tree.meta.version.as_str(), "1.2.3", "{kind:?}");
+        assert_eq!(tree.meta.dependencies, BTreeMap::from([("left-pad".to_owned(), "^1.0.0".to_owned())]), "{kind:?}");
+        assert_eq!(tree.meta.tarball, format!("git+https://{identity}"), "{kind:?}");
+        assert_eq!(tree.meta.integrity.as_deref(), Some(tree.integrity.to_text().as_str()), "{kind:?}");
+        assert_eq!(tree_entries(&data), set(&[&tree.integrity.hex()]), "{kind:?}");
+        assert_eq!(tree.dir, store.tree_entry_dir(&tree.integrity), "{kind:?}");
+        assert_eq!(tree_of(&tree.dir), set(&["package.json", "lib/", "lib/index.js"]), "{kind:?}");
+        assert_eq!(tree.trust, Trust::Trusted, "{kind:?}");
+        assert!(!tree.token, "{kind:?}: no token is set");
+        assert_eq!(codes(&tree.warnings), set(&["git_prepare_skipped"]), "{kind:?}");
+    }
+
+    // A trusted fetch of a host with a token sends it; the tree says so, and holds no token text.
+    let data = Data::new();
+    let store = data.store();
+    let fake = FakeForge::start_private(FakeKind::Gitea, vec![one_repo(&["acme", "crm"], crm_files())], TOKEN).await;
+    let work = work_of(&fake, true, GIT_BUDGET);
+    let tree =
+        load(&work, &spec_of(&fake, &["acme", "crm"], ""), &settings_of(&fake, true), &store, Trust::Trusted).await.expect("the tree");
+    assert!(tree.token);
+    assert!(!format!("{tree:?}").contains(TOKEN));
+}
+
+#[tokio::test]
+async fn a_bad_package_json_is_git_package_json() {
+    let cases: Vec<(&str, Files)> = vec![
+        ("noname", files(&[("package.json", r#"{"version":"1.0.0"}"#)])),
+        ("badname", files(&[("package.json", r#"{"name":"Bad Name","version":"1.0.0"}"#)])),
+        ("numbername", files(&[("package.json", r#"{"name":7,"version":"1.0.0"}"#)])),
+        ("noversion", files(&[("package.json", r#"{"name":"lib"}"#)])),
+        ("badversion", files(&[("package.json", r#"{"name":"lib","version":"x"}"#)])),
+        ("notjson", files(&[("package.json", "not json")])),
+        ("notobject", files(&[("package.json", "[]")])),
+        ("notop", files(&[("lib/package.json", r#"{"name":"lib","version":"1.0.0"}"#)])),
+    ];
+    let repos = cases.iter().map(|(repo, files)| one_repo(&["acme", repo], files.clone())).collect();
+    let fake = FakeForge::start(FakeKind::Gitea, repos).await;
+    let work = work_of(&fake, false, GIT_BUDGET);
+    let data = Data::new();
+    let store = data.store();
+    for (repo, _) in &cases {
+        let result = load(&work, &spec_of(&fake, &["acme", repo], ""), &settings_of(&fake, false), &store, Trust::Trusted).await;
+        let error = result.expect_err(repo);
+        assert_eq!(error.code, "git_package_json", "{repo}: {error}");
+        assert!(error.message.contains(&format!("acme/{repo}")), "{repo}: the message names the repo: {error}");
+    }
+}
+
+/// A package directory below a private parent, so a path that leaves it can name a file of the parent.
+fn package_dir(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+    let parent = ferrobase_testlog::private_tempdir();
+    fs::write(parent.path().join("outside.js"), "x").expect("outside");
+    let dir = parent.path().join("pkg");
+    fs::create_dir(&dir).expect("pkg");
+    for (path, data) in files {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+        fs::write(path, data).expect("file");
+    }
+    (parent, dir)
+}
+
+fn build(files: &[(&str, &str)], package_json: &serde_json::Value) -> Result<Vec<String>, NpmError> {
+    let (_parent, dir) = package_dir(files);
+    check_build(&dir, package_json)
+}
+
+#[test]
+fn the_build_checks() {
+    let plain = serde_json::json!({"name": "lib", "version": "1.0.0"});
+    assert_eq!(build(&[], &plain).expect("plain"), Vec::<String>::new());
+
+    for script in ["prepare", "prepack", "preinstall", "install", "postinstall"] {
+        let json = serde_json::json!({"name": "lib", "version": "1.0.0", "scripts": {script: "make", "test": "x"}});
+        let warnings = build(&[], &json).expect(script);
+        assert_eq!(codes(&warnings), set(&["git_prepare_skipped"]), "{script}");
+        assert!(warnings[0].contains(script), "{script}: {warnings:?}");
+    }
+    let test_only = serde_json::json!({"name": "lib", "version": "1.0.0", "scripts": {"test": "x"}});
+    assert_eq!(build(&[], &test_only).expect("test only"), Vec::<String>::new());
+
+    assert_eq!(codes(&build(&[(".gitmodules", "[submodule \"x\"]")], &plain).expect("gitmodules")), set(&["git_submodules_skipped"]));
+    let lfs = "version https://git-lfs.github.com/spec/v1\noid sha256:00\nsize 1\n";
+    let warnings = build(&[("assets/big.bin", lfs), ("assets/small.bin", "version 1")], &plain).expect("lfs");
+    assert_eq!(codes(&warnings), set(&["git_lfs_pointer"]));
+    assert!(warnings[0].contains("assets/big.bin") && !warnings[0].contains("small"), "{warnings:?}");
+
+    let refused = |files: &[(&str, &str)], json: serde_json::Value, field: &str, path: &str| {
+        let error = build(files, &json).expect_err(&json.to_string());
+        assert_eq!(error.code, "git_build_needed", "{json}");
+        assert!(error.message.contains(field) && error.message.contains(path), "{json}: {error}");
+    };
+    refused(&[], serde_json::json!({"main": "dist/index.js"}), "main", "dist/index.js");
+    refused(&[], serde_json::json!({"module": "./esm/index.mjs"}), "module", "./esm/index.mjs");
+    refused(&[], serde_json::json!({"browser": "dist/browser.js"}), "browser", "dist/browser.js");
+    refused(&[], serde_json::json!({"main": "../outside.js"}), "main", "../outside.js");
+    refused(&[], serde_json::json!({"exports": {".": {"import": "./x.mjs"}}}), "exports", "./x.mjs");
+    refused(&[], serde_json::json!({"exports": "./index.js"}), "exports", "./index.js");
+    refused(&[("dist", "")], serde_json::json!({"exports": {".": {"node": {"require": "./dist/a.cjs"}}}}), "exports", "./dist/a.cjs");
+
+    let found = [("dist/index.js", ""), ("lib/index.js", ""), ("lib/main.js", ""), ("x.mjs", ""), ("src/a.js", "")];
+    for json in [
+        serde_json::json!({"main": "dist/index.js", "module": "./x.mjs", "browser": {"./a.js": false}}),
+        serde_json::json!({"main": "lib"}),
+        serde_json::json!({"main": "lib/main"}),
+        serde_json::json!({"main": ""}),
+        serde_json::json!({"exports": {".": {"import": "./x.mjs", "default": null}, "./*": "./src/*.js", "./package.json": "./package.json"}}),
+        serde_json::json!({"exports": {"./*": "./missing/*.js", "./feature/": "./missing/"}}),
+    ] {
+        let mut with_manifest = found.to_vec();
+        with_manifest.push(("package.json", "{}"));
+        let warnings = build(&with_manifest, &json).unwrap_or_else(|error| panic!("{json}: {error}"));
+        assert_eq!(warnings, Vec::<String>::new(), "{json}");
+    }
+}
+
+#[tokio::test]
+async fn sixty_five_repos_are_too_many() {
+    assert_eq!(MAX_REPOS, 64);
+    let fake = FakeForge::start(FakeKind::Gitea, Vec::new()).await;
+    let work = work_of(&fake, false, GIT_BUDGET);
+    let settings = settings_of(&fake, false);
+    let data = Data::new();
+    let store = data.store();
+    for index in 0..MAX_REPOS {
+        let repo = format!("r{index}");
+        let error = load(&work, &spec_of(&fake, &["acme", &repo], ""), &settings, &store, Trust::Trusted).await.expect_err(&repo);
+        assert_eq!(error.code, "git_not_found", "{repo}: {error}");
+    }
+    let error = load(&work, &spec_of(&fake, &["acme", "r64"], ""), &settings, &store, Trust::Trusted).await.expect_err("the 65th");
+    assert_eq!(error.code, "git_too_many", "{error}");
+    assert_eq!(fake.requests().len(), MAX_REPOS, "the 65th repo gets no request");
+    // A repo that was read counts once.
+    let again = load(&work, &spec_of(&fake, &["acme", "r0"], "#main"), &settings, &store, Trust::Trusted).await.expect_err("again");
+    assert_eq!(again.code, "git_not_found", "{again}");
+}
+
+#[tokio::test]
+async fn the_budget_ends_the_git_work() {
+    assert_eq!(GIT_BUDGET, Duration::from_secs(600));
+    let fake = FakeForge::start(FakeKind::Gitea, vec![one_repo(&["acme", "crm"], crm_files())]).await;
+    let work = work_of(&fake, false, Duration::ZERO);
+    let settings = settings_of(&fake, false);
+    let data = Data::new();
+    let store = data.store();
+    let spec = spec_of(&fake, &["acme", "crm"], "");
+    // The hold keeps the refs answer pending: only the deadline ends the fetch.
+    let gate = fake.hold("/acme/crm.git/info/refs");
+    let error = load(&work, &spec, &settings, &store, Trust::Trusted).await.expect_err("the budget");
+    assert_eq!(error.code, "git_too_large", "{error}");
+    assert!(error.message.starts_with("the git fetches took longer than"), "{error}");
+    let second = fake.hold("/acme/crm.git/info/refs");
+    let error = load(&work, &spec, &settings, &store, Trust::Trusted).await.expect_err("the budget stays spent");
+    assert_eq!(error.code, "git_too_large", "{error}");
+    gate.release();
+    second.release();
+    assert!(tree_entries(&data).is_empty());
+
+    // A full budget lets the same work end.
+    let work = work_of(&fake, false, GIT_BUDGET);
+    load(&work, &spec, &settings, &store, Trust::Trusted).await.expect("the tree");
+}
+
+#[tokio::test]
+async fn a_refetch_must_give_the_first_value() {
+    let fake = FakeForge::start(FakeKind::Gitea, vec![one_repo(&["acme", "crm"], crm_files())]).await;
+    let work = work_of(&fake, false, GIT_BUDGET);
+    let settings = settings_of(&fake, false);
+    let data = Data::new();
+    let store = data.store();
+    let tree = load(&work, &spec_of(&fake, &["acme", "crm"], "#main"), &settings, &store, Trust::Trusted).await.expect("the tree");
+
+    let refetch = async |work: &GitWork| {
+        tokio::time::timeout(HANG_GUARD, work.refetch(&tree.identity, &tree.integrity, &settings, &store, &LIMITS, Trust::Trusted))
+            .await
+            .expect("the refetch did not end")
+    };
+    assert_eq!(refetch(&work).await.expect("the same tree"), tree.dir);
+
+    let other = files(&[("package.json", CRM_JSON), ("lib/index.js", "module.exports = 2\n")]);
+    fake.replace_archive(MAIN, git_archive_tgz("acme-crm-1111111", &other, Some(MAIN)));
+    let error = refetch(&work).await.expect_err("other files");
+    assert_eq!(error.code, "git_integrity_mismatch", "{error}");
+    assert_eq!(tree_entries(&data), set(&[&tree.integrity.hex()]), "nothing written");
+    assert!(tree_of(&data.store_dir("tmp")).is_empty(), "a directory left in store/tmp");
+    assert_eq!(fs::read_to_string(tree.dir.join("lib/index.js")).expect("the first file"), "module.exports = 1\n");
+    // A refetch reads the archive of the stored commit, never the refs.
+    let refs = fake.requests().iter().filter(|request| request.path.ends_with("/info/refs")).count();
+    assert_eq!(refs, 1);
+}
+
+fn identity(repo: &str) -> GitIdentity {
+    GitIdentity::parse(&format!("github.com/acme/{repo}#{MAIN}")).expect("identity")
+}
+
+/// A lock row of `name` 1.0.0: from git when `git` is given, the root of a package when `package` is given, with a
+/// dependency edge to each of `deps` (a name and, for a git row, its repo).
+fn graph_row(name: &str, git: Option<&str>, package: Option<&str>, deps: &[(&str, Option<&str>)]) -> LockRow {
+    let edges: Vec<String> = deps
+        .iter()
+        .map(|(dep, repo)| match repo {
+            Some(repo) => format!(r#""{dep}":{{"range":"github:acme/{repo}","to":"1.0.0","git":"{}"}}"#, identity(repo).text()),
+            None => format!(r#""{dep}":{{"range":"^1.0.0","to":"1.0.0"}}"#),
+        })
+        .collect();
+    LockRow {
+        name: name.to_owned(),
+        package: package.map(str::to_owned),
+        dependencies: format!("{{{}}}", edges.join(",")),
+        git: git.map(identity),
+        ..lock_row("", None)
+    }
+}
+
+#[test]
+fn trust_follows_git_rows_from_an_operator_git_root() {
+    let rows = vec![
+        graph_row("crm", Some("crm"), Some("crm"), &[("b", Some("b")), ("c", None)]),
+        graph_row("b", Some("b"), None, &[("c", None), ("f", Some("f"))]),
+        graph_row("f", Some("f"), None, &[]),
+        graph_row("c", None, None, &[("d", Some("d"))]),
+        graph_row("d", Some("d"), None, &[]),
+        graph_row("reg", None, Some("reg"), &[("e", Some("e"))]),
+        graph_row("e", Some("e"), None, &[]),
+    ];
+    let expected: BTreeSet<RowId> = [&rows[0], &rows[1], &rows[2]].into_iter().map(row_id).collect();
+    assert_eq!(git_trust(&rows), expected);
 }
