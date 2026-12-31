@@ -135,6 +135,15 @@ export interface SignOutResult {
 /** The default of `requestTimeoutMs`. */
 export const REQUEST_TIMEOUT_MS = 30_000
 
+/**
+ * The longest wait for the answer of R3. The rule of the server's `auth.refreshGraceSeconds`: grace ≥ 2 × this + 10 s
+ * (60 ≥ 60).
+ */
+export const REFRESH_TIMEOUT_MS = 25_000
+
+/** The waits after failed refresh cycles; the last one is for each later failure. */
+const REFRESH_BACKOFF_MS = [5_000, 15_000, 45_000, 60_000] as const
+
 export { STORAGE_TIMEOUT_MS } from './storage.ts'
 
 /** The longest delay of a timer. */
@@ -372,8 +381,16 @@ function isNetworkFailure(error: unknown): boolean {
     return !(error instanceof FerrobaseError)
 }
 
-/** The answers of R3 that end the local session: the server holds no live session for the token. */
+/**
+ * The answers of R3 that end the local session: the server holds no live session for the token. `refresh_superseded`
+ * is not one: the session lives, and only the token that was sent is behind a newer one.
+ */
 const ENDED_CODES: ReadonlySet<string> = new Set(['invalid_refresh', 'user_disabled', 'session_ended'])
+
+const isSuperseded = (error: unknown) => error instanceof FerrobaseError && error.code === 'refresh_superseded'
+
+// A `TypeError`, as `fetch` gives for the network: the callers keep the session and try again later.
+const supersededFailure = () => new TypeError('The refresh token that was sent is behind a newer one: a later call sends the newer one')
 
 /** The value of the sign-out mark after an account delete (G147). A user id has no `:`, so it is no user's. */
 const DELETED_MARK = ':deleted'
@@ -448,6 +465,65 @@ export function createAuth(options: CreateAuthOptions): Auth {
 
     const requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS
     const route = (request: RouteRequest) => callRoute(fetcher, base, request, requestTimeoutMs)
+    // R3 has the shorter limit (see `REFRESH_TIMEOUT_MS`); a shorter limit of the app keeps the rule too.
+    const refreshRoute = (token: string | null) =>
+        callRoute(
+            fetcher,
+            base,
+            { method: 'POST', path: '/refresh', body: token === null ? {} : { refreshToken: token } },
+            Math.min(requestTimeoutMs, REFRESH_TIMEOUT_MS)
+        )
+
+    // The refresh cycles that failed in a row, and the time from the last one until which no R3 is sent: each lost
+    // answer can use one reissue of the server, which permits few of them.
+    let failedCycles = 0
+    let backoff: { from: number; until: number } | null = null
+    function cycleFailed(): void {
+        const delay = REFRESH_BACKOFF_MS[Math.min(failedCycles, REFRESH_BACKOFF_MS.length - 1)] ?? 0
+        failedCycles += 1
+        const from = Date.now()
+        backoff = { from, until: from + delay * (0.8 + 0.4 * Math.random()) }
+    }
+    function resetBackoff(): void {
+        failedCycles = 0
+        backoff = null
+    }
+    // A clock that went back ends the wait: else it would last as long as the step of the clock.
+    const inBackoff = () => backoff !== null && Date.now() >= backoff.from && Date.now() < backoff.until
+
+    // One refresh cycle: R3, and one time more when its answer is lost (the grace time of the server gives the same
+    // pair). `began` is the generation of the caller: the failure of a session that is gone does not delay the next one.
+    async function refreshCycle(token: string | null, began: number): Promise<unknown> {
+        try {
+            return await refreshRoute(token)
+        } catch (error) {
+            if (!isNetworkFailure(error)) throw error
+        }
+        try {
+            return await refreshRoute(token)
+        } catch (error) {
+            if (isNetworkFailure(error) && began === generation) cycleFailed()
+            throw error
+        }
+    }
+
+    // The answer of R3 with the stored token (or the cookie). After `refresh_superseded` the store can hold the newer
+    // token, which another process wrote: it is sent one time. With the cookie there is nothing to read; the next call
+    // sends the cookie that the browser has then. The server answered, so this is no failed cycle.
+    async function askRefresh(token: string | null, began: number): Promise<unknown> {
+        try {
+            return await refreshCycle(token, began)
+        } catch (error) {
+            if (!isSuperseded(error)) throw error
+        }
+        const newer = token === null ? null : await storage.get(keys.refresh)
+        if (newer === null || newer === token || began !== generation) throw supersededFailure()
+        try {
+            return await refreshRoute(newer)
+        } catch (error) {
+            throw isSuperseded(error) ? supersededFailure() : error
+        }
+    }
 
     // The read of `lastUserId` has ended (also with a failure).
     let lastUserReadDone = false
@@ -631,8 +707,8 @@ export function createAuth(options: CreateAuthOptions): Auth {
         await ended()
     }
 
-    // R3, one at a time. A request that loses its answer (the network) is sent one time more with the same token: the
-    // grace time of the server gives the same pair (plan Correction 13). Null when the session is gone.
+    // R3, one at a time (`askRefresh`, plan Correction 13). Null when the session is gone. In the wait after a failed
+    // cycle it sends nothing and fails as the network does.
     // After a local sign-out no refresh runs until a new sign-in, also in a new process (review of Task 16): on web the
     // cookie may still be live when R4 failed.
     const refresh = shared(() =>
@@ -645,16 +721,11 @@ export function createAuth(options: CreateAuthOptions): Auth {
                 if (began === generation && store.fields.state !== 'signedOut') await ended()
                 return null
             }
+            if (inBackoff()) throw new TypeError('The last refresh failed: no request is sent yet')
             const token = await storage.get(keys.refresh)
-            const body = token === null ? {} : { refreshToken: token }
             let answer: unknown
             try {
-                try {
-                    answer = await route({ method: 'POST', path: '/refresh', body })
-                } catch (error) {
-                    if (!isNetworkFailure(error)) throw error
-                    answer = await route({ method: 'POST', path: '/refresh', body })
-                }
+                answer = await askRefresh(token, began)
             } catch (error) {
                 if (error instanceof FerrobaseError && ENDED_CODES.has(error.code)) {
                     if (began === generation) await ended()
@@ -663,6 +734,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
                 throw error
             }
             const session = sessionAnswerOf(answer)
+            resetBackoff()
             if (isAnotherUser(session, user)) {
                 if (began === generation) await loseUser()
                 return null
@@ -928,7 +1000,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // An access token for R4 or R5 of a sign-out, from R3 with `token` (or the cookie). Not kept: the sign-out drops the
     // session.
     async function bearerForSignOut(token: string | null, user: string | null, foundOther: () => void): Promise<SessionAnswer> {
-        const session = sessionAnswerOf(await route({ method: 'POST', path: '/refresh', body: token === null ? {} : { refreshToken: token } }))
+        const session = sessionAnswerOf(await refreshRoute(token))
         if (isAnotherUser(session, user)) {
             userLost = true
             foundOther()
@@ -986,6 +1058,8 @@ export function createAuth(options: CreateAuthOptions): Auth {
     async function signedInWith(answer: unknown, began: number): Promise<SignedIn> {
         const dropped = () => new FerrobaseError('signed_out', 'A sign-out or another sign-in came while the sign-in ran')
         if (began !== generation) throw dropped()
+        // A sign-in: the failed cycles of the session before do not delay the refresh of this one.
+        resetBackoff()
         if (isObject(answer) && isObject(answer.pending)) {
             const pending = answer.pending as unknown as PendingAnswer
             store.update({ state: 'pending', pending })

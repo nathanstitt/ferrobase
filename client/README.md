@@ -90,6 +90,16 @@ A write with no queue is sent again, with its key, after `server_busy` and after
 - No call fails only because it waited. Behind `n` calls that hang, a call starts after at most `n` times `storageTimeoutMs`.
 - A sign-out that cannot read the refresh token sends nothing: `(await result.server).error.code` is `storage`, and the session stays on the server until it ends.
 
+## The refresh of `createAuth`
+
+The client gets a new access token with `POST /api/auth/refresh`. One refresh runs at a time (on web, across the tabs, with the Web Lock `REFRESH_LOCK`).
+
+- **Timeout.** The client waits at most `REFRESH_TIMEOUT_MS` (25 s) for the answer, or `requestTimeoutMs` when that is shorter.
+- **One retry.** When the answer is lost or late, the client sends the request one time more, after the first one ended.
+- **Backoff.** When both requests fail because of the network, the next request waits 5 s, then 15 s, 45 s, and 60 s for each later failure, each ±20 %. A call in that time sends nothing and rejects with a `TypeError`, as `fetch` does. A successful refresh or a sign-in resets the wait.
+- **`refresh_superseded`.** The server got a token that is behind a newer one. The session lives. With a stored token, the client reads `storage` again and sends a newer token one time. Else the call rejects with a `TypeError`, the state stays `signedIn`, and a later call sends the newer token or cookie.
+- **The grace time.** The server setting `auth.refreshGraceSeconds` (default 60) must be at least 2 × the timeout + 10 s. With a lower value, a slow network can sign the user out.
+
 ## Server functions: `call()`
 
 `connection.call(name, args)` calls a function that a package defines with `rpc.define` (or a function of a Rust package) and resolves with its result. The main README has the server side ("The exports of `ferrobase:server`" and "Calls of server functions").
