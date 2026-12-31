@@ -1,5 +1,5 @@
 import { c as _c } from "react/compiler-runtime";
-import { useState } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { auth } from '../lib/auth';
 
@@ -66,11 +66,35 @@ function Problem(t0) {
   }
   return t1;
 }
+const isSignInWaiting = () => auth.signInWaiting;
+interface WaitingProps {
+  isVisible: boolean;
+}
+
+// On web a sign-in can wait for another tab to give way, at most 2 s (`auth.signInWaiting`).
+function Waiting(t0) {
+  const $ = _c(1);
+  const {
+    isVisible
+  } = t0;
+  if (!isVisible) {
+    return null;
+  }
+  let t1;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = <Text testID="sign-in-waiting">Waiting for another tab</Text>;
+    $[0] = t1;
+  } else {
+    t1 = $[0];
+  }
+  return t1;
+}
 
 /** The sign-in page: the layout shows it while no user is signed in. */
 export default function SignIn() {
-  const $ = _c(18);
+  const $ = _c(21);
   const form = useSignIn();
+  const waiting = useSyncExternalStore(auth.subscribe, isSignInWaiting);
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
     t0 = <Text style={styles.heading}>Sign in</Text>;
@@ -113,25 +137,34 @@ export default function SignIn() {
     t4 = $[10];
   }
   let t5;
-  if ($[11] !== form.problem) {
-    t5 = <Problem message={form.problem} />;
-    $[11] = form.problem;
+  if ($[11] !== waiting) {
+    t5 = <Waiting isVisible={waiting} />;
+    $[11] = waiting;
     $[12] = t5;
   } else {
     t5 = $[12];
   }
   let t6;
-  if ($[13] !== t1 || $[14] !== t2 || $[15] !== t4 || $[16] !== t5) {
-    t6 = <View style={styles.screen} testID="sign-in">{t0}{t1}{t2}{t4}{t5}</View>;
-    $[13] = t1;
-    $[14] = t2;
-    $[15] = t4;
-    $[16] = t5;
-    $[17] = t6;
+  if ($[13] !== form.problem) {
+    t6 = <Problem message={form.problem} />;
+    $[13] = form.problem;
+    $[14] = t6;
   } else {
-    t6 = $[17];
+    t6 = $[14];
   }
-  return t6;
+  let t7;
+  if ($[15] !== t1 || $[16] !== t2 || $[17] !== t4 || $[18] !== t5 || $[19] !== t6) {
+    t7 = <View style={styles.screen} testID="sign-in">{t0}{t1}{t2}{t4}{t5}{t6}</View>;
+    $[15] = t1;
+    $[16] = t2;
+    $[17] = t4;
+    $[18] = t5;
+    $[19] = t6;
+    $[20] = t7;
+  } else {
+    t7 = $[20];
+  }
+  return t7;
 }
 const styles = StyleSheet.create({
   screen: {

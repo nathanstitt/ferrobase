@@ -79,6 +79,7 @@ function useQueue() {
   }
   const dismiss = t5;
   const signOut = _temp;
+  const signOutAll = _temp2;
   let t6;
   if ($[11] !== dismiss || $[12] !== problem || $[13] !== refused || $[14] !== status) {
     t6 = {
@@ -86,7 +87,8 @@ function useQueue() {
       refused,
       problem,
       dismiss,
-      signOut
+      signOut,
+      signOutAll
     };
     $[11] = dismiss;
     $[12] = problem;
@@ -97,6 +99,9 @@ function useQueue() {
     t6 = $[15];
   }
   return t6;
+}
+function _temp2() {
+  return void auth.signOutAll();
 }
 function _temp() {
   return void auth.signOut();
@@ -361,7 +366,7 @@ function useNotes() {
       note: notesCollection.fetchRelations("author")
     }).join({
       author: authorsCollection
-    }, _temp2, "left").orderBy(_temp3).select(_temp4);
+    }, _temp3, "left").orderBy(_temp4).select(_temp5);
     $[2] = authorsCollection;
     $[3] = notesCollection;
     $[4] = t2;
@@ -496,7 +501,7 @@ function useNotes() {
 // The search box: each change of the text asks the live search for the new text. A refused text (for example one longer
 // than 256 bytes, or a word in too many notes) shows on the search's error line; the list keeps the rows of the last
 // text. Only the answer of the newest text sets the line, so the next good text clears it.
-function _temp4(t0) {
+function _temp5(t0) {
   const {
     note: note_1,
     author: author_1
@@ -506,13 +511,13 @@ function _temp4(t0) {
     authorName: author_1?.name
   };
 }
-function _temp3(t0) {
+function _temp4(t0) {
   const {
     note: note_0
   } = t0;
   return note_0.title;
 }
-function _temp2(t0) {
+function _temp3(t0) {
   const {
     note,
     author: author_0
@@ -611,7 +616,7 @@ function SearchResults(t0) {
   } = t0;
   let t1;
   if ($[0] !== hits) {
-    t1 = hits.map(_temp5);
+    t1 = hits.map(_temp6);
     $[0] = hits;
     $[1] = t1;
   } else {
@@ -630,7 +635,7 @@ function SearchResults(t0) {
 }
 
 // The first five notes by title: an ordered and limited live query, which the server serves as a window.
-function _temp5(hit) {
+function _temp6(hit) {
   return <Text key={hit.id} testID="search-hit">{hit.title}</Text>;
 }
 function useFirstFive() {
@@ -642,7 +647,7 @@ function useFirstFive() {
   if ($[0] !== notesCollection) {
     t0 = query => query.from({
       note: notesCollection
-    }).orderBy(_temp6).limit(5);
+    }).orderBy(_temp7).limit(5);
     $[0] = notesCollection;
     $[1] = t0;
   } else {
@@ -653,7 +658,7 @@ function useFirstFive() {
   } = useLiveQuery(t0);
   return data;
 }
-function _temp6(t0) {
+function _temp7(t0) {
   const {
     note
   } = t0;
@@ -669,7 +674,7 @@ function FirstFive(t0) {
   } = t0;
   let t1;
   if ($[0] !== notes) {
-    t1 = notes.map(_temp7);
+    t1 = notes.map(_temp8);
     $[0] = notes;
     $[1] = t1;
   } else {
@@ -693,7 +698,7 @@ function FirstFive(t0) {
   }
   return t3;
 }
-function _temp7(note) {
+function _temp8(note) {
   return <Text key={note.id} testID={`first-five-row-${note.id}`}>{note.title}</Text>;
 }
 interface NoteRowProps {
@@ -1383,7 +1388,7 @@ function PublicCount(t0) {
   return t1;
 }
 export default function NotesScreen() {
-  const $ = _c(110);
+  const $ = _c(114);
   const {
     notes,
     isReady,
@@ -1669,67 +1674,83 @@ export default function NotesScreen() {
     t27 = $[78];
   }
   let t28;
-  if ($[79] !== t22 || $[80] !== t23 || $[81] !== t25 || $[82] !== t27) {
-    t28 = <View style={styles.form}>{t21}{t22}{t23}{t24}{t25}{t27}</View>;
-    $[79] = t22;
-    $[80] = t23;
-    $[81] = t25;
-    $[82] = t27;
-    $[83] = t28;
+  if ($[79] === Symbol.for("react.memo_cache_sentinel")) {
+    t28 = <Text>Sign out everywhere</Text>;
+    $[79] = t28;
   } else {
-    t28 = $[83];
+    t28 = $[79];
   }
   let t29;
-  if ($[84] !== firstFive) {
-    t29 = <FirstFive notes={firstFive} />;
-    $[84] = firstFive;
-    $[85] = t29;
+  if ($[80] !== queue.signOutAll) {
+    t29 = <Pressable style={styles.button} onPress={queue.signOutAll} testID="sign-out-all">{t28}</Pressable>;
+    $[80] = queue.signOutAll;
+    $[81] = t29;
   } else {
-    t29 = $[85];
+    t29 = $[81];
   }
   let t30;
-  if ($[86] !== publicCount.isReady || $[87] !== publicCount.total) {
-    t30 = <PublicCount isVisible={publicCount.isReady} total={publicCount.total} />;
-    $[86] = publicCount.isReady;
-    $[87] = publicCount.total;
-    $[88] = t30;
+  if ($[82] !== t22 || $[83] !== t23 || $[84] !== t25 || $[85] !== t27 || $[86] !== t29) {
+    t30 = <View style={styles.form}>{t21}{t22}{t23}{t24}{t25}{t27}{t29}</View>;
+    $[82] = t22;
+    $[83] = t23;
+    $[84] = t25;
+    $[85] = t27;
+    $[86] = t29;
+    $[87] = t30;
   } else {
-    t30 = $[88];
+    t30 = $[87];
   }
   let t31;
-  if ($[89] !== isReady || $[90] !== notes.length) {
-    t31 = <NotesCount isVisible={isReady} count={notes.length} />;
-    $[89] = isReady;
-    $[90] = notes.length;
-    $[91] = t31;
+  if ($[88] !== firstFive) {
+    t31 = <FirstFive notes={firstFive} />;
+    $[88] = firstFive;
+    $[89] = t31;
   } else {
-    t31 = $[91];
+    t31 = $[89];
   }
   let t32;
-  if ($[92] !== refusedRows || $[93] !== rows || $[94] !== t11 || $[95] !== t12 || $[96] !== t13 || $[97] !== t14 || $[98] !== t15 || $[99] !== t16 || $[100] !== t17 || $[101] !== t18 || $[102] !== t19 || $[103] !== t20 || $[104] !== t28 || $[105] !== t29 || $[106] !== t30 || $[107] !== t31 || $[108] !== t4) {
-    t32 = <View style={styles.screen}>{t3}{t4}{t11}{t12}{t13}{t14}{t15}{t16}{t17}{t18}{t19}{t20}{t28}{refusedRows}{t29}{t30}{t31}{rows}</View>;
-    $[92] = refusedRows;
-    $[93] = rows;
-    $[94] = t11;
-    $[95] = t12;
-    $[96] = t13;
-    $[97] = t14;
-    $[98] = t15;
-    $[99] = t16;
-    $[100] = t17;
-    $[101] = t18;
-    $[102] = t19;
-    $[103] = t20;
-    $[104] = t28;
-    $[105] = t29;
-    $[106] = t30;
-    $[107] = t31;
-    $[108] = t4;
-    $[109] = t32;
+  if ($[90] !== publicCount.isReady || $[91] !== publicCount.total) {
+    t32 = <PublicCount isVisible={publicCount.isReady} total={publicCount.total} />;
+    $[90] = publicCount.isReady;
+    $[91] = publicCount.total;
+    $[92] = t32;
   } else {
-    t32 = $[109];
+    t32 = $[92];
   }
-  return t32;
+  let t33;
+  if ($[93] !== isReady || $[94] !== notes.length) {
+    t33 = <NotesCount isVisible={isReady} count={notes.length} />;
+    $[93] = isReady;
+    $[94] = notes.length;
+    $[95] = t33;
+  } else {
+    t33 = $[95];
+  }
+  let t34;
+  if ($[96] !== refusedRows || $[97] !== rows || $[98] !== t11 || $[99] !== t12 || $[100] !== t13 || $[101] !== t14 || $[102] !== t15 || $[103] !== t16 || $[104] !== t17 || $[105] !== t18 || $[106] !== t19 || $[107] !== t20 || $[108] !== t30 || $[109] !== t31 || $[110] !== t32 || $[111] !== t33 || $[112] !== t4) {
+    t34 = <View style={styles.screen}>{t3}{t4}{t11}{t12}{t13}{t14}{t15}{t16}{t17}{t18}{t19}{t20}{t30}{refusedRows}{t31}{t32}{t33}{rows}</View>;
+    $[96] = refusedRows;
+    $[97] = rows;
+    $[98] = t11;
+    $[99] = t12;
+    $[100] = t13;
+    $[101] = t14;
+    $[102] = t15;
+    $[103] = t16;
+    $[104] = t17;
+    $[105] = t18;
+    $[106] = t19;
+    $[107] = t20;
+    $[108] = t30;
+    $[109] = t31;
+    $[110] = t32;
+    $[111] = t33;
+    $[112] = t4;
+    $[113] = t34;
+  } else {
+    t34 = $[113];
+  }
+  return t34;
 }
 const styles = StyleSheet.create({
   screen: {
