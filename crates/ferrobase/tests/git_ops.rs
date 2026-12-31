@@ -685,6 +685,21 @@ async fn a_missing_peer_comes_from_git() {
     drop(start_app(&fixture.app, fixture.data()));
 }
 
+/// The twin with an npm name: a local package with no other npm work gets its missing peer from the registry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_peer_of_a_local_package_comes_from_the_registry() {
+    let (registry, forge) = (registry().await, forge().await);
+    let fixture = started();
+    let dir = fixture.root.path().join("agenda");
+    std::fs::create_dir(&dir).unwrap();
+    let fields = "peerVersions: { ferrobase: '*', calendar: '^1' }, peerSources: { calendar: '@acme/calendar' }";
+    std::fs::write(dir.join("manifest.ts"), manifest_of("agenda", fields)).unwrap();
+
+    fixture.op(&["install", dir.to_str().unwrap()], &env_of(&registry, &forge)).done();
+
+    assert_eq!(lock_set(&fixture), BTreeSet::from([owned("@acme/calendar", "1.0.0", false)]));
+}
+
 /// D6, R6: the git `peerSources` of a registry package is fetched untrusted, so it cannot reach a private origin (the
 /// loopback fake): `git_host_unknown` before any request, and nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
