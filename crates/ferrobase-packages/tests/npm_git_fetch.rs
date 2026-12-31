@@ -211,11 +211,18 @@ async fn an_untrusted_fetch_sends_no_token_and_reaches_no_private_origin() {
     assert_eq!(fake.requests(), trusted);
     assert_clean(&errors);
 
-    // The twin: with the loopback range in `fetch.allowCidr` the fake is reachable, and the request carries no token.
+    // An origin of `packages.gitHosts` stays closed to an untrusted fetch also when `fetch.allowCidr` covers its address:
+    // that setting is for all fetches, not a consent for a registry package (D7).
     let open = self::forge(with_token(settings(&[&fake], LIMIT), &fake, TOKEN).with_allow(vec!["127.0.0.0/8".parse().unwrap()]));
-    let result = open.refs(&self::repo(&fake, &parts, &open), Trust::Untrusted).await;
-    assert_eq!(code(&result), Some("git_auth"));
-    assert_eq!(fake.requests()[2..], [request(&refs_path(&parts), false, false)]);
+    let open_repo = self::repo(&fake, &parts, &open);
+    let refs = open.refs(&open_repo, Trust::Untrusted).await.map(|_| ());
+    let archive = open.archive(&open_repo, &sha(MAIN), Trust::Untrusted).await.map(|_| ());
+    for result in [refs, archive] {
+        assert_eq!(code(&result), Some("git_host_unknown"));
+        let error = result.unwrap_err();
+        assert!(error.message.contains("a git dependency of a registry package may not reach a private host"), "{error}");
+    }
+    assert_eq!(fake.requests(), trusted);
 }
 
 #[tokio::test]

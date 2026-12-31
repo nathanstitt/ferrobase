@@ -5,8 +5,8 @@
 //! that `packages.gitHosts` names (else `git_not_tls`), and no user. A trusted hop to an origin of `packages.gitHosts`
 //! goes through the client whose guard opens those hosts; every other hop goes through the client whose guard opens no
 //! host, so an address that is not public is refused. An untrusted fetch (a git edge below a registry package, R6)
-//! never uses the open client and never sends a token: its refusal of an address that is not public is
-//! `git_host_unknown`. The token of each hop is chosen again by the URL of that hop (`GitRepo::token_for_hop`).
+//! never reaches an origin of `packages.gitHosts` (also when `fetch.allowCidr` covers it) and never sends a token: its
+//! refusal of such an origin or of an address that is not public is `git_host_unknown`. The token of each hop is chosen again by the URL of that hop (`GitRepo::token_for_hop`).
 //!
 //! No error and no log line holds a hop URL, a query or a header value: a redirect URL can hold a signed query.
 
@@ -110,8 +110,13 @@ impl HttpForge {
         if !url.username().is_empty() || url.password().is_some() {
             return Err(FetchError::new("git_url_credentials", format!("{what}: a hop with a user or a password is refused")));
         }
-        if open && trust == Trust::Trusted {
-            return Ok(true);
+        // R6/D7: an origin of `packages.gitHosts` is never reached by an untrusted fetch, also when `fetch.allowCidr`
+        // covers its address.
+        if open {
+            return match trust {
+                Trust::Trusted => Ok(true),
+                Trust::Untrusted => Err(not_public(trust, what)),
+            };
         }
         let not_public = || not_public(trust, what);
         let host = url.host_str().unwrap_or_default();
