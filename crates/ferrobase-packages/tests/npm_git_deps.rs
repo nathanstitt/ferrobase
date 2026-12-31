@@ -179,7 +179,12 @@ impl GitMeta {
     fn new(packuments: Vec<Arc<Packument>>, trees: Vec<(String, Arc<GitTree>)>) -> GitMeta {
         GitMeta {
             packuments: packuments.into_iter().map(|packument| (packument.name.clone(), packument)).collect(),
-            trees: trees.into_iter().collect(),
+            // Each tree also answers the spec of its commit, `git+https://<identity>`: the fetch of a locked commit.
+            trees: trees
+                .iter()
+                .map(|(_, tree)| (format!("git+https://{}", tree.identity.text()), tree.clone()))
+                .chain(trees.iter().cloned())
+                .collect(),
             asked: Vec::new(),
             private: BTreeSet::new(),
         }
@@ -257,6 +262,7 @@ struct Run<'a> {
     roots: Vec<DepsRoot>,
     pins: Vec<AppPin>,
     locked: Vec<LockRow>,
+    kept: Vec<PackageName>,
     package_npm_names: BTreeSet<NpmName>,
     meta: &'a mut GitMeta,
 }
@@ -268,7 +274,7 @@ impl Run<'_> {
             roots: &self.roots,
             pins: &self.pins,
             locked: &self.locked,
-            kept: &[],
+            kept: &self.kept,
             package_npm_names: &self.package_npm_names,
             platform: &platform,
         };
@@ -278,7 +284,7 @@ impl Run<'_> {
 
 fn run(roots: Vec<DepsRoot>, meta: &mut GitMeta) -> Run<'_> {
     let package_npm_names = roots.iter().map(|root| root.npm.clone()).collect();
-    Run { roots, pins: Vec::new(), locked: Vec::new(), package_npm_names, meta }
+    Run { roots, pins: Vec::new(), locked: Vec::new(), kept: Vec::new(), package_npm_names, meta }
 }
 
 /// Each row as `(name, version, git text)`.
@@ -724,4 +730,107 @@ fn git_trees_count_in_the_name_budget() {
     assert_eq!((resolved.rows.len(), asked), (1001, 1000), "each git spec is asked once over the passes");
     let (result, _) = resolve(1001);
     assert_eq!(result.map(|_| ()).map_err(|refusal| refusal.code), Err("npm_too_large"));
+}
+
+/// A registry row `name@1.0.0` of the lock (the root of `package`, or a dependency) whose one edge is `lib` to the
+/// locked lib row.
+fn registry_lock_row(package: Option<&str>, name: &str, lib_spec: &str, lib: &str) -> LockRow {
+    LockRow {
+        name: name.to_owned(),
+        version: "1.0.0".to_owned(),
+        integrity: INTEGRITY.to_owned(),
+        resolved: format!("http://r.test/{name}-1.0.0.tgz"),
+        package: package.map(str::to_owned),
+        dependencies: format!(r#"{{"lib":{{"range":"{lib_spec}","to":"1.0.0","git":"{lib}"}}}}"#),
+        peers: "{}".to_owned(),
+        optional: false,
+        os: Vec::new(),
+        cpu: Vec::new(),
+        libc: Vec::new(),
+        git: None,
+    }
+}
+
+/// The world, its trees of mid and lib#main, and a lock where the git root `@acme/crm` (trusted, gone from the new
+/// set) reaches lib through mid, and the registry row `base` (the root of `package`, or a dependency) reaches lib too.
+async fn shared_lib_lock(package: Option<&str>) -> (World, Vec<(String, Arc<GitTree>)>, Vec<LockRow>) {
+    let world = World::new().await;
+    let (mid_spec, lib_spec) = (world.spec("mid", ""), world.spec("lib", "#main"));
+    let trees = vec![(mid_spec.clone(), world.tree(&mid_spec).await), (lib_spec.clone(), world.tree(&lib_spec).await)];
+    let (_, mut locked) = trusted_lock(&world, &trees).await;
+    locked.push(registry_lock_row(package, "base", &lib_spec, &world.identity("lib", MAIN)));
+    (world, trees, locked)
+}
+
+/// The spec of the locked commit of acme/`repo`.
+fn commit_spec(world: &World, repo: &str, sha: &str) -> String {
+    format!("git+https://{}", world.identity(repo, sha))
+}
+
+/// The lock row of lib was fetched with a token for a git root that is gone. A registry row that the lock gives
+/// keeps it only after a fetch of its commit with no token (R6, RL11).
+#[tokio::test]
+async fn a_trusted_locked_row_below_a_reused_registry_row_is_fetched_untrusted() {
+    let (world, trees, locked) = shared_lib_lock(None).await;
+    let mut meta = GitMeta::new(Vec::new(), trees);
+    let mut work = run(vec![registry_root(&deps("dependencies", &[("base", "^1")]))], &mut meta);
+    work.locked = locked.clone();
+    let resolved = work.resolve().expect("resolved");
+    let lib = world.identity("lib", MAIN);
+    assert_eq!(row_keys(&resolved), keys(&[("crm", "1.0.0", ""), ("base", "1.0.0", ""), ("lib", "1.0.0", &lib)]));
+    assert_eq!(asks(&meta), vec![(commit_spec(&world, "lib", MAIN), false)]);
+    assert_eq!(resolved.git_fetches, vec![fetch("lib", &world.label("lib"), MAIN, false)]);
+    let locked_lib = locked.iter().find(|row| row.name == "lib").expect("the locked lib");
+    assert_eq!(row(&resolved, "lib", Some(&lib)).integrity, locked_lib.integrity, "the same commit and files");
+}
+
+/// The same lock with a private lib: the fetch with no token fails, and the resolve is refused `git_auth`, naming only
+/// the repo.
+#[tokio::test]
+async fn a_private_trusted_locked_row_with_no_trusted_path_is_refused() {
+    let (world, trees, locked) = shared_lib_lock(None).await;
+    let mut meta = GitMeta::new(Vec::new(), trees);
+    meta.private.insert(commit_spec(&world, "lib", MAIN));
+    let mut work = run(vec![registry_root(&deps("dependencies", &[("base", "^1")]))], &mut meta);
+    work.locked = locked;
+    let refusal = work.resolve().expect_err("refused");
+    assert_eq!(refusal.code, "git_auth");
+    assert_eq!(refusal.details.len(), 1);
+    assert!(refusal.details[0].contains(&world.label("lib")), "{:?}", refusal.details);
+    assert!(!refusal.details[0].contains(MAIN) && !refusal.details[0].contains(TOKEN), "{:?}", refusal.details);
+}
+
+/// A kept package gets no exception: its version and commit stay, its trusted locked lib is fetched with no token.
+#[tokio::test]
+async fn a_kept_package_keeps_its_commit_and_loses_the_token() {
+    let (world, trees, locked) = shared_lib_lock(Some("base")).await;
+    let mut meta = GitMeta::new(Vec::new(), trees);
+    let mut work = run(Vec::new(), &mut meta);
+    work.locked = locked;
+    work.kept = vec![PackageName::parse("base").expect("package")];
+    work.package_npm_names.insert(name("base"));
+    let resolved = work.resolve().expect("resolved");
+    let lib = world.identity("lib", MAIN);
+    assert_eq!(row_keys(&resolved), keys(&[("base", "1.0.0", ""), ("lib", "1.0.0", &lib)]));
+    assert_eq!(asks(&meta), vec![(commit_spec(&world, "lib", MAIN), false)]);
+    assert_eq!(resolved.git_fetches, vec![fetch("lib", &world.label("lib"), MAIN, false)]);
+}
+
+/// An untrusted git edge whose fetch gives the commit of a trusted locked row that no trusted edge reaches: the row
+/// is kept on the strength of that untrusted fetch (the same files), never of the fetch with the token.
+#[tokio::test]
+async fn an_untrusted_edge_to_a_trusted_locked_row_does_not_use_the_token_fetch() {
+    let (world, mut trees, locked) = shared_lib_lock(None).await;
+    // Another spec text than the locked edges: the edge fetches, and the default branch is the locked commit.
+    let default = world.spec("lib", "");
+    trees.push((default.clone(), world.tree(&default).await));
+    let mut meta = GitMeta::new(Vec::new(), trees);
+    // `base` comes first in the walk: lib is the locked row when the git edge reaches it.
+    let mut work = run(vec![registry_root(&deps("dependencies", &[("base", "^1"), ("lib", &default)]))], &mut meta);
+    work.locked = locked;
+    let resolved = work.resolve().expect("resolved");
+    let lib = world.identity("lib", MAIN);
+    assert_eq!(row_keys(&resolved), keys(&[("crm", "1.0.0", ""), ("base", "1.0.0", ""), ("lib", "1.0.0", &lib)]));
+    assert_eq!(asks(&meta), vec![(default, false)], "the untrusted fetch of the edge counts; no other fetch");
+    assert_eq!(resolved.git_fetches, vec![fetch("lib", &world.label("lib"), MAIN, false)]);
 }

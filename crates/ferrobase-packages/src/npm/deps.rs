@@ -294,7 +294,8 @@ struct Resolver<'a, 'm> {
     pins: BTreeMap<NpmName, NpmVersion>,
     lock: BTreeMap<Key, LockedRow>,
     lock_versions: BTreeMap<String, Vec<NpmVersion>>,
-    /// The git rows of the lock that a trusted fetch made (`git_trust`, RL11): an untrusted edge does not reuse one.
+    /// The git rows of the lock that a trusted fetch made (`git_trust`, RL11). Each one in the result that no trusted
+    /// path of this resolve reaches is fetched again untrusted at the end (`verify_locked`), whatever path added it.
     lock_trusted: BTreeSet<Key>,
     retry: Retry,
     /// A peer name must be picked again: the pass ends with `Again`.
@@ -308,9 +309,6 @@ struct Resolver<'a, 'm> {
     forced: BTreeMap<String, BTreeSet<String>>,
     failures: Vec<Failure>,
     warnings: BTreeSet<String>,
-    /// The trusted locked git rows (`lock_trusted`) that an untrusted edge reused in this pass, with their locked
-    /// closure: each must be trusted in the rows of the pass, else the pass runs again and they are fetched untrusted.
-    untrusted_reuse: BTreeSet<Key>,
 }
 
 impl<'a, 'm> Resolver<'a, 'm> {
@@ -342,7 +340,6 @@ impl<'a, 'm> Resolver<'a, 'm> {
             forced: BTreeMap::new(),
             failures: Vec::new(),
             warnings: BTreeSet::new(),
-            untrusted_reuse: BTreeSet::new(),
         }
     }
 
@@ -609,12 +606,10 @@ impl<'a, 'm> Resolver<'a, 'm> {
         let mut trust = if self.is_trusted(from) { Trust::Trusted } else { Trust::Untrusted };
         if let Some((git, version)) = self.locked_git(from, key, spec_text, spec) {
             let id = (key.as_str().to_owned(), RowKey::Git(git.clone()));
+            // An untrusted edge fetched the row first; with the raise, it reuses this locked row and its closure. A trusted
+            // locked row that an untrusted edge reuses is checked at the end (`verify_locked`).
             let closure: Vec<Key> = self.lock_closure(id.clone()).into_iter().filter(|row| self.lock_trusted.contains(row)).collect();
-            match trust {
-                Trust::Untrusted => self.untrusted_reuse.extend(closure),
-                // An untrusted edge fetched the row first; with the raise, it reuses this locked row and its closure.
-                Trust::Trusted => self.raise(&id, trust, closure),
-            }
+            self.raise(&id, trust, closure);
             if !self.rows.contains_key(&id) {
                 self.add_locked(id)?;
             }
@@ -654,8 +649,8 @@ impl<'a, 'm> Resolver<'a, 'm> {
     /// The locked row of a git entry `key` whose spec text is `spec_text` (P4): the target of the locked edge `key` of the
     /// row `from`, else of another locked row, with that spec text, to a sound row of the repo and the directory of
     /// `spec`, whose locked closure fits this platform. Any commit: a branch that moved keeps its locked commit. An
-    /// untrusted edge reuses no row that a trusted fetch made: with no lock it would fetch untrusted, so the lock does
-    /// not give it more than that fetch can (fail closed).
+    /// untrusted edge reuses a row that a trusted fetch made only when the last pass found its closure trusted;
+    /// else it fetches untrusted, as it would with no lock (fail closed).
     fn locked_git(&self, from: &Key, key: &NpmName, spec_text: &str, spec: &GitSpec) -> Option<(GitIdentity, String)> {
         let fits = |edge: &&Edge| {
             edge.range == spec_text && edge.name.is_none() && edge.git.as_ref().is_some_and(|git| GitRepo::spec_names(spec, git))
@@ -1203,14 +1198,17 @@ impl<'a, 'm> Resolver<'a, 'm> {
         }
         // Before the failures: a failure below a row that is fetched untrusted in error can go when the row is raised.
         let (rows, _) = self.lock_rows(&BTreeSet::new())?;
-        if self.trust_moved(&rows) {
+        let found = git_trust(&rows);
+        if self.trust_moved(&found) {
             return Ok(Pass::Again(self.retry));
         }
         if !self.failures.is_empty() {
             return self.drop_or_refuse();
         }
+        let verified = self.verify_locked(&found)?;
         let required = self.required();
         let (rows, mut git_fetches) = self.lock_rows(&required)?;
+        git_fetches.extend(verified);
         check_case(&rows)?;
         let mut warnings = self.warnings;
         warnings.extend(self.retry.dropped);
@@ -1218,22 +1216,73 @@ impl<'a, 'm> Resolver<'a, 'm> {
         Ok(Pass::Done(Resolved { rows, warnings: warnings.into_iter().collect(), git_fetches }))
     }
 
-    /// True when the trust of the git rows of this pass is not the trust of its rows (`git_trust`, RL11): a fresh git
-    /// row that a trusted path reaches was fetched untrusted, or a trusted locked row that an untrusted edge reused
-    /// has no trusted path. The next pass takes the trust of these rows. No change of the set (a branch that moved
+    /// True when a fresh git row that a trusted path of this pass reaches (`found`, the `git_trust` of its rows, RL11)
+    /// was fetched untrusted: the next pass takes `found` as the trusted set. No change of the set (a branch that moved
     /// between two fetches) ends the pass as it is: the rows below stay untrusted, which fails closed.
-    fn trust_moved(&mut self, rows: &[LockRow]) -> bool {
-        let found = git_trust(rows);
+    fn trust_moved(&mut self, found: &BTreeSet<Key>) -> bool {
         let raised = self
             .rows
             .iter()
             .any(|(id, node)| matches!(node, Node::Fresh { git: Some(_), trust: Trust::Untrusted, .. }) && found.contains(id));
-        let lowered = self.untrusted_reuse.iter().any(|id| !found.contains(id));
-        if (raised || lowered) && found != self.retry.trusted {
-            self.retry.trusted = found;
+        if raised && *found != self.retry.trusted {
+            self.retry.trusted = found.clone();
             return true;
         }
         false
+    }
+
+    /// Each locked git row of the result that a trusted fetch made (`lock_trusted`) and that no trusted path of this
+    /// resolve reaches (`found`), whatever path added it (a kept package, a reused registry row, a git edge): its
+    /// commit is fetched again untrusted, with no token, and must give the files of the lock (R6, RL11). A tree that an
+    /// untrusted fetch of this resolve gave for the same commit counts. Gives the git fetch of each.
+    ///
+    /// # Errors
+    /// `git_auth` when the untrusted fetch fails (the text names only the repo), `git_integrity_mismatch` when it gives
+    /// other files; the name budget.
+    fn verify_locked(&mut self, found: &BTreeSet<Key>) -> Result<Vec<(String, String, String, bool)>, DepsRefusal> {
+        let untrusted: Vec<(Key, GitIdentity, String)> = self
+            .rows
+            .iter()
+            .filter(|(id, node)| matches!(node, Node::Locked(_)) && self.lock_trusted.contains(*id) && !found.contains(*id))
+            .filter_map(|(id, _)| match (&id.1, self.lock.get(id)) {
+                (RowKey::Git(git), Some(locked)) => Some((id.clone(), git.clone(), locked.row.integrity.clone())),
+                _ => None,
+            })
+            .collect();
+        let mut fetches = Vec::new();
+        for (id, git, expected) in untrusted {
+            let label = format!("{}/{}", git.host(), git.repo());
+            let same = |tree: &GitTree| tree.identity == git && tree.name.as_str() == id.0 && tree.integrity.to_text() == expected;
+            let seen = self.retry.trees.iter().any(|((_, trusted), tree)| !trusted && tree.as_ref().is_ok_and(|tree| same(tree)));
+            if !seen {
+                let refused = |reason: String| {
+                    DepsRefusal::one(
+                        "git_auth",
+                        format!(
+                            "{}: the lock holds a commit of {label} that was fetched with a token, no trusted package reaches it now, \
+                             and a fetch with no token {reason}",
+                            clip(&id.0)
+                        ),
+                    )
+                };
+                let spec = GitSpec::parse_dep(&format!("git+https://{}", git.text()))
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| refused("cannot be made".to_owned()))?;
+                match self.git_tree(&spec, Trust::Untrusted)? {
+                    Ok(tree) if same(&tree) => {}
+                    Ok(_) => {
+                        return Err(DepsRefusal::one(
+                            "git_integrity_mismatch",
+                            format!("{}: a fetch with no token of the locked commit of {label} gives other files", clip(&id.0)),
+                        ));
+                    }
+                    Err(fail) => return Err(refused(format!("failed ({})", fail.code))),
+                }
+            }
+            fetches.push((id.0.clone(), label, git.sha().to_owned(), false));
+        }
+        Ok(fetches)
     }
 
     /// The lock rows of this pass, with `optional` for each row that `required` does not hold, and each git fetch.
