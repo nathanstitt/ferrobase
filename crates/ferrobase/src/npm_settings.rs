@@ -37,8 +37,12 @@ pub const KEYS: &[KeySpec] = &[
 /// The key of the hosts of the list secret `key`: `None` for a key that holds one value. Each repeated secret key of
 /// [`KEYS`] has one (a unit test checks it); the secret store and [`NpmSettings::resolve`] compare hosts by it.
 pub(crate) fn item_key_of(key: &str) -> Option<ferrobase_auth::config_secrets::ItemKey> {
-    matches!(key, "packages.npmTokens" | "packages.gitTokens")
-        .then_some(ferrobase_packages::npm::host_token_key as ferrobase_auth::config_secrets::ItemKey)
+    // A git host has the default port of its own scheme (80 for loopback, else 443); an npm host drops both.
+    match key {
+        "packages.npmTokens" => Some(ferrobase_packages::npm::host_token_key),
+        "packages.gitTokens" => Some(ferrobase_packages::npm::git::git_token_key),
+        _ => None,
+    }
 }
 
 /// The list keys among `secret_keys`, each with its host key function. Every path that makes an auth service calls it, so
@@ -149,6 +153,7 @@ fn git_settings(layers: &Layers, registry: &Registry, tokens: &[Zeroizing<String
 fn host_tokens<'a>(key: &str, items: &'a [Zeroizing<String>]) -> anyhow::Result<Vec<(usize, &'a str, &'a str)>> {
     let mut hosts = std::collections::BTreeSet::new();
     let mut found = Vec::with_capacity(items.len());
+    let item_key = item_key_of(key).unwrap_or(ferrobase_packages::npm::host_token_key);
     for (index, item) in items.iter().enumerate() {
         // An item without `=` can be a bare token: nothing of it is printed.
         let Some((host, token)) = item.split_once('=') else {
@@ -166,7 +171,7 @@ fn host_tokens<'a>(key: &str, items: &'a [Zeroizing<String>]) -> anyhow::Result<
             return Err(crate::invalid_config(format!("the setting {key}: the token of {name} holds a control character")));
         }
         // The one key that the secret store uses: `h` and `h:443` are one host.
-        if let Some(one) = ferrobase_packages::npm::host_token_key(host)
+        if let Some(one) = item_key(host)
             && !hosts.insert(one.clone())
         {
             return Err(crate::invalid_config(format!("the setting {key}: the host \"{}\" is given twice", clipped(&one))));
@@ -233,5 +238,18 @@ mod tests {
         let all: Vec<String> = registry.secret_keys().map(String::from).collect();
         let found: Vec<String> = super::repeat_keys_of(&all).into_keys().collect();
         assert_eq!(found.iter().map(String::as_str).collect::<std::collections::BTreeSet<_>>(), repeated);
+    }
+
+    /// The store keys a git token item as the git settings do: `localhost:443` is not `localhost`.
+    #[test]
+    fn a_git_token_item_has_the_key_of_the_git_settings() {
+        let git = super::item_key_of("packages.gitTokens").unwrap();
+        let npm = super::item_key_of("packages.npmTokens").unwrap();
+        assert_eq!((git("localhost:443"), npm("localhost:443")), (Some("localhost:443".to_owned()), Some("localhost".to_owned())));
+        assert_eq!(git("h.example:80"), Some("h.example:80".to_owned()));
+        assert!(super::item_key_of("packages.npmToken").is_none());
+        let items = ["localhost:443=a", "localhost=b"].map(|item| zeroize::Zeroizing::new(item.to_owned()));
+        assert_eq!(super::host_tokens("packages.gitTokens", &items).map(|found| found.len()).ok(), Some(2));
+        assert!(super::host_tokens("packages.npmTokens", &items).is_err(), "one npm host");
     }
 }

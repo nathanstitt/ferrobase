@@ -120,6 +120,14 @@ fn place(item: &str) -> Option<Place> {
     Some(Place { host, port, origin })
 }
 
+/// The one key of the host of an item of `packages.gitTokens`: the host in lower case, an IPv6 host in brackets, and the
+/// default port of its scheme dropped (80 for a loopback host, else 443). `None` when `item` is not a `host[:port]` of a
+/// git host. The secret store and [`GitSettings::with_token`] both compare hosts by this key.
+#[must_use]
+pub fn git_token_key(item: &str) -> Option<String> {
+    place(item).map(|place| place.key())
+}
+
 fn built_in(host: &str) -> Option<ForgeKind> {
     BUILT_IN.iter().find(|(name, _)| *name == host).map(|(_, kind)| *kind)
 }
@@ -184,12 +192,21 @@ impl GitSettings {
         Ok(self)
     }
 
-    /// Adds the token of `host[:port]` (`packages.gitTokens`).
+    /// Adds the token of `host[:port]` (`packages.gitTokens`). Add the hosts of `packages.gitHosts` first.
     ///
     /// # Errors
-    /// `invalid_config`: not a host, a host given twice.
+    /// `invalid_config`: not a host, a host that is not built in and has no item of `packages.gitHosts` (its token is
+    /// never sent), a host given twice.
     pub fn with_token(mut self, host: &str, token: Zeroizing<String>) -> Result<GitSettings, NpmError> {
-        let key = place(host).ok_or_else(|| bad_config("an item of packages.gitTokens does not start with a host or a host:port"))?.key();
+        let place = place(host).ok_or_else(|| bad_config("an item of packages.gitTokens does not start with a host or a host:port"))?;
+        let key = place.key();
+        let built_in = built_in(&place.host).is_some() && place.port.is_none();
+        if !built_in && !self.hosts.contains_key(&key) {
+            return Err(bad_config(format!(
+                "the host {} of packages.gitTokens is not built in and has no item of packages.gitHosts",
+                clip(&key)
+            )));
+        }
         if self.tokens.insert(key.clone(), token).is_some() {
             return Err(bad_config(format!("the host {} is given twice in packages.gitTokens", clip(&key))));
         }

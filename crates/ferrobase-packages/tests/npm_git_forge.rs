@@ -161,7 +161,11 @@ fn hop<'a>(repo: &GitRepo, settings: &'a GitSettings, to: &str, trust: Trust) ->
 
 #[test]
 fn the_token_goes_only_to_its_forge() {
-    let settings = with_tokens(&["github.com", "ghe.example", "git.example", "127.0.0.1:4000", "api.github.com", "codeload.github.com"]);
+    // `api.github.com` and `codeload.github.com` cannot have a token item: they are no git host.
+    let settings = with_tokens(&["github.com", "ghe.example", "git.example", "127.0.0.1:4000"]);
+    for host in ["api.github.com", "codeload.github.com"] {
+        assert!(settings.clone().with_token(host, Zeroizing::new("t".to_owned())).is_err(), "{host}");
+    }
     let github = repo("github:a/b");
     let own = Some("token of github.com");
     for to in ["https://github.com/a/b.git/info/refs", "https://api.github.com/repos/a/b/tarball/x", "https://API.github.com:443/"] {
@@ -296,6 +300,33 @@ fn settings_refuse_bad_items() {
         GitSettings::new(1).with_token("github.com", token()).and_then(|settings| settings.with_token("GitHub.com:443", token())),
         "a token twice",
     );
+    // A token of a host that is not built in and has no item of `packages.gitHosts` is never used: it is refused.
+    for unknown in ["gitub.com", "github.com:8443", "other.example", "git.example:8443"] {
+        refused(host("git.example", "gitea").and_then(|settings| settings.with_token(unknown, token())), unknown);
+    }
+    assert!(host("git.example:443", "gitea").and_then(|settings| settings.with_token("GIT.example", token())).is_ok());
+}
+
+/// The secret store keys an item of `packages.gitTokens` as the settings do: a loopback host has the default port 80, any
+/// other host 443, so `localhost:443` and `localhost` are two hosts, and `h.example:80` and `h.example` too.
+#[test]
+fn a_token_item_has_the_key_of_its_host() {
+    use ferrobase_packages::npm::git::git_token_key;
+    let table = [
+        ("GitHub.com", Some("github.com")),
+        ("github.com:443", Some("github.com")),
+        ("h.example:80", Some("h.example:80")),
+        ("h.example:8443", Some("h.example:8443")),
+        ("localhost", Some("localhost")),
+        ("localhost:80", Some("localhost")),
+        ("localhost:443", Some("localhost:443")),
+        ("127.0.0.1:4000", Some("127.0.0.1:4000")),
+        ("h.example.", None),
+        ("a/b", None),
+    ];
+    for (item, key) in table {
+        assert_eq!(git_token_key(item).as_deref(), key, "{item}");
+    }
 }
 
 #[test]
