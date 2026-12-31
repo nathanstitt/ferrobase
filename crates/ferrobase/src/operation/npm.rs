@@ -18,7 +18,7 @@ use ferrobase_packages::{
     },
     plan::PlanRefusal,
     rust_package::RustPackages,
-    solve::{Asked, AvailableRust, Chosen, ChosenReason, Fixed, Solution, SolveInput, solve},
+    solve::{Asked, AvailableRust, Chosen, ChosenReason, Fixed, Solution, SolveIndex, SolveInput, solve},
     version::PackageVersion,
 };
 use serde_json::{Value, json};
@@ -546,6 +546,45 @@ pub(crate) struct OtherChanges {
     pub(crate) uninstalled: Vec<PackageName>,
 }
 
+/// True when a package of the command from another source needs a peer that only its `peerSources` can give: the peer is
+/// required, not installed, not in the command and not a Rust package of the binary. The command then has npm work.
+pub(crate) fn needs_peer_source(other: &OtherChanges, installed: &[PackageRow], rust: &RustPackages) -> bool {
+    let present = |peer: &str| {
+        installed.iter().any(|row| row.name == peer)
+            || other.manifests.iter().any(|manifest| manifest.name == peer)
+            || rust.find(peer).is_some()
+    };
+    other
+        .manifests
+        .iter()
+        .any(|manifest| manifest.required_peers().into_iter().any(|peer| manifest.peer_sources.contains_key(peer) && !present(peer)))
+}
+
+/// The packages whose git `peerSources` are fetched trusted (R6): each installed package that does not come from npm, each
+/// package of the command from another source, and each package of a git spec of the command. A package from the
+/// registry is never one of them.
+fn git_trusted(
+    source: &NpmSource,
+    installed: &[PackageRow],
+    other: &OtherChanges,
+    git_trees: &BTreeMap<String, Arc<GitTree>>,
+) -> Result<BTreeSet<PackageName>, PlanRefusal> {
+    let invalid = |error: ferrobase_data::NameError| refusal("plan_internal_error", error.to_string());
+    let local = installed.iter().filter(|row| npm_of(row).is_none()).map(|row| row.name.as_str());
+    let mut trusted = local
+        .chain(other.manifests.iter().map(|manifest| manifest.name.as_str()))
+        .map(|name| PackageName::parse(name).map_err(invalid))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let mut index = source.clone();
+    for tree in git_trees.values() {
+        // A version that is no package version is no candidate of the solve.
+        let Some(version) = tree.meta.version.package_version() else { continue };
+        let manifest = index.manifest(&tree.name, &version).map_err(|error| PlanRefusal { code: error.code, details: vec![error.text] })?;
+        trusted.insert(PackageName::parse(&manifest.name).map_err(invalid)?);
+    }
+    Ok(trusted)
+}
+
 fn plan_blocking(
     source: &NpmSource,
     request: &OpRequest,
@@ -557,8 +596,9 @@ fn plan_blocking(
     // C2: a spec of the operator is trusted. The tree value is the first fetch's (C5); the apply checks the same value.
     let mut load_git =
         |spec: &GitSpec| source.git_tree(spec, Trust::Trusted).map_err(|error| PlanRefusal { code: error.code, details: vec![error.text] });
-    let work = classify(request, installed, &locked, &mut load_git)?;
-    if work.asked.is_empty() && work.removed.is_empty() {
+    let mut work = classify(request, installed, &locked, &mut load_git)?;
+    let needs_peer = needs_peer_source(other, installed, rust);
+    if work.asked.is_empty() && work.removed.is_empty() && !needs_peer {
         return Ok(None);
     }
     for tree in work.git_trees.values() {
@@ -575,17 +615,35 @@ fn plan_blocking(
         .collect();
     let staying: Vec<&PackageRow> =
         installed.iter().filter(|row| !work.named.contains(&row.name) && !replaced.contains(row.name.as_str())).collect();
-    let solution = if work.asked.is_empty() {
+    let solution = if work.asked.is_empty() && !needs_peer {
         Solution { chosen: Vec::new(), rust: Vec::new(), warnings: Vec::new() }
     } else {
         let mut fixed = staying.iter().map(|row| Ok(Fixed { manifest: stored_manifest(row)? })).collect::<Result<Vec<_>, PlanRefusal>>()?;
         fixed.extend(other.manifests.iter().map(|manifest| Fixed { manifest: manifest.clone() }));
         let mut available = available_rust(installed, rust)?;
         available.retain(|candidate| !replaced.contains(candidate.manifest.name.as_str()));
-        let input = SolveInput { binary: &binary, fixed: &fixed, available_rust: &available, asked: &work.asked, removed: &work.removed };
+        let trusted = git_trusted(source, installed, other, &work.git_trees)?;
+        let input = SolveInput {
+            binary: &binary,
+            fixed: &fixed,
+            available_rust: &available,
+            asked: &work.asked,
+            removed: &work.removed,
+            git_trusted: &trusted,
+        };
         let mut index = source.clone();
         solve(&input, &mut index).map_err(|error| PlanRefusal { code: error.code, details: vec![error.text] })?
     };
+    // A peer from a git `peerSources`: the source gave its tree to the solve. As a git spec of the command, it is refused
+    // when an installed package has its npm name.
+    for each in &solution.chosen {
+        if !work.git_trees.contains_key(each.npm.as_str())
+            && let Some(tree) = source.git_root(&each.npm)
+        {
+            refuse_installed(&tree.name, installed, &locked)?;
+            work.git_trees.insert(tree.name.as_str().to_owned(), tree);
+        }
+    }
 
     let mut roots = Vec::with_capacity(solution.chosen.len());
     let mut git_sources = BTreeMap::new();

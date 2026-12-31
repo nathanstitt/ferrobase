@@ -376,6 +376,22 @@ async fn a_git_dependency_of_a_git_package_is_trusted() {
     );
 }
 
+/// D6: the root of a git `peerSources` of a registry package is fetched untrusted, and so is each git dependency below it
+/// (R6): no fetch of the resolve is trusted and none sends the token.
+#[tokio::test]
+async fn a_git_dependency_of_an_untrusted_git_root_is_untrusted() {
+    let world = World::new().await;
+    let (crm_spec, mid_spec, lib_spec) = (world.spec("crm", ""), world.spec("mid", ""), world.spec("lib", "#main"));
+    let mut crm = GitTree::clone(&*world.tree(&crm_spec).await);
+    (crm.trust, crm.token) = (Trust::Untrusted, false);
+    let trees = vec![(mid_spec.clone(), world.tree(&mid_spec).await), (lib_spec.clone(), world.tree(&lib_spec).await)];
+    let mut meta = GitMeta::new(Vec::new(), trees);
+    let resolved = run(vec![git_root(&Arc::new(crm))], &mut meta).resolve().expect("resolved");
+
+    assert_eq!(asks(&meta), vec![(lib_spec, false), (mid_spec, false)]);
+    assert!(resolved.git_fetches.iter().all(|(_, _, _, token)| !token), "{:?}", resolved.git_fetches);
+}
+
 /// A locked edge of the same spec text keeps its commit after the branch moved: nothing is fetched (P4).
 #[tokio::test]
 async fn a_branch_dependency_keeps_its_locked_sha() {

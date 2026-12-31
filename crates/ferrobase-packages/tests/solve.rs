@@ -1,9 +1,10 @@
 //! The solver of package versions (plan 4g, Task 8): Q1 and SV1-SV10.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ferrobase_data::PackageName;
 use ferrobase_packages::manifest::{Capabilities, ClientParts, CompiledManifest, MANIFEST_FORMAT, ManifestCsp, PackageKind};
+use ferrobase_packages::npm::git::GitSpec;
 use ferrobase_packages::npm::{NpmName, NpmRange, NpmVersion, Request};
 use ferrobase_packages::solve::{
     Asked, AvailableRust, Budget, Chosen, ChosenReason, Fixed, NpmCandidate, Solution, SolveError, SolveIndex, SolveInput, solve,
@@ -83,6 +84,10 @@ struct Index {
     latest: BTreeMap<String, String>,
     /// The dist-tags that `pick` reads: tag to version. A tag that is not here picks the first version.
     tags: BTreeMap<String, String>,
+    /// The git sources: spec text to the npm name of the tree, whose version is in `packages`.
+    git: BTreeMap<String, String>,
+    /// Each `git_source` call: the spec text and the trust.
+    git_asked: Vec<(String, bool)>,
 }
 
 impl Index {
@@ -103,6 +108,12 @@ impl Index {
 }
 
 impl SolveIndex for Index {
+    fn git_source(&mut self, spec: &GitSpec, trusted: bool) -> Result<NpmName, SolveError> {
+        self.git_asked.push((spec.text().to_owned(), trusted));
+        let found = self.git.get(spec.text()).ok_or_else(|| SolveError { code: "git_not_found", text: spec.text().to_owned() })?;
+        Ok(npm(found))
+    }
+
     fn candidates(&mut self, npm_name: &NpmName) -> Result<Vec<NpmCandidate>, SolveError> {
         let versions = self.packages.get(npm_name.as_str()).map_or_default(Vec::as_slice);
         let latest = self.latest.get(npm_name.as_str());
@@ -158,7 +169,7 @@ fn run(
     removed: &[PackageName],
 ) -> Result<Solution, SolveError> {
     let binary = version(BINARY);
-    let input = SolveInput { binary: &binary, fixed, available_rust: rust, asked, removed };
+    let input = SolveInput { binary: &binary, fixed, available_rust: rust, asked, removed, git_trusted: &BTreeSet::new() };
     solve(&input, index)
 }
 
@@ -547,7 +558,8 @@ fn wide_index() -> Index {
 fn the_step_budget_stops_the_solve() {
     let binary = version(BINARY);
     let wanted = [asked("@acme/p00", "*")];
-    let input = SolveInput { binary: &binary, fixed: &[], available_rust: &[], asked: &wanted, removed: &[] };
+    let input =
+        SolveInput { binary: &binary, fixed: &[], available_rust: &[], asked: &wanted, removed: &[], git_trusted: &BTreeSet::new() };
 
     let error = solve_with_budget(&input, &mut wide_index(), Budget { steps: 50, manifests: 64 }).unwrap_err();
     assert_eq!(error.code, "no_solution", "{error}");
@@ -762,4 +774,76 @@ fn a_bad_peer_name_or_source_skips_the_version() {
         assert_eq!(error.code, "no_solution", "{error}");
         assert!(error.text.contains(code), "{error}");
     }
+}
+
+/// A registry `crm` whose peer `calendar` has the git source `github:acme/calendar`, and the tree of that spec.
+fn git_peer_index() -> Index {
+    let mut index = Index::default();
+    let spec = Spec { peers: &[("calendar", "^2")], sources: &[("calendar", "github:acme/calendar")], ..Spec::default() };
+    index.add_all("@acme/crm", "crm", &["1.0.0"], &spec).add_all("@acme/calendar", "calendar", &["2.1.0"], &Spec::default());
+    index.git.insert("github:acme/calendar".to_owned(), "@acme/calendar".to_owned());
+    index
+}
+
+/// D6: a `peerSources` value can be a git spec. The chosen peer has the version of the tree. The fetch is trusted only for a
+/// dependant of `git_trusted` (R6), and an installed peer reads no repo.
+#[test]
+fn a_git_peer_source_is_solved() {
+    let mut index = git_peer_index();
+    let solution = run(&mut index, &[], &[], &[asked("@acme/crm", "^1")], &[]).unwrap();
+    assert_eq!(
+        chosen(&solution),
+        [
+            ("calendar".to_owned(), "@acme/calendar".to_owned(), "2.1.0".to_owned(), peer_of("crm")),
+            ("crm".to_owned(), "@acme/crm".to_owned(), "1.0.0".to_owned(), ChosenReason::Asked),
+        ]
+    );
+    assert_eq!(index.git_asked, [("github:acme/calendar".to_owned(), false)], "a registry dependant is not trusted");
+
+    let mut index = git_peer_index();
+    let local = Spec { peers: &[("calendar", "^2")], sources: &[("calendar", "github:acme/calendar")], ..Spec::default() };
+    let installed = [fixed("extra", "1.0.0", &local)];
+    let (binary, trusted) = (version(BINARY), BTreeSet::from([name("extra")]));
+    let input = SolveInput { binary: &binary, fixed: &installed, available_rust: &[], asked: &[], removed: &[], git_trusted: &trusted };
+    let solution = solve(&input, &mut index).unwrap();
+    assert_eq!(chosen(&solution), [("calendar".to_owned(), "@acme/calendar".to_owned(), "2.1.0".to_owned(), peer_of("extra"))]);
+    assert_eq!(index.git_asked, [("github:acme/calendar".to_owned(), true)]);
+
+    let mut index = git_peer_index();
+    let installed = [fixed("calendar", "2.0.0", &Spec::default())];
+    run(&mut index, &installed, &[], &[asked("@acme/crm", "^1")], &[]).unwrap();
+    assert!(index.git_asked.is_empty(), "{:?}", index.git_asked);
+}
+
+/// A git repo is another source than the registry and than another repo: two `peerSources` that differ so are
+/// `package_name_taken` in both orders, and so is a tree with the npm name of another package of the solve. Two commits of
+/// one repo are one source.
+#[test]
+fn a_git_peer_source_does_not_hide_another_source() {
+    let dependant = |package: &str, source: &str| {
+        let sources = [("calendar", source)];
+        manifest(package, "1.0.0", &Spec { peers: &[("calendar", "^2")], sources: &sources, ..Spec::default() })
+    };
+    let solve_two = |first: &str, second: &str| {
+        let mut index = Index::default();
+        index.add_all("@acme/calendar", "calendar", &["2.1.0"], &Spec::default());
+        for spec in ["github:acme/calendar", "github:acme/calendar#v2", "github:a/b"] {
+            index.git.insert(spec.to_owned(), "@acme/calendar".to_owned());
+        }
+        index.add("@acme/crm", "1.0.0", dependant("crm", first)).add("@acme/todo", "1.0.0", dependant("todo", second));
+        run(&mut index, &[], &[], &[asked("@acme/crm", "^1"), asked("@acme/todo", "^1")], &[])
+    };
+    for (first, second) in
+        [("github:acme/calendar", "@acme/calendar"), ("@acme/calendar", "github:acme/calendar"), ("github:acme/calendar", "github:a/b")]
+    {
+        let error = solve_two(first, second).unwrap_err();
+        assert_eq!(error.code, "package_name_taken", "{first} and {second}: {error}");
+    }
+    solve_two("github:acme/calendar", "github:acme/calendar#v2").unwrap();
+
+    // The tree of the git source of `calendar` names the npm package of the command.
+    let mut index = git_peer_index();
+    index.git.insert("github:acme/calendar".to_owned(), "@acme/crm".to_owned());
+    let error = run(&mut index, &[], &[], &[asked("@acme/crm", "^1")], &[]).unwrap_err();
+    assert_eq!(error.code, "package_name_taken", "{error}");
 }

@@ -443,6 +443,22 @@ fn peer_sources_name_npm_packages_of_peers() {
     assert!(ok(&base()).peer_sources.is_empty());
 }
 
+/// D6, RL10: a value of `peerSources` is an npm name or a git spec of the command-line forms (a prefix is required).
+#[test]
+fn a_peer_source_may_be_a_git_spec() {
+    for spec in ["git+https://h/a/b#v1", "github:a/b"] {
+        assert_eq!(ok(&with_sources(json!({ "calendar": spec }))).peer_sources.get("calendar").map(String::as_str), Some(spec));
+    }
+    for spec in ["a/b", "git@h:a/b"] {
+        let error = refused(&with_sources(json!({ "calendar": spec })), "manifest_peer_sources");
+        assert_eq!(error.field, "peerSources.calendar", "{spec}");
+    }
+    let peers = json!({"ferrobase": "*", "cal": "^1", "cal2": "^1"});
+    let sources = json!({"cal": "github:a/b", "cal2": "github:a/b"});
+    let error = refused(&with(&[("peerVersions", peers), ("peerSources", sources)]), "manifest_peer_sources");
+    assert_eq!(error.field, "peerSources.cal2");
+}
+
 /// Final review I2: two keys of `peerSources` with one npm name are refused, and the message names both keys. The build
 /// takes the first optional peer that matches and `ferrobase types` the last, so a duplicate would give two answers.
 #[test]

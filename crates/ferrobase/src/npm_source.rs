@@ -344,7 +344,7 @@ impl NpmSource {
     }
 
     /// The tree of a git package of the solve.
-    fn git_root(&self, npm: &NpmName) -> Option<Arc<GitTree>> {
+    pub(crate) fn git_root(&self, npm: &NpmName) -> Option<Arc<GitTree>> {
         locked(&self.inner.git_roots).get(npm.as_str()).cloned()
     }
 
@@ -430,6 +430,13 @@ impl SolveIndex for NpmSource {
             text: format!("the registry has no version {version} of {}", npm.as_str()),
         })?;
         self.load_manifest(npm, meta)
+    }
+
+    fn git_source(&mut self, spec: &GitSpec, trusted: bool) -> Result<NpmName, SolveError> {
+        let tree = NpmSource::git_tree(self, spec, if trusted { Trust::Trusted } else { Trust::Untrusted })?;
+        let name = tree.name.clone();
+        self.add_git_root(tree);
+        Ok(name)
     }
 }
 

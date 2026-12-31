@@ -15,6 +15,7 @@ mod tree;
 
 pub use fetch::{Forge, HttpForge};
 pub use forge::{ForgeKind, GitRepo, GitRequest, GitSettings, Trust};
+pub(crate) use load::git_trust_without;
 pub use load::{GIT_BUDGET, GitTree, GitWork, MAX_REPOS, check_build, git_trust};
 pub use pick::{Picked, PickedKind, pick};
 pub use pktline::{Advertisement, MAX_REFS, MAX_REFS_BYTES, parse_advertisement};

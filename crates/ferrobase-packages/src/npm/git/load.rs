@@ -391,8 +391,14 @@ fn listed(paths: &[String]) -> String {
 /// path: a git row below it is not trusted. A row whose edges do not read reaches nothing (fail closed).
 #[must_use]
 pub fn git_trust(rows: &[LockRow]) -> BTreeSet<RowId> {
+    git_trust_without(rows, &BTreeSet::new())
+}
+
+/// [`git_trust`] where no path starts at a root of `untrusted`: the roots that this resolve fetched untrusted.
+pub(crate) fn git_trust_without(rows: &[LockRow], untrusted: &BTreeSet<RowId>) -> BTreeSet<RowId> {
     let by_id: BTreeMap<RowId, &LockRow> = rows.iter().map(|row| (row_id(row), row)).collect();
-    let mut stack: Vec<RowId> = rows.iter().filter(|row| row.package.is_some() && row.git.is_some()).map(row_id).collect();
+    let roots = rows.iter().filter(|row| row.package.is_some() && row.git.is_some());
+    let mut stack: Vec<RowId> = roots.map(row_id).filter(|id| !untrusted.contains(id)).collect();
     let mut trusted = BTreeSet::new();
     while let Some(id) = stack.pop() {
         let Some(row) = by_id.get(&id) else { continue };

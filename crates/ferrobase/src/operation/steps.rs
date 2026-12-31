@@ -747,19 +747,19 @@ async fn plan_inner(
     let mut npm_work: Option<(NpmSource, Option<NpmPlan>)> = None;
     // On a running server the caller holds the one-run mutex from here to the trim (rulings 17 and 18 of plan 4g), also for
     // a dry run; the hold compares the lock rows that the plan read (`NpmPlan::locked`) with the table.
-    if npm::involves_npm(request, &rows) {
+    // The packages of the command from another source are in the new set of the solve (a peer of either side).
+    let mut other = npm::OtherChanges::default();
+    for change in &asked.changes {
+        match change {
+            Change::Install(manifest, _) | Change::Upgrade(manifest, _) | Change::Downgrade(manifest, _) => {
+                other.manifests.push(manifest.clone());
+            }
+            Change::Uninstall(name) => other.uninstalled.push(name.clone()),
+        }
+    }
+    if npm::involves_npm(request, &rows) || npm::needs_peer_source(&other, &rows, &rust) {
         let source = off_the_workers(|| open_npm_source(app_dir, data, dir))?;
         *with_npm = true;
-        // The packages of the command from another source are in the new set of the solve (a peer of either side).
-        let mut other = npm::OtherChanges::default();
-        for change in &asked.changes {
-            match change {
-                Change::Install(manifest, _) | Change::Upgrade(manifest, _) | Change::Downgrade(manifest, _) => {
-                    other.manifests.push(manifest.clone());
-                }
-                Change::Uninstall(name) => other.uninstalled.push(name.clone()),
-            }
-        }
         let plan = npm::plan_npm(&source, request, &rows, &rust, &other).await.map_err(|refusal| npm::refused_of(&refusal))?;
         npm_work = Some((source, plan));
     }

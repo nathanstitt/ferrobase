@@ -12,6 +12,7 @@ use pubgrub::{
 };
 
 use crate::manifest::CompiledManifest;
+use crate::npm::git::{GitSpec, SubPath};
 use crate::npm::{NpmName, NpmVersion, Request, clip};
 use crate::version::{PackageVersion, VersionRange};
 
@@ -58,6 +59,9 @@ pub struct SolveInput<'a> {
     pub asked: &'a [Asked],
     /// Names that the operation uninstalls: absent from the new set.
     pub removed: &'a [PackageName],
+    /// The dependants whose git `peerSources` are fetched trusted (R6): the local packages, the Rust packages and the
+    /// operator git packages of the set and of the command. A registry-fetched manifest is never one of them.
+    pub git_trusted: &'a BTreeSet<PackageName>,
 }
 
 /// One version of an npm package as the index lists it.
@@ -89,6 +93,15 @@ pub trait SolveIndex: Send {
     /// # Errors
     /// The code of the fetch or of the manifest.
     fn manifest(&mut self, npm: &NpmName, version: &PackageVersion) -> Result<CompiledManifest, SolveError>;
+    /// Fetches the tree of the git spec of a `peerSources` value, `trusted` when its dependant is in
+    /// [`SolveInput::git_trusted`], and gives the npm name of the tree. From then on, `candidates` and `manifest` of that
+    /// name answer from the tree.
+    ///
+    /// # Errors
+    /// The code of the fetch; `git_spec_unsupported` for an index with no git source.
+    fn git_source(&mut self, spec: &GitSpec, _trusted: bool) -> Result<NpmName, SolveError> {
+        Err(SolveError { code: "git_spec_unsupported", text: format!("this solve reads no git source: {}", clip(spec.text())) })
+    }
 }
 
 /// Why the solve chose a package.
@@ -245,6 +258,27 @@ enum Source {
     Removed,
 }
 
+/// One value of `peerSources`.
+enum PeerSource {
+    Npm(NpmName),
+    Git(Box<GitSpec>),
+}
+
+impl PeerSource {
+    fn parse(text: &str, dependant: &PackageName) -> Result<PeerSource, SolveError> {
+        let git = GitSpec::parse_top(text).map_err(|error| bad_peer_source(dependant, &error.message))?;
+        match git {
+            Some(spec) => Ok(PeerSource::Git(Box::new(spec))),
+            None => NpmName::parse(text).map(PeerSource::Npm).map_err(|error| bad_peer_source(dependant, &error.message)),
+        }
+    }
+}
+
+/// The repo and the directory of a git spec: two commits of them are one source.
+fn git_location(spec: &GitSpec) -> (String, Option<String>) {
+    (spec.without_committish(), spec.committish.path.as_ref().map(SubPath::as_text))
+}
+
 /// The state of one solve. pubgrub's methods take `&self`, so the provider keeps it in a `Mutex` (ruling 25).
 struct State<'a, 'b> {
     input: &'a SolveInput<'b>,
@@ -254,6 +288,8 @@ struct State<'a, 'b> {
     loads: usize,
     /// The source of each package name that the solve knows.
     sources: BTreeMap<PackageName, Source>,
+    /// The repo and directory of each source that a git `peerSources` gave.
+    git_peers: BTreeMap<PackageName, (String, Option<String>)>,
     /// The edge of the request to each asked package: its set and the text of the request.
     asked: BTreeMap<PackageName, (Set, String)>,
     /// The candidates of each node, in the order of ruling 10.
@@ -281,6 +317,7 @@ impl<'a, 'b> State<'a, 'b> {
             steps: 0,
             loads: 0,
             sources: BTreeMap::new(),
+            git_peers: BTreeMap::new(),
             asked: BTreeMap::new(),
             candidates: BTreeMap::new(),
             deprecated: BTreeSet::new(),
@@ -389,12 +426,25 @@ impl<'a, 'b> State<'a, 'b> {
     /// The source of the peer `peer` of `dependant` (ruling 6): an installed package, an asked package or a known npm
     /// package, a package that the operation uninstalls, an available Rust package, else `peerSources` of the dependant.
     fn source_of(&mut self, peer: &PackageName, dependant: &PackageName, manifest: &CompiledManifest) -> Result<(), SolveError> {
-        let named = manifest.peer_sources.get(peer.as_str()).map(|text| npm_name(text, dependant)).transpose()?;
+        let named = manifest.peer_sources.get(peer.as_str()).map(|text| PeerSource::parse(text, dependant)).transpose()?;
         if let Some(source) = self.sources.get(peer) {
-            if let (Source::Npm { npm, by, .. }, Some(other)) = (source, &named)
-                && npm != other
-            {
-                return Err(name_taken(peer, (by, npm), (&format!("peerSources of {dependant}"), other)));
+            // A git value is compared with no fetch. A package of the command and an installed package are the operator's
+            // choice: any value agrees with them.
+            if let (Source::Npm { npm, by, asked }, Some(named)) = (source, &named) {
+                let location = self.git_peers.get(peer);
+                let differs = match named {
+                    PeerSource::Npm(other) if npm != other => {
+                        return Err(name_taken(peer, (by, npm), (&format!("peerSources of {dependant}"), other)));
+                    }
+                    PeerSource::Npm(_) => location.is_some(),
+                    PeerSource::Git(spec) => !asked && location != Some(&git_location(spec)),
+                };
+                if differs {
+                    return Err(SolveError {
+                        code: "package_name_taken",
+                        text: format!("the package {peer} has two sources: {by} and peerSources of {dependant} name different places"),
+                    });
+                }
             }
             return Ok(());
         }
@@ -406,9 +456,27 @@ impl<'a, 'b> State<'a, 'b> {
         } else if let Some(position) = input.available_rust.iter().position(|rust| rust.manifest.name == peer.as_str()) {
             self.candidates.insert(node, vec![input.binary.clone()]);
             Source::Rust(position)
-        } else if let Some(npm) = named {
+        } else if let Some(named) = named {
+            let by = format!("peerSources of {dependant}");
+            let npm = match named {
+                PeerSource::Npm(npm) => npm,
+                PeerSource::Git(spec) => {
+                    // R6: the fetch is trusted only for a dependant that the operator gave.
+                    let npm = self.index.git_source(&spec, input.git_trusted.contains(dependant))?;
+                    // The index now answers this npm name from the tree: no other source may have it.
+                    let taken = self.sources.iter().find(|(_, source)| matches!(source, Source::Npm { npm: other, .. } if *other == npm));
+                    if let Some((other, _)) = taken {
+                        return Err(SolveError {
+                            code: "package_name_taken",
+                            text: format!("{by} gives {} as the package {peer}, and it is the package {other}", npm.as_str()),
+                        });
+                    }
+                    self.git_peers.insert(peer.clone(), git_location(&spec));
+                    npm
+                }
+            };
             self.npm_candidates(peer, &npm)?;
-            Source::Npm { npm, by: format!("peerSources of {dependant}"), asked: false }
+            Source::Npm { npm, by, asked: false }
         } else {
             return Err(SolveError {
                 code: "peer_missing",
@@ -884,9 +952,8 @@ fn package_name(text: &str) -> Result<PackageName, SolveError> {
     PackageName::parse(text).map_err(|error| SolveError { code: "manifest_name", text: clip(&error.to_string()) })
 }
 
-fn npm_name(text: &str, dependant: &PackageName) -> Result<NpmName, SolveError> {
-    NpmName::parse(text)
-        .map_err(|error| SolveError { code: "manifest_peer_sources", text: format!("{dependant}: peerSources: {}", error.message) })
+fn bad_peer_source(dependant: &PackageName, message: &str) -> SolveError {
+    SolveError { code: "manifest_peer_sources", text: format!("{dependant}: peerSources: {message}") }
 }
 
 fn manifest_version(manifest: &CompiledManifest) -> Result<PackageVersion, SolveError> {

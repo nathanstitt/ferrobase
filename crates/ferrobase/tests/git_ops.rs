@@ -16,7 +16,7 @@ use std::{
     sync::Arc,
 };
 
-use common::npm_scene::{Fixture, Run, crm_version, crm_with, database, file, get, registry, registry_env, strings};
+use common::npm_scene::{Fixture, Run, crm_version, crm_with, database, file, get, libraries, package, registry, registry_env, strings};
 use common::start_app;
 use ferrobase_packages::npm::{
     fake::{FakeRegistry, RawEntry, raw_tgz},
@@ -38,6 +38,8 @@ const OTHER: &str = "7777777777777777777777777777777777777777";
 const LIB_MOVED: &str = "8888888888888888888888888888888888888888";
 /// `@acme/crm@0.9.0`.
 const OLDER: &str = "9999999999999999999999999999999999999999";
+/// `@acme/calendar@2.0.0` of the repo `acme/calendar`, tag `v2`.
+const CALENDAR: &str = "abababababababababababababababababababab";
 
 /// The files of `@acme/crm@1.0.0` of the npm scene, with `package_json` in place of its `package.json`.
 fn crm_files(package_json: Option<String>) -> Vec<(String, Vec<u8>)> {
@@ -139,6 +141,20 @@ fn repos() -> Vec<FakeRepo> {
             ],
         },
         FakeRepo {
+            parts: vec!["acme".to_owned(), "calendar".to_owned()],
+            refs: vec![("refs/tags/v2".to_owned(), CALENDAR.to_owned())],
+            peeled: Vec::new(),
+            head: None,
+            commits: vec![FakeCommit {
+                sha: CALENDAR.to_owned(),
+                files: vec![
+                    file("package.json", r#"{"name":"@acme/calendar","version":"2.0.0"}"#),
+                    file("manifest.ts", &manifest_of("calendar", "peerVersions: { ferrobase: '*' }")),
+                ],
+                comment: FakeComment::Sha,
+            }],
+        },
+        FakeRepo {
             parts: vec!["acme".to_owned(), "lib".to_owned()],
             refs: vec![("refs/tags/v1".to_owned(), LIB.to_owned())],
             peeled: Vec::new(),
@@ -150,6 +166,19 @@ fn repos() -> Vec<FakeRepo> {
             }],
         },
     ]
+}
+
+/// A manifest of the package `name`, at 2.0.0 for `calendar` and else 1.0.0, with the fields `fields`.
+fn manifest_of(name: &str, fields: &str) -> String {
+    let version = if name == "calendar" { "2.0.0" } else { "1.0.0" };
+    format!(
+        "import {{ defineManifest }} from '@ferrobase/client/manifest'\n\nexport default defineManifest({{ name: '{name}', version: '{version}', description: 'Test package {name}', {fields} }})\n"
+    )
+}
+
+/// The git spec of the tag `v2` of `acme/calendar`.
+fn calendar_spec(forge: &FakeForge) -> String {
+    format!("git+http://{}/acme/calendar#v2", forge.host_item())
 }
 
 /// The env of the registry and of the forge.
@@ -627,4 +656,55 @@ async fn a_hostile_archive_leaves_nothing() {
     let packages = fixture.data().join("packages");
     assert!(!fixture.data().join("escape.txt").exists() && !packages.join("escape.txt").exists(), "no file outside the store");
     assert!(common::npm_scene::entries_below(&packages.join("store/ftree-sha512"), 3).is_empty(), "no tree entry");
+}
+
+/// D6: a local operator package whose required peer is missing gets it from its git `peerSources`. The dependant is the
+/// operator's, so the fetch is trusted and reaches the private origin; no token item is set, so none is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_peer_comes_from_git() {
+    let (registry, forge) = (registry().await, forge().await);
+    let fixture = started();
+    let dir = fixture.root.path().join("agenda");
+    std::fs::create_dir(&dir).unwrap();
+    let fields = format!("peerVersions: {{ ferrobase: '*', calendar: '^2' }}, peerSources: {{ calendar: '{}' }}", calendar_spec(&forge));
+    std::fs::write(dir.join("manifest.ts"), manifest_of("agenda", &fields)).unwrap();
+
+    let value = fixture.op(&["install", dir.to_str().unwrap()], &env_of(&registry, &forge)).done();
+    let fetches: BTreeSet<String> = value["plan"]["npm"]["gitFetches"].as_array().unwrap().iter().map(Value::to_string).collect();
+    let host = forge.host_item();
+    let expected = json!({"name": "@acme/calendar", "repo": format!("{host}/acme/calendar"), "sha": CALENDAR, "token": false});
+    assert_eq!(fetches, BTreeSet::from([expected.to_string()]), "{value}");
+
+    let rows = strings(&database(fixture.data()), "SELECT origin, version, source FROM _packages WHERE name = 'calendar'", []);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0][..2], ["operator", "2.0.0"]);
+    let source: Value = serde_json::from_str(&rows[0][2]).unwrap();
+    assert_eq!(source["git"], json!(format!("git+http://{host}/acme/calendar")), "{source}");
+    assert_eq!((&source["ref"], &source["sha"]), (&json!("v2"), &json!(CALENDAR)), "{source}");
+    assert_eq!(lock_set(&fixture), BTreeSet::from([owned("@acme/calendar", "2.0.0", true)]));
+    drop(start_app(&fixture.app, fixture.data()));
+}
+
+/// D6, R6: the git `peerSources` of a registry package is fetched untrusted, so it cannot reach a private origin (the
+/// loopback fake): `git_host_unknown` before any request, and nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registry_peer_source_cannot_reach_a_private_forge() {
+    let forge = forge().await;
+    let mut crm = crm_with("2.0.0", &[("debug", "^4"), ("nanoid", "^5")]);
+    for entry in &mut crm.files {
+        if entry.0 == "manifest.ts" {
+            let text = String::from_utf8(entry.1.clone()).unwrap().replace("'@acme/calendar'", &format!("'{}'", calendar_spec(&forge)));
+            assert!(text.contains(&calendar_spec(&forge)), "{text}");
+            entry.1 = text.into_bytes();
+        }
+    }
+    let mut packages = libraries();
+    packages.push(package("@acme/crm", vec![crm], "2.0.0"));
+    let registry = FakeRegistry::start(packages).await;
+    let fixture = started();
+    let before = fixture.database_digest();
+    let run = fixture.op(&["install", "@acme/crm@2.0.0"], &env_of(&registry, &forge));
+    assert_eq!(run.refused(), "git_host_unknown", "{}", run.stdout);
+    assert_eq!(forge.requests(), Vec::new(), "no request on the forge");
+    assert_eq!(fixture.database_digest(), before);
 }

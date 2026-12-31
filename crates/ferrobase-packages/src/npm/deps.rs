@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use ferrobase_data::{GitIdentity, LockRow, PackageName};
 
-use super::git::{GitRepo, GitSpec, GitTree, Trust, git_trust};
+use super::git::{GitRepo, GitSpec, GitTree, Trust, git_trust, git_trust_without};
 use super::row_key::{RowId, RowKey, edge_id, row_id, row_label};
 use super::{
     DepSpec, Edge, EdgeTarget, FetchError, NpmError, NpmName, NpmRange, NpmVersion, Packument, Platform, Request, VersionMeta, clip,
@@ -372,7 +372,8 @@ impl<'a, 'm> Resolver<'a, 'm> {
                 continue;
             }
             let git = root.git.as_deref();
-            // A git root is a package of the operator: its git edges are fetched trusted (R6).
+            // The git edges of a git root are fetched with the trust of its tree (R6): trusted for a spec of the operator,
+            // untrusted for the git `peerSources` of a registry package.
             let checked = match git {
                 Some(tree) if tree.name != root.npm => Err(name_mismatch(root.npm.as_str(), tree)),
                 _ => self.checked(&root.npm, &root.meta, git),
@@ -380,7 +381,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
             match checked {
                 Ok(integrity) => {
                     let package = Some(root.package.as_str().to_owned());
-                    self.add_fresh(&root.npm, root.meta.clone(), integrity, package, git.map(|tree| (tree, Trust::Trusted)))?;
+                    self.add_fresh(&root.npm, root.meta.clone(), integrity, package, git.map(|tree| (tree, tree.trust)))?;
                 }
                 Err(fail) => {
                     let detail = format!("{}: {}", meta_label(&key, &root.meta), fail.reason);
@@ -1198,7 +1199,15 @@ impl<'a, 'm> Resolver<'a, 'm> {
         }
         // Before the failures: a failure below a row that is fetched untrusted in error can go when the row is raised.
         let (rows, _) = self.lock_rows(&BTreeSet::new())?;
-        let found = git_trust(&rows);
+        // A root that was fetched untrusted gives no trust in this resolve, though its row has a package.
+        let untrusted: BTreeSet<Key> = self
+            .input
+            .roots
+            .iter()
+            .filter(|root| root.git.as_ref().is_some_and(|tree| tree.trust == Trust::Untrusted))
+            .map(root_key)
+            .collect();
+        let found = git_trust_without(&rows, &untrusted);
         if self.trust_moved(&found) {
             return Ok(Pass::Again(self.retry));
         }
