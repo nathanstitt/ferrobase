@@ -911,6 +911,30 @@ async fn a_deleted_repo_stops_the_start() {
     }
     assert_eq!(fixture.database_digest(), digest);
     assert!(!tree_entry(&fixture, &crm).exists());
+    assert!(common::npm_scene::entries_below(&fixture.data().join("packages/store/tmp"), 1).is_empty(), "no temporary entry");
+}
+
+/// RL6: an operator row from git whose lock has no git root row at its version stops `package fetch` and a start with
+/// `storage`, which names the package; nothing is fetched and nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_git_operator_row_with_no_lock_root_stops_the_fill() {
+    let (registry, forge) = (registry().await, forge().await);
+    let fixture = started();
+    let env = env_of(&registry, &forge);
+    fixture.op(&["install", &crm_spec(&forge, "main")], &env).done();
+    fixture.lose_the_store(&["modules", "sources"]);
+    let conn = ferrobase_data::connection::open(fixture.data().join("db/data.sqlite")).unwrap();
+    assert_eq!(conn.execute("UPDATE _packages SET version = '1.0.1' WHERE name = 'crm'", []).unwrap(), 1);
+    drop(conn);
+    let (digest, before) = (fixture.database_digest(), forge.requests().len());
+
+    let text = "the operator row of \"crm\" at \"1.0.1\" is from git, and the lock has no git root row of it at that version";
+    let run = fixture.op(&["fetch"], &env);
+    assert_eq!(run.refused(), "storage", "{}", run.stdout);
+    assert_eq!(run.json()["message"], text, "{}", run.stdout);
+    let run = fixture.refused_start(&env);
+    assert!(run.stderr.contains(&format!("storage: {text}")), "{}\n{}", run.stdout, run.stderr);
+    assert_eq!((fixture.database_digest(), forge.requests().len()), (digest, before), "no write and no fetch");
 }
 
 /// R6, R15: a start after a restore (a backup set of a data directory with a stored git token, restored to a new data
@@ -942,7 +966,10 @@ async fn a_restored_untrusted_root_sends_no_token() {
     std::fs::copy(fixture.data().join("secret.key"), restored.data().join("secret.key")).unwrap();
 
     let before = forge.requests().len();
+    let digest = restored.database_digest();
     let run = restored.refused_start(&env);
+    assert_eq!(restored.database_digest(), digest, "the refused start writes nothing");
+    assert!(restored.store_entries().is_empty(), "{:?}", restored.store_entries());
     assert!(run.stderr.contains("package_store_missing") && run.stderr.contains("git_host_unknown"), "{}\n{}", run.stdout, run.stderr);
     assert_eq!(forge.requests().len(), before, "no request on the forge, so no token");
 

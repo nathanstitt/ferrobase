@@ -13,6 +13,7 @@ use crate::git_ops::{
 use std::{path::Path, sync::Arc};
 
 use common::npm_scene::{Fixture, Run, database, get, registry, strings};
+use ferrobase_sync::test_support::test_id;
 
 /// L1: an install from git on a running server, through its control socket: the route of the package answers with no
 /// restart.
@@ -33,7 +34,7 @@ const TOKEN: &str = "git-secret-token-1";
 /// The signed query of the redirect of each archive to the download host.
 const SIGNED: &str = "token=signed-secret-2";
 /// The texts that no output, record or backup file may hold.
-const SECRETS: [&str; 2] = [TOKEN, "signed-secret-2"];
+const SECRETS: [&str; 3] = [TOKEN, "signed-secret-2", "?token="];
 
 /// Each file below `dir`, with its bytes.
 fn files_below(dir: &Path) -> Vec<(String, Vec<u8>)> {
@@ -63,11 +64,12 @@ fn run_leaks(place: &str, run: &Run) -> Vec<String> {
 }
 
 /// R15, C9: each git path at `RUST_LOG=trace` (reqwest and hyper included): a dry run, an install, a failed install (404),
-/// `package fetch` of a lost store, `backup now`, and a start with `GET operator/packages`. The forge is private (a stored
-/// `packages.gitTokens` item) and redirects each archive to a second host of `packages.gitHosts` with a signed query.
-/// No stdout, no stderr, no plan or error of `_package_ops`, no `_packages.source`, no column of `_package_lock`, no
-/// answer and no file of the backup set holds the token or the signed query. The forge got the token on each request;
-/// the download host got none.
+/// `package fetch` of a lost store, `backup now`, and a start that fills a lost store, with `GET operator/packages` of a
+/// superuser. The forge is private (a stored `packages.gitTokens` item) and redirects each archive to a second host of
+/// `packages.gitHosts` with a signed query. No stdout, no stderr, no plan or error of `_package_ops`, no
+/// `_packages.source`, no column of `_package_lock`, no answer and no file of the backup set holds the token, the signed
+/// value or `?token=`. The set holds the `packages.gitTokens` row in its wrapped form only, and no `secret.key`. The forge
+/// got the token on each request; the download host got none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_token_leaks_at_trace() {
     let (registry, forge) = (registry().await, private_forge(TOKEN).await);
@@ -106,18 +108,34 @@ async fn no_token_leaks_at_trace() {
     assert_eq!(backup.code, Some(0), "{}\n{}", backup.stdout, backup.stderr);
     found.extend(run_leaks("backup now", &backup));
 
-    // `GET operator/packages` answers the `package.list` operation of the server, which `package list` asks beside it.
-    let serving = fixture.serve(&env);
+    // The token of a superuser is made after the change of the user (the first token makes the user).
     let data = fixture.data().to_path_buf();
-    let listed = ferrobase_log::spawn_blocking(move || {
-        let mut list = common::ferrobase(&["package", "list", "--json"]);
-        Run::of(list.arg("--data").arg(&data))
+    let superuser = ferrobase_log::spawn_blocking(move || {
+        common::token_for(&data, "ann");
+        let set = common::auth_json(&data, &["set-superuser", "--user", &test_id("ann"), "--on"], "");
+        assert_eq!(set["ok"], true, "{set}");
+        common::token_for(&data, "ann")
     })
     .await
     .unwrap();
-    assert_eq!(listed.code, Some(0), "{}\n{}", listed.stdout, listed.stderr);
-    assert!(listed.stdout.contains("\"crm\""), "{}", listed.stdout);
-    found.extend(run_leaks("the package list of the server", &listed));
+    // The start fills a lost store too, at trace.
+    fixture.lose_the_store(&["modules", "sources"]);
+    let served_before = download.requests().len();
+    let serving = fixture.serve(&env);
+    assert!(download.requests().len() > served_before, "the start fill fetched the archives");
+    let url = serving.url("/api/ferrobase/v1/operator/packages");
+    let (status, packages) = ferrobase_log::spawn_blocking(move || {
+        let response = match ureq::get(&url).set("authorization", &format!("Bearer {superuser}")).call() {
+            Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+            Err(error) => panic!("GET operator/packages: {error}"),
+        };
+        (response.status(), response.into_string().unwrap())
+    })
+    .await
+    .unwrap();
+    assert_eq!(status, 200, "{packages}");
+    assert!(packages.contains("\"crm\""), "{packages}");
+    found.extend(leaks("GET operator/packages", packages.as_bytes()));
     serving.signal(nix::sys::signal::Signal::SIGTERM);
     let (_, lines) = serving.exit();
     assert!(lines.iter().any(|line| line.contains("DEBUG")), "serve logs at debug and below");
@@ -140,6 +158,14 @@ async fn no_token_leaks_at_trace() {
     for (path, bytes) in &set {
         found.extend(leaks(path, bytes));
     }
+    // Item (b), as `packages.npmTokens`: the set holds the row of `packages.gitTokens` in its wrapped form only, and no
+    // key file that unwraps it.
+    assert!(set_paths.iter().all(|path| !path.ends_with("secret.key") && !path.ends_with(".env")), "{set_paths:?}");
+    let set_db = set_paths.iter().find(|path| path.ends_with("/db.sqlite")).unwrap_or_else(|| panic!("no db.sqlite: {set_paths:?}"));
+    let set_conn = ferrobase_data::connection::open_with_flags(set_db.as_str(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let wrapped: Vec<u8> = set_conn.query_row("SELECT value FROM _secrets WHERE key = 'packages.gitTokens'", [], |row| row.get(0)).unwrap();
+    assert!(!wrapped.is_empty() && leaks("the wrapped row", &wrapped).is_empty(), "the row is wrapped");
+    assert!(!String::from_utf8_lossy(&wrapped).contains(&forge.host_item()), "the wrapped row holds no item text");
     assert_eq!(found, Vec::<String>::new());
 
     let to_forge = forge.requests();
