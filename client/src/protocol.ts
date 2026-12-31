@@ -489,7 +489,8 @@ export type ServerErrorCode =
 export class FerrobaseError extends Error {
     /**
      * A `ServerErrorCode`, or a code of the client: `offline`, `aborted` (a sign-in in this browser came before the
-     * server answered a sign-out, which gave way; the session can still be live), `unknown_outcome`, `frame_too_large` (a write
+     * server answered a sign-out, which gave way; the session can still be live), `invalid_url` (`new WebSocket` refused
+     * the URL: the connection stopped for good), `unknown_outcome`,`frame_too_large` (a write
      * or a `where` whose frame is larger than the server takes, which `ready.limits.maxFrameBytes` tells),
      * `unsupported_expression`
      * (a `where` that the adapter cannot send), `kind_mismatch` (a `where` that compares values of two kinds: text,

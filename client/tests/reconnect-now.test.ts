@@ -132,9 +132,41 @@ describe('reconnectNow', () => {
         expect(sockets).toHaveLength(1)
     })
 
-    it('a socket factory that throws one time is a failed attempt: a reconnect is armed, and reconnectNow connects', async () => {
+    it.each(['http://server.test/sync', 'server.test/sync', '/sync', ''])('connect() throws at the call for the url %j, and makes no socket', (url) => {
+        const factory = vi.fn(fakeSockets().factory)
+        const call = () => connect({ url, auth: () => fakeToken('alice'), webSocketFactory: factory })
+        expect(call).toThrow(TypeError)
+        expect(call).toThrow('ws://')
+        expect(factory).not.toHaveBeenCalled()
+    })
+
+    it.each(['SyntaxError', 'SecurityError'])('a %s of the default factory stops the connection for good, with no retry timer', async (name) => {
+        let made = 0
+        vi.stubGlobal(
+            'WebSocket',
+            class {
+                constructor() {
+                    made += 1
+                    throw new DOMException('refused', name)
+                }
+            }
+        )
+        const reported: unknown[] = []
+        const connection = connect({ url: 'WSS://server.test/sync', auth: () => fakeToken('alice'), onProtocolError: (error) => reported.push(error) })
+        connections.push(connection)
+        await advance(0)
+        expect(reported).toEqual([expect.objectContaining({ code: 'invalid_url', message: expect.stringContaining('refused') })])
+        expect([connection.status(), vi.getTimerCount()]).toEqual(['closed', 0])
+        connection.reconnectNow()
+        await advance(60_000)
+        expect(made).toBe(1)
+    })
+
+    it.each([
+        ['an Error', new Error('the socket factory failed')],
+        ['a SyntaxError', new DOMException('the socket factory failed', 'SyntaxError')],
+    ])('a custom socket factory that throws %s one time is a failed attempt: a reconnect is armed, and reconnectNow connects', async (_, failure) => {
         const { sockets, factory } = fakeSockets()
-        const failure = new Error('the socket factory failed')
         let made = 0
         const reported: unknown[] = []
         const connection = connect({

@@ -603,6 +603,12 @@ interface PendingWrite {
  */
 export const RECONNECT_DELAYS_MS: readonly number[] = Object.freeze([250, 500, 1000, 2000, 5000, 10_000])
 
+/** `new WebSocket` throws these for the URL only (a bad URL; `ws:` from an `https:` page): a retry gets the same. */
+function refusesUrl(error: unknown): boolean {
+    const name = (error as { name?: unknown } | null)?.name
+    return name === 'SyntaxError' || name === 'SecurityError'
+}
+
 /**
  * The waits of the back-off of `connect`: {@link RECONNECT_DELAYS_MS} when `given` is left out, else a copy of `given`
  * (a later change of the caller's array does not reach the connection). A list that is empty or holds a value that is
@@ -733,6 +739,11 @@ export function sendStateOf(connection: Connection): SendState {
 }
 
 export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptions): Connection<R> {
+    // At the call, not at the first socket, which comes later when the token is a promise. Not `new URL`: the URL of
+    // older React Native throws on `protocol`.
+    if (!/^wss?:\/\//i.test(options.url)) {
+        throw new TypeError(`connect: the url must start with ws:// or wss://, not ${JSON.stringify(options.url)}`)
+    }
     let socket: WebSocket | null = null
     let state: ConnectionStatus = 'connecting'
     const readyListeners = new Set<(resumed: boolean) => void>()
@@ -2308,9 +2319,20 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
             try {
                 openSocket(token)
             } catch (error) {
-                // The socket could not be made (a factory that throws, a URL that `WebSocket` refuses): a failed
-                // attempt, with the back-off, so that a timer is armed and `reconnectNow` can end its wait.
-                report(new FerrobaseError('offline', `The socket could not be made: ${error instanceof Error ? error.message : String(error)}`))
+                const message = `The socket could not be made: ${error instanceof Error ? error.message : String(error)}`
+                if (options.webSocketFactory === undefined && refusesUrl(error)) {
+                    state = 'closed'
+                    // In a later turn: at the first attempt `connect` has not returned, and has not made all of its watches.
+                    later(() => {
+                        if (!stopped) {
+                            failPermanently(new FerrobaseError('invalid_url', message))
+                        }
+                    })
+                    return
+                }
+                // A factory that throws: a failed attempt, with the back-off, so that a timer is armed and
+                // `reconnectNow` can end its wait.
+                report(new FerrobaseError('offline', message))
                 failed()
             }
         }
