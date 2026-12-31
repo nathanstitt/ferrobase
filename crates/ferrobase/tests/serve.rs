@@ -551,6 +551,24 @@ async fn sigterm_closes_each_sync_socket_with_1001_before_the_database_closes() 
     assert!(status.success(), "SIGTERM ends serve with success: {status:?}");
 }
 
+/// An orderly stop ends the runtime while its tasks can still hold the rooms, such as the task of a connection that a
+/// client keeps open: that is no death of the Yjs writer.
+#[cfg(unix)]
+#[test]
+fn an_orderly_stop_writes_no_writer_error() {
+    let data = ferrobase_testlog::private_tempdir();
+    let logged = crate::stored_settings::Logged::start(serve_command(Path::new(EXAMPLE), data.path()));
+    let crate::stored_settings::Logged { mut server, stderr } = logged;
+    // The agent holds the connection of this request until the end of the test.
+    let agent = ureq::Agent::new();
+    agent.get(&format!("{}/", server.url)).call().unwrap().into_string().unwrap();
+    sigterm(&server.child);
+    let status = wait_guarded(&mut server.child).unwrap_or_else(|message| panic!("{message}"));
+    let lines = stderr.join().unwrap();
+    assert!(status.success(), "{status:?}: {lines:?}");
+    assert!(!lines.iter().any(|line| line.contains("the Yjs writer task ended")), "{lines:?}");
+}
+
 /// Spec section 8.10: SIGTERM during the start, after the database opened and before the ready line, is an orderly
 /// stop too: the process ends with success, the mark of an open database is gone, and the next start keeps the id.
 /// The seam is the hidden test flag `--test-hold-start`: after the event "database open", the start waits for a line

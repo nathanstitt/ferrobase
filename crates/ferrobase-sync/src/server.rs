@@ -1467,11 +1467,6 @@ impl Hub {
         self.set_generation(schema_version, String::new());
     }
 
-    /// Ends the Yjs writer of the rooms: for a backend that is given up, as at a start that failed.
-    pub fn stop_writer(&self) {
-        self.rooms.stop_writer();
-    }
-
     /// Runs the start-up text pass (ruling 63): each document whose derived text is behind its appends is written. The
     /// pass writes rows, so call it after `attach`, and after the server code of the database can run those writes.
     pub fn write_stale_texts(&self) {

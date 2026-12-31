@@ -23,6 +23,7 @@ use ferrobase_migrate::{MigrationFile, PackageMigrations, ShapeCheckError, Shape
 use ferrobase_packages::rust_package::RustPackages;
 use ferrobase_sync::{
     limits::{HubConfig, Limits},
+    rooms::Rooms,
     server::{CLOSE_GOING_AWAY, CLOSE_SERVICE_RESTART, Hub},
     time::Timer,
 };
@@ -584,6 +585,7 @@ impl Backend {
         tokio::pin!(limit);
         let (code, reason) = stop.close();
         let Backend { hub, database, pool, jobs, after, cron, auth, files, mail, push, rust, js_listeners, user_changes, .. } = self;
+        let _writer = WriterStop::new(&hub);
         tokio::select! {
             biased;
             () = hub.close_all(code, reason) => {}
@@ -658,26 +660,20 @@ impl Backend {
     }
 }
 
-/// The hub of a start that is not complete. A drop before [`UnfinishedStart::done`] (a refused step, or a start that a
-/// signal gives up) stops the Yjs writer: the runtime then ends while its tasks still hold the rooms.
-pub(crate) struct UnfinishedStart(Option<Arc<Hub>>);
+/// Stops the Yjs writer of a backend at its drop. The backend holds it until it is given up: at a stop, and at a start
+/// that fails. The runtime can end then while its tasks (a connection that a client keeps open, a job runner) still hold
+/// the rooms, and the writer must not report that as its death.
+pub(crate) struct WriterStop(Arc<Rooms>);
 
-impl UnfinishedStart {
-    pub(crate) fn new(hub: Arc<Hub>) -> UnfinishedStart {
-        UnfinishedStart(Some(hub))
-    }
-
-    /// The start is complete: the writer goes on.
-    pub(crate) fn done(mut self) {
-        self.0 = None;
+impl WriterStop {
+    pub(crate) fn new(hub: &Hub) -> WriterStop {
+        WriterStop(hub.rooms().clone())
     }
 }
 
-impl Drop for UnfinishedStart {
+impl Drop for WriterStop {
     fn drop(&mut self) {
-        if let Some(hub) = &self.0 {
-            hub.stop_writer();
-        }
+        self.0.stop_writer();
     }
 }
 
@@ -1297,7 +1293,7 @@ pub(crate) fn finish_backend(
         }
         Err(failure) => {
             // The hub can hold the pool, and the pool the database: neither is used again.
-            hub.stop_writer();
+            hub.rooms().stop_writer();
             hub.attach_server_code(Arc::new(ferrobase_data::NoServerCode));
             drop(pool);
             match shutdown_within(database, |end| end.recv_timeout(STOP_LIMIT)) {

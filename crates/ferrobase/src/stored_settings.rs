@@ -421,7 +421,7 @@ pub(crate) fn locked_endpoints(layers: &Layers, registry: &Registry, sections: &
         .collect()
 }
 
-/// Drops the rows of [`locked_endpoints`] and then those that [`sections_to_drop`] names from the layer (never from the
+/// Drops the rows of `locked_endpoints` and then those that [`sections_to_drop`] names from the layer (never from the
 /// table), with one `error` line for each section and reason. Gives the dropped keys with the reason.
 pub fn fall_back(
     layers: &mut Layers,

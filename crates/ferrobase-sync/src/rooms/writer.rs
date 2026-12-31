@@ -147,7 +147,7 @@ struct WriterEnd(Weak<Rooms>);
 
 impl Drop for WriterEnd {
     fn drop(&mut self) {
-        // A start that failed drops the runtime while a task of it can still hold the rooms; it stopped the writer first.
+        // A stop, or a failed start, ends the runtime while a task of it can still hold the rooms; it stops the writer first.
         if self.0.upgrade().is_some_and(|rooms| !rooms.writer_stopped()) {
             tracing::error!(code = "storage", "the Yjs writer task ended while its rooms live; no later Yjs batch commits");
         }

@@ -143,6 +143,8 @@ pub struct Instance {
     user_changes: Arc<ferrobase_auth::UserChanges>,
     database: Arc<Database>,
     live: Arc<live::Live>,
+    /// Stops the Yjs writer when the instance ends.
+    writer: crate::backend::WriterStop,
     /// The log delivery. Before `lock`, so that it drops (and stops) before the lock is released.
     log: Option<log_service::LogGuard>,
     /// The `org` span of a supervised instance (plan 9-1, ruling 16); `Span::none()` for `serve`.
@@ -354,7 +356,7 @@ impl Instance {
             calls,
             config,
             user_changes,
-            unfinished,
+            writer,
         } = crate::start(app_dir, data, listen, source_maps, prebuilt, settings, parts).await?;
         let listener_port = match &embedding {
             Embedding::Standalone { .. } | Embedding::Supervised { .. } => {
@@ -728,8 +730,8 @@ impl Instance {
             span,
             org_log,
             lock,
+            writer,
         };
-        unfinished.done();
         Ok(Opened { instance, ready })
     }
 
@@ -959,6 +961,7 @@ impl Instance {
             user_changes,
             database,
             live,
+            writer: _writer,
             log,
         } = self;
         // A local after `_lock`, so that it drops before the lock also at an early return.

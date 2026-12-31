@@ -663,8 +663,9 @@ impl Rooms {
         });
     }
 
-    /// Ends the writer task: for a backend that is given up, as at a start that failed. No later batch commits.
-    pub(crate) fn stop_writer(&self) {
+    /// Ends the writer task: for a backend that is given up, at its stop or at a start that failed. No later batch
+    /// commits.
+    pub fn stop_writer(&self) {
         self.writer_stopped.store(true, Ordering::Release);
         self.wake.notify_one();
     }

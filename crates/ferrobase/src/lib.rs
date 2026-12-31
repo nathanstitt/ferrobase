@@ -1329,8 +1329,8 @@ struct Started {
     jobs: Arc<Jobs>,
     /// The after runner (ruling 8 of g88): its drop stops it, before the database closes.
     after: Arc<Jobs>,
-    /// Stops the Yjs writer when the open of the instance fails after the start.
-    unfinished: backend::UnfinishedStart,
+    /// Stops the Yjs writer at the end of the instance, and when its open fails.
+    writer: backend::WriterStop,
     /// The cell of the changes of `users`: the close waits for its worker before the database closes.
     user_changes: Arc<ferrobase_auth::UserChanges>,
     /// The scheduler of the cron: its drop stops it, before the job runner. `None` for a backend that starts none (a seed
@@ -1913,8 +1913,9 @@ async fn start(
         pre_migration.as_ref(),
     )
     .map_err(StartFailure::into_error)?;
-    // Each later step can fail, or a signal can give up the start: then the writer of the hub stops with no error line.
-    let unfinished = backend::UnfinishedStart::new(hub.clone());
+    // From here a later step can fail, or a signal can give up the start: then the writer of the hub stops with no error
+    // line.
+    let writer = backend::WriterStop::new(&hub);
     // Before the control socket binds and before the router serves: no admin write of an org of a shard changes a key of
     // the shard or of its supervisor, and no setup token exists (plan 9-1, ruling 3).
     if let Some(held) = held {
@@ -2349,7 +2350,7 @@ async fn start(
     };
     let reloader = Arc::new(reloader);
     Ok(Started {
-        unfinished,
+        writer,
         log,
         lock,
         database,

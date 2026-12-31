@@ -123,7 +123,7 @@ pub(super) fn deployment_source<'a>(
 }
 
 /// The layers of the start with the stored rows `rows` in place of those of the start. A row off the allowlist is in no
-/// layer, and neither is an endpoint that [`locked_endpoints`] leaves out.
+/// layer, and neither is an endpoint that `locked_endpoints` leaves out.
 fn layers_with(snapshot: &ConfigSnapshot, rows: &BTreeMap<String, Value>) -> Layers {
     let mut layers = snapshot.layers.clone();
     layers.stored = rows
