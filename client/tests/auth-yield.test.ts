@@ -495,6 +495,32 @@ describe('web: the steal and the wait state (G175)', () => {
         await holder.taken
     })
 
+    it('a steal that races the grant of the queued request: the lock stays held while the sign-in request runs', async () => {
+        const holder = await rawHolder()
+        // The holder releases in the same ms as the steal timer, and before it: the timer of the release is made first.
+        setTimeout(() => holder.end(), SIGN_IN_STEAL_MS)
+        // Chromium runs the callback of a grant in a later task. Node runs it at the grant: here each callback runs in a
+        // later task, so that the steal can come after the grant of the queued request and before its callback.
+        const locks = navigator.locks
+        const request = locks.request.bind(locks) as (...args: unknown[]) => Promise<unknown>
+        vi.spyOn(locks, 'request').mockImplementation(((...args: unknown[]) => {
+            const callback = args[args.length - 1] as (lock: Lock | null) => unknown
+            const later = (lock: Lock | null) => new Promise((ran) => setImmediate(ran)).then(() => callback(lock))
+            return request(...args.slice(0, -1), later)
+        }) as typeof locks.request)
+        const release = deferred<Response>()
+        const { auth, fake } = tab({ [SIGN_IN]: () => release.promise }, memoryStorage())
+        const entering = outcomeOf(auth.signIn('a', 'pw'))
+        await vi.advanceTimersByTimeAsync(SIGN_IN_STEAL_MS)
+        await Promise.race([fake.until(`sent ${SIGN_IN}`), entering])
+        expect(fake.sent()).toEqual([SIGN_IN])
+        expect((await locks.query()).held?.map((lock) => lock.name)).toEqual([REFRESH_LOCK])
+        release.resolve(json(answer('A', 's1')))
+        expect(await entering).toBeNull()
+        vi.mocked(locks.request).mockRestore()
+        expect(auth.state).toBe('signedIn')
+    })
+
     it('two sign-ins at once: each ends signed in, one after the other', async () => {
         const plainStorage = memoryStorage()
         const signIns = gate(() => answer('A', 's1'))

@@ -166,14 +166,17 @@ export function cookieLock(options: { onWaiting: (waiting: boolean) => void }): 
                     if (counted) changeWaiting(-1)
                     return true
                 }
-                // The lock stays held until `work` ends.
-                const run = async () => {
-                    if (!start()) return
-                    try {
-                        resolve(await work())
-                    } catch (error) {
-                        reject(error)
-                    }
+                let stealing = false
+                // The run of `work`, after its start.
+                let ongoing: Promise<void> | null = null
+                // The lock stays held until `work` ends. The steal can come after the grant of the queued request and
+                // before its callback: the steal then takes the lock from the sign-in itself. Each grant after the start
+                // waits for the work, so that the request that holds the lock at that time keeps it.
+                const run = (): Promise<void> => {
+                    if (ongoing !== null) return ongoing
+                    if (!start()) return Promise.resolve()
+                    ongoing = work().then(resolve, reject)
+                    return ongoing
                 }
                 const failed = (error: unknown) => {
                     if (start()) reject(error)
@@ -182,12 +185,16 @@ export function cookieLock(options: { onWaiting: (waiting: boolean) => void }): 
                     counted = true
                     changeWaiting(1)
                     // The request in the queue gets no `signal` (see `yielding`): after a steal it stays in the queue,
-                    // and ends at its grant.
-                    locks.request(REFRESH_LOCK, run).catch(failed)
+                    // and ends at its grant. When the steal took the lock from it, the steal runs `work`.
+                    locks.request(REFRESH_LOCK, run).catch((error: unknown) => {
+                        if (!stealing) failed(error)
+                    })
                     // A holder that did not give way in time is frozen, or has no channel: the sign-in takes its lock.
                     // The browser can still keep the cookie of a late answer of the holder (limit A in the README).
                     timer = setTimeout(() => {
-                        if (!started) locks.request(REFRESH_LOCK, { steal: true }, run).catch(failed)
+                        if (started) return
+                        stealing = true
+                        locks.request(REFRESH_LOCK, { steal: true }, run).catch(failed)
                     }, SIGN_IN_STEAL_MS)
                 }
                 // The callback gets null when the lock is held: the sign-in then waits in the queue.
