@@ -629,7 +629,8 @@ fn fetch_missing(source: &NpmSource, missing: &[LockRow], trusted: &BTreeSet<Row
     Ok(fetched)
 }
 
-/// The module tree of the lock rows, the link `sources/<package>/<version>` of each operator package from npm, and the
+/// The module tree of the lock rows, the link `sources/<package>/<version>` of each operator package from npm (from git:
+/// `<version>-git-<16 hex of its commit>`, `source_link_name`), and the
 /// check of each `app` edge against the pins of the app: a pin that is gone stops (`npm_pin_missing`), a pin outside the
 /// range of its edge is a warning. Blocks.
 ///
@@ -640,8 +641,9 @@ fn make_tree(data: &Path, app: &Path, lock: &[LockRow], operator: &[NpmOperator]
     let modules = Modules::open(data)?;
     modules.materialize(&store, lock, app).map_err(|error| anyhow::anyhow!("{error}"))?;
     for (package, npm, version, git) in operator {
-        // The entry of a git root row is named by its identity too.
-        modules.link_source(package, version.as_str(), &modules.package_dir(npm, version, git.as_ref()))?;
+        // The entry of a git root row is named by its identity, and its link by its version and its commit.
+        let link = ferrobase_packages::npm::identity_link_name(version.as_str(), git.as_ref());
+        modules.link_source(package, &link, &modules.package_dir(npm, version, git.as_ref()))?;
     }
     let pins = crate::app::npm_pins(app)?;
     let mut warnings = Vec::new();

@@ -312,7 +312,8 @@ enum TreeSource<'a> {
 }
 
 /// The operator package of an npm or a git row: its directory is the link `<data>/packages/sources/<name>/<version>`
-/// (ruling 16 of plan 4g), which names the package directory of the module tree. A link that is gone, or a directory with
+/// (ruling 16 of plan 4g; for a git row `<version>-git-<16 hex of its commit>`), which names the package directory of
+/// the module tree. A link that is gone, or a directory with
 /// another package, is `package_source_gone`.
 async fn npm_operator_package(
     app: &Path,
@@ -325,7 +326,7 @@ async fn npm_operator_package(
     let Some(data) = data else {
         bail!("the operator package {} comes from {kind}, and this load has no data directory to find its files in", row.name);
     };
-    let link = data.join("packages").join("sources").join(&row.name).join(&row.version);
+    let link = crate::operation::npm::source_link_path(data, row);
     let shown = link.to_string_lossy().into_owned();
     let dir = link.canonicalize().map_err(|_| source_gone(&row.name, &shown, "that link is gone"))?;
     // A link that someone changed must not make the server load code from outside the module tree.

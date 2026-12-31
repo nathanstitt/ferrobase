@@ -14,7 +14,7 @@ use ferrobase_packages::{
     npm::{
         DepsInput, DepsRoot, Integrity, Modules, NpmName, NpmRange, NpmVersion, Platform, Request, Resolved, RowIntegrity, Store,
         git::{Committish, GitSpec, GitTree, PickedKind, Selector, SubPath, Trust, git_trust},
-        resolve_deps, row_id,
+        git_commit_text, identity_link_name, resolve_deps, row_id, source_link_name,
     },
     plan::PlanRefusal,
     rust_package::RustPackages,
@@ -85,6 +85,18 @@ pub(crate) fn git_source_json(tree: &GitTree, selector: Option<String>) -> Value
         "sha": tree.identity.sha(),
         "integrity": tree.integrity.to_text(),
     })
+}
+
+/// The name of the link `sources/<package>/<name>` of an installed row with lock rows: its version, or for a package from
+/// git its version and its commit ([`source_link_name`]), so that two commits of one version never share a link.
+pub(crate) fn source_link_of(row: &PackageRow) -> String {
+    let commit = git_of(row).map(|git| git_commit_text(&git.sha, git.path.as_deref()));
+    source_link_name(&row.version, commit.as_deref())
+}
+
+/// The directory `<data>/packages/sources/<package>/<name>` of the row (see [`source_link_of`]).
+pub(crate) fn source_link_path(data: &Path, row: &PackageRow) -> PathBuf {
+    data.join("packages").join("sources").join(&row.name).join(source_link_of(row))
 }
 
 /// True when the row is an operator package from git.
@@ -704,12 +716,15 @@ pub(crate) fn scratch_npm(source: &NpmSource, plan: &NpmPlan) -> anyhow::Result<
     Ok(())
 }
 
-/// The link `sources/<package>/<version>` of each new npm package, and the directories that they name.
+/// The link `sources/<package>/<name>` ([`identity_link_name`]) of each new package from npm or git, and the
+/// directories that they name.
 fn link_roots(modules: &Modules, plan: &NpmPlan) -> anyhow::Result<Vec<(PackageName, PathBuf)>> {
     let mut linked = Vec::new();
     for (each, row, version) in root_rows(plan)? {
         let dir = modules.package_dir(&each.npm, &version, row.git.as_ref());
-        let link = modules.link_source(&each.package, each.version.as_str(), &dir)?;
+        // A package from git links by its version and its commit: the plan of a move to another commit of the same version
+        // makes a new link beside the live one, never in its place.
+        let link = modules.link_source(&each.package, &identity_link_name(each.version.as_str(), row.git.as_ref()), &dir)?;
         linked.push((each.package.clone(), link));
     }
     Ok(linked)
@@ -780,7 +795,10 @@ pub(crate) fn trim_npm(data: &Path, app: &Path) -> anyhow::Result<()> {
         ferrobase_data::packages::rows_on(&conn)?
             .into_iter()
             .filter(|row| row.origin == Origin::Operator.as_str() && uses_lock(row))
-            .map(|row| (row.name, row.version))
+            .map(|row| {
+                let link = source_link_of(&row);
+                (row.name, link)
+            })
             .collect()
     } else {
         Vec::new()
@@ -798,33 +816,8 @@ pub(crate) fn trim_npm(data: &Path, app: &Path) -> anyhow::Result<()> {
             }
         }
     }
-    relink_sources(data, &modules, &lock, &keep_sources)?;
     store.trim(&keep, &keep_trees)?;
     modules.trim(&lock, &keep_sources)?;
-    Ok(())
-}
-
-/// Points the link `sources/<package>/<version>` of each installed package of `keep_sources` at the entry of its root lock
-/// row again. The plan of a git upgrade to another commit of the same version (`sameVersion`) moves that link to the new
-/// tree; after a dry run or a failed operation the link must name the tree of the lock again, before the trim deletes the
-/// new entry. Only a link that names a directory of the module tree is changed: a link that is gone stays gone
-/// (`package_source_gone` of an uninstall reads it), a link that leaves the tree stays (the load refuses it, F9), and a
-/// package with no root row keeps its link (there is no tree to name, and the load reports it).
-fn relink_sources(data: &Path, modules: &Modules, lock: &[LockRow], keep_sources: &[(String, String)]) -> anyhow::Result<()> {
-    let (sources, tree) = (data.join("packages").join("sources"), data.join("packages").join("modules"));
-    for (package, version) in keep_sources {
-        let in_tree = std::fs::read_link(sources.join(package).join(version)).is_ok_and(|target| {
-            target.strip_prefix(&tree).is_ok_and(|rest| rest.components().all(|part| matches!(part, std::path::Component::Normal(_))))
-        });
-        if !in_tree {
-            continue;
-        }
-        let Some(root) = lock.iter().find(|row| row.package.as_deref() == Some(package.as_str())) else { continue };
-        let npm = NpmName::parse(&root.name).map_err(|error| anyhow::anyhow!("{error}"))?;
-        let npm_version = NpmVersion::parse(&root.version).map_err(|error| anyhow::anyhow!("{error}"))?;
-        let package = PackageName::parse(package).map_err(|error| anyhow::anyhow!("{error}"))?;
-        modules.link_source(&package, version, &modules.package_dir(&npm, &npm_version, root.git.as_ref()))?;
-    }
     Ok(())
 }
 

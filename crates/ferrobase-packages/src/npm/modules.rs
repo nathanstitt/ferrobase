@@ -25,7 +25,6 @@ use sha2::{Digest, Sha512};
 
 use super::row_key::{RowId, edge_id, entry_dir_name, row_id, row_label};
 use super::{Edge, EdgeTarget, NpmError, NpmName, NpmVersion, RowIntegrity, Store, clip, parse_edges};
-use crate::version::PackageVersion;
 
 /// The most tries to make a new directory in `tmp/` (each try takes the next ULID).
 const MAX_TMP_TRIES: u32 = 16;
@@ -584,16 +583,18 @@ impl Modules {
         Err(last_error.unwrap_or_else(|| io::Error::other("no free name in modules/tmp")))
     }
 
-    /// `<data>/packages/sources/<package>/<version>` → `package_dir`; replaces a link that points elsewhere. `dir` is a
+    /// `<data>/packages/sources/<package>/<link>` → `package_dir`, where `link` is a [`super::source_link_name`] (the
+    /// version, or for a package from git the version and its commit); replaces a link that points elsewhere. `dir` is a
     /// directory below `modules/` (a `package_dir`), so a source link never leaves the tree. The caller holds the one-run
     /// mutex, or the data-directory lock with no server.
     ///
     /// # Errors
-    /// `InvalidInput` for a version that is not a package version, or a `dir` that is not below `modules/` (also one
-    /// with a `.` or `..` part); `AlreadyExists` when the path is not a link; else an I/O error.
-    pub fn link_source(&self, package: &PackageName, version: &str, dir: &Path) -> io::Result<PathBuf> {
-        PackageVersion::parse(version)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("\"{}\" is not a package version", clip(version))))?;
+    /// `InvalidInput` for a link name that `source_link_name` does not give, or a `dir` that is not below `modules/` (also
+    /// one with a `.` or `..` part); `AlreadyExists` when the path is not a link; else an I/O error.
+    pub fn link_source(&self, package: &PackageName, name: &str, dir: &Path) -> io::Result<PathBuf> {
+        if !super::is_source_link_name(name) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("\"{}\" is not a source link name", clip(name))));
+        }
         let below = dir.strip_prefix(&self.root).is_ok_and(|rest| {
             rest.components().next().is_some() && rest.components().all(|part| matches!(part, std::path::Component::Normal(_)))
         });
@@ -602,7 +603,7 @@ impl Modules {
         }
         let parent = self.data.join("sources").join(package.as_str());
         private_dirs().create(&parent)?;
-        let link = parent.join(version);
+        let link = parent.join(name);
         match fs::symlink_metadata(&link) {
             Ok(metadata) if !metadata.file_type().is_symlink() => {
                 return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} is not a link", link.display())));
@@ -610,9 +611,9 @@ impl Modules {
             Ok(_) if fs::read_link(&link)? == dir => return Ok(link),
             _ => {}
         }
-        // A new link renamed over the old one, so the path always names a package directory. `<version>.new` is no
-        // package version, so a trim deletes one that a stop left.
-        let new = parent.join(format!("{version}.new"));
+        // A new link renamed over the old one, so the path always names a package directory. `<name>.new` is no
+        // link name, so a trim deletes one that a stop left.
+        let new = parent.join(format!("{name}.new"));
         if fs::symlink_metadata(&new).is_ok() {
             fs::remove_file(&new)?;
         }
@@ -621,7 +622,8 @@ impl Modules {
         Ok(link)
     }
 
-    /// Deletes each entry that no row names, each `sources/` link that `keep_sources` lacks, and `modules/tmp`. Returns
+    /// Deletes each entry that no row names, each `sources/` link that `keep_sources` (`(package, link name)`, the names of
+    /// `link_source`) lacks, and `modules/tmp`. Returns
     /// the directory name of each deleted entry and `sources/<package>/<version>` of each deleted link, sorted.
     ///
     /// The trim never changes a mode: the files of an entry are hard links of the store files. The caller first makes

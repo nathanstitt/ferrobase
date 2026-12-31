@@ -27,7 +27,9 @@ pub use modules::{LinkFn, MODULE_TREE_MARKER, MaterializeReport, Modules, Module
 pub use name::{NpmName, parse_scope};
 pub use packument::{Packument, Platform, VersionMeta};
 pub use registry::{FetchError, HttpRegistry, MAX_PACKUMENT_BYTES, Registry, RegistrySettings, host_token_key};
-pub use row_key::{RowId, RowKey, edge_id, entry_dir_name, row_id};
+pub use row_key::{
+    RowId, RowKey, edge_id, entry_dir_name, git_commit_text, identity_link_name, is_source_link_name, row_id, source_link_name,
+};
 pub use semver::{NpmRange, NpmVersion};
 pub use spec::{DepSpec, InstallSpec, Request};
 pub use store::{Store, StoreError, TrimReport};

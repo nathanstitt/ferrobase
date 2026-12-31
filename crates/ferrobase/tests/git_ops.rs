@@ -10,9 +10,13 @@
 //! `tempdir`s with mode 0700; a test waits on the exit of a process.
 use crate::common;
 
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Write as _,
+    sync::Arc,
+};
 
-use common::npm_scene::{Fixture, Run, crm_version, crm_with, database, file, registry, registry_env, strings};
+use common::npm_scene::{Fixture, Run, crm_version, crm_with, database, file, get, registry, registry_env, strings};
 use common::start_app;
 use ferrobase_packages::npm::{
     fake::{FakeRegistry, RawEntry, raw_tgz},
@@ -379,7 +383,7 @@ async fn an_upgrade_follows_the_branch() {
 }
 
 /// U1: an upgrade to another commit of the installed version is allowed and the plan says `sameVersion: true`. The dry
-/// run leaves the package as it was (its `sources/` link names the old tree again); the apply moves it.
+/// run leaves the package and its `sources/` links as they were; the apply links the new commit by its own name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_equal_version_with_a_new_sha_is_same_version() {
     let (registry, forge) = (registry().await, forge().await);
@@ -387,24 +391,80 @@ async fn an_equal_version_with_a_new_sha_is_same_version() {
     let env = env_of(&registry, &forge);
     fixture.op(&["install", &crm_spec(&forge, "main")], &env).done();
     forge.set_ref("refs/heads/main", SAME);
+    let links = source_links(&fixture);
+    let old_identity = lock_git(&fixture, "@acme/crm").remove(0);
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert!(links.values().all(|target| target.contains(&format!("-git-{}/", hex16(&old_identity)))), "{links:?}");
 
     let dry = fixture.op(&["upgrade", "crm", "--dry-run"], &env);
     assert_eq!(dry.code, Some(0), "{}\n{}", dry.stdout, dry.stderr);
     let entry = crm_entry(&dry.json());
     assert_eq!(entry["sameVersion"], json!(true), "{entry}");
     assert_eq!(entry["git"]["fromSha"], json!(CRM), "{entry}");
-    let link = fixture.data().join("packages/sources/crm/1.0.0");
-    let target = std::fs::read_link(&link).unwrap();
-    let old_identity = lock_git(&fixture, "@acme/crm").remove(0);
-    assert!(target.to_string_lossy().contains(&format!("-git-{}/", hex16(&old_identity))), "{target:?}");
-    assert!(target.join("manifest.ts").is_file(), "the link names a tree: {target:?}");
+    assert_eq!(source_links(&fixture), links, "the dry run leaves the links");
     assert_eq!(hello(&fixture), "crm 1.0.0 debug-4.0.0+ms-2.1.0", "the dry run changes nothing");
 
     fixture.op(&["upgrade", "crm"], &env).done();
     let source = crm_source(&fixture);
     assert_eq!(source["sha"], json!(SAME), "{source}");
     assert_eq!(strings(&database(fixture.data()), "SELECT version FROM _packages WHERE name = 'crm'", []), [["1.0.0"]]);
+    let moved = source_links(&fixture);
+    assert_eq!(moved.len(), 1, "the trim removes the old link: {moved:?}");
+    assert!(moved.keys().all(|name| !links.contains_key(name)), "two commits of one version have two links: {moved:?}");
     assert_eq!(hello(&fixture), "crm same debug-4.0.0+ms-2.1.0");
+}
+
+/// Each link of `sources/crm/` and its target.
+fn source_links(fixture: &Fixture) -> BTreeMap<String, String> {
+    let dir = fixture.data().join("packages/sources/crm");
+    std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name().to_string_lossy().into_owned(), std::fs::read_link(entry.path()).unwrap().to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
+/// The gate of a test hook of `serve`: one line to `<data>/test-gate.sock` lets the held step go on.
+fn open_gate(fixture: &Fixture) {
+    let mut stream = std::os::unix::net::UnixStream::connect(fixture.data().join("test-gate.sock")).unwrap();
+    stream.write_all(b"go\n").unwrap();
+}
+
+/// On a running server, a same-version git dry run and the plan of a same-version git upgrade (held at the gate of step 3,
+/// after the plan) leave each live link of `sources/` and the served code as they were; the apply then serves the new
+/// commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_same_version_plan_leaves_the_live_link() {
+    let (registry, forge) = (registry().await, forge().await);
+    let fixture = Arc::new(started());
+    let mut env = env_of(&registry, &forge);
+    fixture.op(&["install", &crm_spec(&forge, "main")], &env).done();
+    forge.set_ref("refs/heads/main", SAME);
+    env.push(("FERROBASE_TEST_OP_FAULT", "build-gate".to_owned()));
+    let mut serving = fixture.serve(&env);
+    let old = (200, "crm 1.0.0 debug-4.0.0+ms-2.1.0".to_owned());
+    assert_eq!(get(&serving.url("/api/crm/hello")), old);
+    let links = source_links(&fixture);
+
+    let dry = fixture.op_async(&["upgrade", "crm", "--dry-run"]).await;
+    assert_eq!(dry.code, Some(0), "{}\n{}", dry.stdout, dry.stderr);
+    assert_eq!(crm_entry(&dry.json())["sameVersion"], json!(true));
+    assert_eq!(source_links(&fixture), links, "the dry run leaves the links");
+    assert_eq!(get(&serving.url("/api/crm/hello")), old);
+
+    let upgrade = ferrobase_log::spawn({
+        let fixture = fixture.clone();
+        async move { fixture.op_async(&["upgrade", "crm"]).await }
+    });
+    serving.wait_line(|line| line.contains("operation_build_gate"));
+    let planned = source_links(&fixture);
+    assert!(links.iter().all(|(name, target)| planned.get(name) == Some(target)), "the plan moved a live link: {links:?} -> {planned:?}");
+    assert_eq!(get(&serving.url("/api/crm/hello")), old);
+    open_gate(&fixture);
+    upgrade.await.unwrap().done();
+    assert_eq!(get(&serving.url("/api/crm/hello")), (200, "crm same debug-4.0.0+ms-2.1.0".to_owned()));
 }
 
 /// U1: a package pinned to a commit has no upgrade; a branch that did not move has none either. Neither reads an archive.

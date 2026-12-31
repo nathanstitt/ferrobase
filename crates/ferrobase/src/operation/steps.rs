@@ -302,7 +302,7 @@ fn operator_row(manifest: &CompiledManifest, source: String, old: Option<&Packag
 fn files_gone(row: &PackageRow, rust: &RustPackages, data: &Path) -> bool {
     match row.kind.as_str() {
         "rust" => rust.find(&row.name).is_none(),
-        _ if npm::uses_lock(row) => !data.join("packages").join("sources").join(&row.name).join(&row.version).join("manifest.ts").is_file(),
+        _ if npm::uses_lock(row) => !npm::source_link_path(data, row).join("manifest.ts").is_file(),
         _ => stored_dir(row).is_none_or(|dir| !dir.join("manifest.ts").is_file()),
     }
 }

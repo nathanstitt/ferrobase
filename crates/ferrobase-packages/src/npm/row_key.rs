@@ -61,6 +61,49 @@ pub fn entry_dir_name(name: &NpmName, version: &str, git: Option<&GitIdentity>) 
     }
 }
 
+/// The commit part of a git source: `<sha40>`, with `::path:<p>` for a package of a subdirectory. It is the part of the
+/// identity text after `#`, and the source JSON of a package from git holds it too (`sha`, `path`).
+#[must_use]
+pub fn git_commit_text(sha: &str, path: Option<&str>) -> String {
+    match path {
+        None => sha.to_owned(),
+        Some(path) => format!("{sha}::path:{path}"),
+    }
+}
+
+/// The name of the link `sources/<package>/<name>` of an installed package: `<version>` for a package from npm, and
+/// `<version>-git-<first 16 hex of sha512(commit text)>` for a package from git ([`git_commit_text`]). Two commits of one
+/// version have two links, so the plan of a move to another commit of the same version never moves the live link. The
+/// commit text, not the identity, is hashed: the load of a package reads only its `_packages` row, and the identity needs
+/// the forge kinds of the settings (the case of owner and repo); the commit is unique to the package.
+#[must_use]
+pub fn source_link_name(version: &str, git_commit: Option<&str>) -> String {
+    match git_commit {
+        None => version.to_owned(),
+        Some(commit) => {
+            let hex = data_encoding::HEXLOWER.encode(&Sha512::digest(commit.as_bytes()));
+            format!("{version}-git-{}", &hex[..GIT_DIR_HEX])
+        }
+    }
+}
+
+/// [`source_link_name`] of the package version `version` of a root lock row whose git identity is `git`.
+#[must_use]
+pub fn identity_link_name(version: &str, git: Option<&GitIdentity>) -> String {
+    let commit = git.map(|git| git_commit_text(git.sha(), git.path()));
+    source_link_name(version, commit.as_deref())
+}
+
+/// True for a name that [`source_link_name`] gives: a package version, or one with `-git-<16 lower-case hex>`.
+#[must_use]
+pub fn is_source_link_name(name: &str) -> bool {
+    let is_version = |text: &str| crate::version::PackageVersion::parse(text).is_ok();
+    let git_form = name.rsplit_once("-git-").is_some_and(|(version, hex)| {
+        hex.len() == GIT_DIR_HEX && hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) && is_version(version)
+    });
+    git_form || is_version(name)
+}
+
 /// The text of a row in a message: `<name>@<version>`, with ` from <identity>` for a git row.
 pub(crate) fn row_label(name: &str, version: &str, git: Option<&GitIdentity>) -> String {
     match git {
