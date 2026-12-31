@@ -27,6 +27,8 @@ use crate::npm_settings::{NpmSecrets, NpmSettings};
 const TOKEN_KEY: &str = "packages.npmToken";
 /// The key of the list secret `packages.npmTokens` (`host=token` items).
 const TOKENS_KEY: &str = "packages.npmTokens";
+/// The key of the list secret `packages.gitTokens` (`host=token` items).
+const GIT_TOKENS_KEY: &str = "packages.gitTokens";
 
 /// The npm part of a plan (ruling 22) and what the later steps need.
 #[derive(Debug, Clone)]
@@ -488,11 +490,18 @@ pub fn npm_secrets(data: &Path, layers: &Layers, env_values: &ferrobase_auth::se
     let tokens_of = |text: &str, separator: char| -> Vec<Zeroizing<String>> {
         text.split(separator).map(str::trim).filter(|item| !item.is_empty()).map(|item| Zeroizing::new(item.to_string())).collect()
     };
-    let host_tokens = match from_env(TOKENS_KEY) {
-        Some(value) => tokens_of(value, ','),
-        None => stored(TOKENS_KEY)?.map_or_default(|text| tokens_of(&text, '\n')),
+    // The env value of a list is split on `,`; the stored one has one item for each line.
+    let list = |key: &str| -> anyhow::Result<Vec<Zeroizing<String>>> {
+        Ok(match from_env(key) {
+            Some(value) => tokens_of(value, ','),
+            None => stored(key)?.map_or_default(|text| tokens_of(&text, '\n')),
+        })
     };
-    Ok(NpmSecrets { default_token: default.filter(|token| !token.is_empty()), host_tokens })
+    Ok(NpmSecrets {
+        default_token: default.filter(|token| !token.is_empty()),
+        host_tokens: list(TOKENS_KEY)?,
+        git_tokens: list(GIT_TOKENS_KEY)?,
+    })
 }
 
 #[cfg(test)]

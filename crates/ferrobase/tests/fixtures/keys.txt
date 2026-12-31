@@ -123,6 +123,8 @@ mail.smtp.timeoutSeconds Deployment Org false - ignored
 mail.smtp.username Deployment Org false - ignored
 mail.transport Deployment Org false - ignored
 operator.permissions Start Org false - dev
+packages.gitHosts Deployment Org true - ignored
+packages.gitTokens Secret Org true - ignored
 packages.maxUnpackedMb Deployment Org false - ignored
 packages.npmRegistry Deployment Org false - ignored
 packages.npmScopes Deployment Org true - ignored

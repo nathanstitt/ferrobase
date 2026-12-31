@@ -99,6 +99,25 @@ fn the_largest_values_reach_a_running_server() {
     }
 }
 
+/// `packages.gitTokens` is a list secret of the shipped keys: one item for each host, and no output holds a token.
+#[test]
+fn git_tokens_are_items_of_a_list_secret() {
+    let data = ferrobase_testlog::private_tempdir();
+    let key = "packages.gitTokens";
+    let value = || ferrobase_auth::config_secrets::stored_value_for_tests(data.path(), key).to_string();
+    for item in ["git.example=git-token-one", "github.com=git-token-two", "GIT.example:443=git-token-three"] {
+        let set = secret(data.path(), &["set", key, "--value-stdin"], &format!("{item}\n"));
+        assert!(set.status.success() && !text(&set).contains("git-token"), "{}", text(&set));
+    }
+    assert_eq!(value(), "GIT.example:443=git-token-three\ngithub.com=git-token-two");
+    let bare = secret(data.path(), &["set", key, "--value-stdin"], "git-token-bare\n");
+    assert!(!bare.status.success() && !text(&bare).contains("git-token"), "{}", text(&bare));
+    let listed = secret(data.path(), &["list"], "");
+    assert!(listed.status.success() && !text(&listed).contains("git-token"), "{}", text(&listed));
+    assert_eq!(answer(&secret(data.path(), &["remove", key, "git.example"], ""))["result"], json!({"removed": true}));
+    assert_eq!(value(), "github.com=git-token-two");
+}
+
 /// `ferrobase-test config secret <args> --data <data> --public-url <URL> --json`.
 fn secret(data: &Path, args: &[&str], stdin: &str) -> Output {
     let mut command = ferrobase_test(&["config", "secret"]);

@@ -813,7 +813,7 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
             Security::None => "none",
         })),
         "packages.npmRegistry" => plain(json!(crate::npm_settings::DEFAULT_REGISTRY)),
-        "packages.npmScopes" => plain(json!([])),
+        "packages.npmScopes" | "packages.gitHosts" => plain(json!([])),
         "packages.maxUnpackedMb" => plain(json!(crate::npm_settings::DEFAULT_MAX_UNPACKED_MB)),
         "mail.smtp.username" => plain(json!(mail.username)),
         "mail.smtp.timeoutSeconds" => plain(json!(mail.timeout_seconds)),

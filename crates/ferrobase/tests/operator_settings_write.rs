@@ -530,7 +530,9 @@ fn the_refusals_come_in_their_order() {
     let root = root(&app);
     let answer = put(&app, &root, "nope.key", json!(1));
     assert_eq!(answer_code(&answer), (404, "unknown_setting"), "{}", answer.1);
-    for key in ["operator.permissions", "upgrades.resultJob", "packages.npmTokens", "backup.dir"] {
+    let keys =
+        ["operator.permissions", "upgrades.resultJob", "packages.npmTokens", "packages.gitTokens", "packages.gitHosts", "backup.dir"];
+    for key in keys {
         for answer in [put(&app, &root, key, json!("x")), delete(&app, &root, key)] {
             assert_eq!(answer_code(&answer), (403, "setting_not_writable"), "{key}: {}", answer.1);
         }
@@ -543,6 +545,17 @@ fn the_refusals_come_in_their_order() {
     // The group is checked before the body.
     let line = status_of_an_endless_put(&app, &of_role(&app, "viewer"), "backup.keep");
     assert!(line.starts_with("HTTP/1.1 403 "), "{line}");
+}
+
+#[test]
+fn the_route_writes_no_git_key() {
+    let app = serve_scene(Scene::default());
+    let root = root(&app);
+    for key in ["packages.gitTokens", "packages.gitHosts"] {
+        let answer = put(&app, &root, key, json!(["git.example=gitea"]));
+        assert_eq!(answer_code(&answer), (403, "setting_not_writable"), "{key}: {}", answer.1);
+        assert_eq!(stored(&app, key), None, "{key}");
+    }
 }
 
 /// The status line of a `PUT` of `key` whose body never ends.
