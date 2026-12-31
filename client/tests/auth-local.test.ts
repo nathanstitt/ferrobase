@@ -1976,10 +1976,11 @@ describe('a sign-out and the read of its refresh token (G141)', () => {
     const cases: [string, number | null, typeof signOut, [string, unknown][]][] = [
         ['signOut with a live token', HOUR, signOut, checked],
         ['signOut with an expired token', 1_000, signOut, checked],
-        ['signOut of an entry that is not current', null, signOut, one],
         ['signOutAll with no token', null, signOutAll, all],
         ['signOutAll with an expired token', 1_000, signOutAll, all],
     ]
+    // An entry that is not current has only the stored token, of a user that it does not know.
+    const notCurrent: (typeof cases)[number] = ['signOut of an entry that is not current', null, signOut, []]
 
     it.each(cases)('%s: the server call goes out, and the token is deleted', async (_name, signedIn, call, sent) => {
         const { auth, storage, bodies } = await native(signedIn)
@@ -1990,7 +1991,17 @@ describe('a sign-out and the read of its refresh token (G141)', () => {
         expect([...storage.values.keys()]).toEqual([])
     })
 
-    it.each(cases)('%s, the read fails: nothing is sent, the server result says storage, the token is deleted', async (_name, signedIn, call) => {
+    it('signOut of an entry that is not current: no R4 goes with a token of a user that it does not know, and the token is deleted', async () => {
+        const { auth, storage, bodies } = await native(null)
+        const result = await auth.signOut()
+        const server = await result.server
+        expect([server.serverEnded, server.error?.code]).toEqual([false, 'signed_out'])
+        expect(bodies).toEqual([])
+        expect((await result.storage).stored).toBe(true)
+        expect([...storage.values.keys()]).toEqual([])
+    })
+
+    it.each([...cases, notCurrent])('%s, the read fails: nothing is sent, the server result says storage, the token is deleted', async (_name, signedIn, call) => {
         const { auth, storage, fake } = await native(signedIn)
         storage.control.failGet = true
         const sentBefore = fake.seen.length
@@ -2192,7 +2203,7 @@ describe('a sign-out behind slow or hung calls of the key store (G141)', () => {
         }
     }
 
-    it('healthy reads slower than half the time limit: each sign-out sends its request', async () => {
+    it('healthy reads slower than half the time limit: each sign-out gets its read', async () => {
         vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
         const bodies: unknown[] = []
         const fake = fakeFetch({
@@ -2204,14 +2215,17 @@ describe('a sign-out behind slow or hung calls of the key store (G141)', () => {
         const storage = slowReads(600)
         await storage.set(keysOf(URL).refresh, 'fb_rt_s1')
         const auth = createAuth({ url: URL, storage, plainStorage: memoryStorage(), fetch: fake.fetcher, storageTimeoutMs: 1_000 })
-        // The third read waits for two reads: longer than the time limit of one call.
+        // The third read waits for two reads: longer than the time limit of one call. A read that timed out gives
+        // `storage`; a read that came gives the token of a user that this entry does not know, so nothing is sent.
         const results = await Promise.all([auth.signOut(), auth.signOut(), auth.signOut()])
         await vi.advanceTimersByTimeAsync(1_800)
         for (const result of results) {
-            expect(await result.server).toEqual({ serverEnded: true, error: null })
+            const server = await result.server
+            expect([server.serverEnded, server.error?.code]).toEqual([false, 'signed_out'])
             expect((await result.storage).stored).toBe(true)
         }
-        expect(bodies).toEqual(Array(3).fill({ refreshToken: 'fb_rt_s1' }))
+        expect(storage.reads.started).toBe(3)
+        expect(bodies).toEqual([])
         expect(storage.reads.most).toBe(1)
         expect([...storage.values.keys()]).toEqual([])
     })
@@ -2337,11 +2351,15 @@ describe('the repair of a late write (G141)', () => {
         expect([...inner.values.keys()]).toEqual([])
     })
 
-    it('a sign-out during the write of a new token reads it after that write, and sends it', async () => {
+    it('a sign-out during the write of a new token reads it after that write, and sends R3 with it', async () => {
         const bodies: unknown[] = []
+        const refreshes: unknown[] = []
         const fake = fakeFetch({
             '/api/auth/sign-in': () => json(answer('A', 's1', Date.now() + 1_000)),
-            '/api/auth/refresh': () => json({ ...answer('A', 's1'), refreshToken: 'fb_rt_s1_2' }),
+            '/api/auth/refresh': (_path, init) => {
+                refreshes.push(JSON.parse(String(init?.body)))
+                return json({ ...answer('A', 's1'), refreshToken: 'fb_rt_s1_2' })
+            },
             '/api/auth/sign-out': (_path, init) => {
                 bodies.push(JSON.parse(String(init?.body)))
                 return json({})
@@ -2356,7 +2374,10 @@ describe('the repair of a late write (G141)', () => {
         storage.late.resolve()
         await refreshed
         expect((await result.server).serverEnded).toBe(true)
-        expect(bodies).toEqual([{ refreshToken: 'fb_rt_s1_2' }])
+        // The R3 of the sign-out has the token that it read. R4 has the token that this process kept in memory at the
+        // call: R4 ends a session with a refresh token of any generation of it.
+        expect(refreshes).toEqual([{ refreshToken: 'fb_rt_s1' }, { refreshToken: 'fb_rt_s1_2' }])
+        expect(bodies).toEqual([{ refreshToken: 'fb_rt_s1' }])
         expect((await result.storage).stored).toBe(true)
         expect(await storage.get(keysOf(URL).refresh)).toBeNull()
     })

@@ -16,6 +16,7 @@ const connections: Connection[] = []
 beforeAll(async () => {
     server = await startAuthServer({ set: ['auth.accessTokenSeconds=60'] })
     alice = await server.createUser('alice')
+    await server.createUser('bob')
 })
 
 afterAll(async () => {
@@ -556,17 +557,62 @@ describe('a refresh that loses an answer (G114)', () => {
         return { auth, paths: recorded.paths, newer }
     }
 
-    /** A `fetch` that records the path of each request, in order, and then sends it with `fetcher`. */
-    function recordPaths(fetcher: typeof fetch): { fetch: typeof fetch; paths: string[] } {
+    /**
+     * A `fetch` that records the path of each request in `paths`, and the path and the body of each one in `sent`, in
+     * order. Then it sends the request with `fetcher`.
+     */
+    function recordPaths(fetcher: typeof fetch): { fetch: typeof fetch; paths: string[]; sent: { path: string; body: string }[] } {
         const paths: string[] = []
+        const sent: { path: string; body: string }[] = []
         const recording = ((input: string | URL | Request, init?: RequestInit) => {
-            paths.push(new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url).pathname)
+            const path = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url).pathname
+            paths.push(path)
+            sent.push({ path, body: typeof init?.body === 'string' ? init.body : '' })
             return fetcher(input, init)
         }) as typeof fetch
-        return { fetch: recording, paths }
+        return { fetch: recording, paths, sent }
     }
 
     const SIGN_OUT = '/api/auth/sign-out'
+
+    /** A session of bob in a store of its own: his refresh token, and the newer one after another process used it. */
+    async function bobSession(): Promise<{ storage: Client['storage']; token: string; newer: string }> {
+        const storage = memoryStorage()
+        await createAuth({ url: server.url, storage, plainStorage: memoryStorage() }).signIn('bob@example.test', PASSWORD)
+        const [, token] = stored(storage)
+        const newer = (await otherProcess({ refreshToken: token })).refreshToken!
+        return { storage, token, newer }
+    }
+
+    /** The bodies of the R4 requests that `sent` holds. */
+    const signOutBodies = (sent: { path: string; body: string }[]) => sent.filter((each) => each.path === SIGN_OUT).map((each) => each.body)
+
+    it('a sign-out with a live bearer sends no stored token of another user in R4', async () => {
+        const bob = await bobSession()
+        const proxy = newProxy()
+        const recorded = recordPaths(proxy.fetch)
+        const { auth, storage } = await client({ fetch: recorded.fetch }, proxy)
+        const [key, own] = stored(storage)
+        // Another process of this browser wrote the superseded token of bob.
+        await storage.set(key, bob.token)
+        recorded.sent.length = 0
+        expect(await (await auth.signOut()).server).toEqual({ serverEnded: true, error: null })
+        expect(signOutBodies(recorded.sent)).toEqual([JSON.stringify({ refreshToken: own })])
+        expect(await refreshAnswer({ refreshToken: own })).toEqual([401, 'invalid_refresh'])
+        expect((await refreshAnswer({ refreshToken: bob.newer }))[0]).toBe(200)
+    })
+
+    it('a sign-out with no known user sends no stored token in R4', async () => {
+        const bob = await bobSession()
+        const proxy = newProxy()
+        const recorded = recordPaths(proxy.fetch)
+        // Not started, with no last user: the stored token can be of any user.
+        const auth = createAuth({ url: server.url, storage: bob.storage, plainStorage: memoryStorage(), fetch: recorded.fetch })
+        const outcome = await (await auth.signOut()).server
+        expect([outcome.serverEnded, outcome.error?.code]).toEqual([false, 'signed_out'])
+        expect(signOutBodies(recorded.sent)).toEqual([])
+        expect((await refreshAnswer({ refreshToken: bob.newer }))[0]).toBe(200)
+    })
 
     it('a sign-out of a process that wrote no refresh token sends no R4 after refresh_superseded, and reports it', async () => {
         // Not started: the stored token is of another process, which can be of another user.
@@ -578,11 +624,7 @@ describe('a refresh that loses an answer (G114)', () => {
     })
 
     it('signOutAll after refresh_superseded ends this session with its own token, and not the session of a stored token of another user', async () => {
-        await server.createUser('bob')
-        const bobStorage = memoryStorage()
-        await createAuth({ url: server.url, storage: bobStorage, plainStorage: memoryStorage() }).signIn('bob@example.test', PASSWORD)
-        const [, bobToken] = stored(bobStorage)
-        const bobNewer = (await otherProcess({ refreshToken: bobToken })).refreshToken!
+        const { token: bobToken, newer: bobNewer } = await bobSession()
         const proxy = newProxy()
         const recorded = recordPaths(proxy.fetch)
         const { auth, storage } = await client({ fetch: recorded.fetch }, proxy)
