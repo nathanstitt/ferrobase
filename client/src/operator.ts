@@ -118,7 +118,11 @@ export interface StoredSetting {
     readonly value: unknown
     readonly updatedAt: number
     readonly updatedBy: string | null
-    /** True for a value that the start did not use. */
+    /**
+     * True for a value that the start did not use. `removeSetting` of a caller with the groups of the key removes it, also
+     * when `writable` is false (an endpoint key under a secret of the deployment). It stays refused when the deployment
+     * sets the key itself, and for a known key that is not on the allowlist.
+     */
     readonly ignored: boolean
 }
 
