@@ -155,6 +155,7 @@ fn the_pick_rules() {
             (&d, "refs/pull/1/head"),
             (&sha('7'), "refs/merge-requests/1/head"),
             (&sha('8'), "refs/remotes/origin/x"),
+            (&sha('6'), "refs/pull-requests/1/from"),
             (&c, "refs/tags/both"),
             (&e, "refs/tags/ann"),
             (&f, "refs/tags/ann^{}"),
@@ -175,14 +176,14 @@ fn the_pick_rules() {
         assert_eq!(seen, Ok((tip.as_str(), 0, PickedKind::Sha)), "{tip}");
     }
     // A commit of no ref, and the tips of the refs that a forge fills with the commits of other people.
-    for stranger in [&sha('9'), &d, &sha('7'), &sha('8')] {
+    for stranger in [&sha('9'), &d, &sha('7'), &sha('8'), &sha('6')] {
         let warnings = picked(&adv, stranger).map_or_default(|picked| picked.warnings);
         assert_eq!(warnings.len(), 1, "{stranger}");
         assert!(warnings.iter().all(|warning| warning.starts_with("git_sha_unadvertised: ")), "{warnings:?}");
     }
 
     // A committish that was not parsed cannot reach a stranger ref either.
-    for name in ["refs/pull/1/head", "refs/merge-requests/1/head", "refs/remotes/origin/x"] {
+    for name in ["refs/pull/1/head", "refs/merge-requests/1/head", "refs/remotes/origin/x", "refs/pull-requests/1/from"] {
         let committish = Committish { selector: Selector::Ref(name.to_owned()), path: None };
         assert_eq!(pick(&adv, &committish).err().map(|error| error.code), Some("git_spec_unsupported"), "{name}");
     }

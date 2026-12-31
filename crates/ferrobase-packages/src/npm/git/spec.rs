@@ -18,7 +18,7 @@ const MAX_SUBDIR_PARTS: usize = 64;
 /// The fewest hex digits that make an attribute a short SHA.
 const SHORT_SHA_BYTES: usize = 7;
 /// The ref names that a forge fills with the commits of other people.
-pub(super) const STRANGER_REFS: [&str; 3] = ["refs/pull/", "refs/merge-requests/", "refs/remotes/"];
+pub(super) const STRANGER_REFS: [&str; 4] = ["refs/pull/", "refs/pull-requests/", "refs/merge-requests/", "refs/remotes/"];
 /// The git forms that Ferrobase refuses. `git+` is last: it takes each protocol that the accepted forms do not name.
 const REFUSED_PREFIXES: [&str; 7] = ["git+ssh://", "ssh://", "git://", "git+file:", "gist:", "git:", "git+"];
 
@@ -159,7 +159,7 @@ fn parse_selector(attr: &str) -> Result<Selector, NpmError> {
         return Err(unsupported("a committish takes no attribute but semver: and path:"));
     }
     if STRANGER_REFS.iter().any(|prefix| attr.starts_with(prefix)) {
-        return Err(unsupported("a ref under refs/pull/, refs/merge-requests/ or refs/remotes/ is not supported"));
+        return Err(unsupported("a ref under refs/pull/, refs/pull-requests/, refs/merge-requests/ or refs/remotes/ is not supported"));
     }
     if (SHORT_SHA_BYTES..=40).contains(&attr.len()) && is_lower_hex(attr) {
         // A short SHA cannot be resolved from the refs; `Sha40` refuses it.
