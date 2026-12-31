@@ -82,7 +82,8 @@ export function cookieLock(options: { onWaiting: (waiting: boolean) => void }): 
     // The times are of the wall clock (`Date.now()`), which all tabs read the same at one moment. The clock of
     // `performance` is not one clock across tabs: it can stop while the machine sleeps, so a page made before a sleep
     // reads an earlier time than a page made after it. A step of the wall clock between the start of a request and the
-    // post of a yield can misorder the two: the request then does not abort, and only the steal stops it.
+    // post of a yield can misorder the two: the request then does not abort. A request that holds the lock stops at the
+    // steal. A request that waits for the lock runs after the sign-in: a sign-out then ends the new session.
     const yielders = new Map<AbortController, number>()
     // Aborts each yielding request that started at or before `at`; with no `at`, each one. A yield that comes late does
     // not abort a request that started after its post: that request came after the sign-in.
