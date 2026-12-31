@@ -138,6 +138,9 @@ impl GitWork {
     /// Loads the tree of `spec`: the repo (counted), its refs, the pick, the archive of the commit, the unpack into the
     /// store (trust on first use), its `package.json` and the build checks.
     ///
+    /// `settings` must be the settings value of the forge of this work (`HttpForge::settings`): the forge sends the
+    /// token of its own settings, and `GitTree::token` is read from `settings`.
+    ///
     /// # Errors
     /// `git_host_unknown`, `git_spec`, `git_too_many`, `git_too_large`, a fetch code, a pick code, a tarball or archive
     /// code, `git_path`, `git_package_json`, `git_build_needed`, `storage`.
@@ -171,8 +174,13 @@ impl GitWork {
             }
             _ => return Err(package_json(&place, "name is missing or not a string")),
         };
-        let meta = VersionMeta::from_package_json(&bytes, format!("git+https://{}", identity.text()), integrity.to_text())
+        let mut meta = VersionMeta::from_package_json(&bytes, format!("git+https://{}", identity.text()), integrity.to_text())
             .map_err(|reason| package_json(&place, &reason))?;
+        // A registry tarball holds its bundled copies; a git archive holds them only when the repo commits
+        // `node_modules`. A bundled name with no copy in the tree resolves as a dependency, so none goes missing.
+        meta.bundled.retain(|bundled| has_bundled_copy(&dir, bundled));
+        // B1 gives `git_prepare_skipped` for the scripts; a `hasInstallScript` key of a git package.json is not read.
+        meta.has_install_script = false;
         let mut warnings = picked.warnings.clone();
         warnings.extend(check_build(&dir, &value).map_err(|error| NpmError::new(error.code, format!("{place}: {}", error.message)))?);
         // The refs URL has the origin of the repo: its token is the token of the host of the repo.
@@ -284,8 +292,16 @@ fn build_needed(field: &str, target: &str) -> NpmError {
     )
 }
 
-/// The parts of `target` below the package; `None` for a target that leaves it.
+/// True when the tree holds the bundled copy of `name`: `node_modules/<name>/package.json`, for a valid npm name.
+fn has_bundled_copy(dir: &Path, name: &str) -> bool {
+    NpmName::parse(name).is_ok() && is_file_of(dir, &format!("node_modules/{name}/package.json"))
+}
+
+/// The parts of `target` below the package; `None` for a target that leaves it (an absolute path or a `..`).
 fn parts_of(target: &str) -> Option<Vec<&str>> {
+    if target.starts_with('/') {
+        return None;
+    }
     let mut parts = Vec::new();
     for part in target.split('/') {
         match part {

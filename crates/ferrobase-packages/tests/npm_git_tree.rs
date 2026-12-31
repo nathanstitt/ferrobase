@@ -652,6 +652,69 @@ async fn a_tree_of_each_form() {
     assert!(!format!("{tree:?}").contains(TOKEN));
 }
 
+/// A git archive holds no `node_modules` unless the repo commits it: a bundled name stays bundled only when the tree
+/// holds its copy, else it resolves as a dependency. A `hasInstallScript` key of a git `package.json` is not read.
+#[tokio::test]
+async fn a_bundled_name_needs_its_copy_in_the_tree() {
+    let json = r#"{"name":"lib","version":"1.0.0","dependencies":{"absent":"1","present":"1","@s/scoped":"1"},
+        "bundleDependencies":["absent","present","@s/scoped","../evil","node_modules"],"hasInstallScript":true}"#;
+    let tree_files = files(&[
+        ("package.json", json),
+        ("node_modules/present/package.json", r#"{"name":"present","version":"1.0.0"}"#),
+        ("node_modules/@s/scoped/package.json", r#"{"name":"@s/scoped","version":"1.0.0"}"#),
+        ("evil/package.json", "{}"),
+        ("node_modules/node_modules/package.json", "{}"),
+    ]);
+    let fake = FakeForge::start(FakeKind::Gitea, vec![one_repo(&["acme", "lib"], tree_files)]).await;
+    let work = work_of(&fake, false, GIT_BUDGET);
+    let data = Data::new();
+    let store = data.store();
+    let tree =
+        load(&work, &spec_of(&fake, &["acme", "lib"], ""), &settings_of(&fake, false), &store, Trust::Trusted).await.expect("the tree");
+    assert_eq!(tree.meta.bundled, set(&["present", "@s/scoped"]));
+    assert!(tree.meta.dependencies.contains_key("absent"), "the absent name resolves as a dependency");
+    assert!(!tree.meta.has_install_script);
+}
+
+#[tokio::test]
+async fn a_path_spec_loads_the_subdir() {
+    let tree_files = files(&[
+        ("package.json", r#"{"name":"root","version":"9.0.0"}"#),
+        ("packages/lib/package.json", r#"{"name":"lib","version":"1.0.0"}"#),
+    ]);
+    let fake = FakeForge::start(FakeKind::Gitea, vec![one_repo(&["acme", "mono"], tree_files)]).await;
+    let work = work_of(&fake, false, GIT_BUDGET);
+    let data = Data::new();
+    let store = data.store();
+    let spec = spec_of(&fake, &["acme", "mono"], "#main::path:packages/lib");
+    let tree = load(&work, &spec, &settings_of(&fake, false), &store, Trust::Trusted).await.expect("the tree");
+    assert_eq!(tree.name.as_str(), "lib");
+    assert_eq!(tree.identity.text(), format!("{}/acme/mono#{MAIN}::path:packages/lib", fake.host_item()));
+    assert_eq!(tree_of(&tree.dir), set(&["package.json"]));
+}
+
+/// No refusal holds the token: an untrusted fetch of a host with a token, and a refused tree of a trusted one.
+#[tokio::test]
+async fn no_refusal_holds_the_token() {
+    // The fake serves an archive by its commit: the bad repo has a commit of its own.
+    let mut bad = one_repo(&["acme", "bad"], files(&[("package.json", r#"{"name":"Bad Name","version":"1.0.0"}"#)]));
+    bad.refs = vec![("refs/heads/main".to_owned(), OTHER_SHA.to_owned())];
+    bad.commits[0].sha = OTHER_SHA.to_owned();
+    let fake = FakeForge::start_private(FakeKind::Gitea, vec![one_repo(&["acme", "crm"], crm_files()), bad], TOKEN).await;
+    let work = work_of(&fake, true, GIT_BUDGET);
+    let settings = settings_of(&fake, true);
+    let data = Data::new();
+    let store = data.store();
+    let untrusted = load(&work, &spec_of(&fake, &["acme", "crm"], ""), &settings, &store, Trust::Untrusted).await.expect_err("untrusted");
+    assert_eq!(untrusted.code, "git_host_unknown", "{untrusted}");
+    assert!(fake.requests().is_empty(), "an untrusted fetch never reaches a host of packages.gitHosts");
+    let refused = load(&work, &spec_of(&fake, &["acme", "bad"], ""), &settings, &store, Trust::Trusted).await.expect_err("bad name");
+    assert_eq!(refused.code, "git_package_json", "{refused}");
+    for error in [&untrusted, &refused] {
+        assert!(!error.message.contains(TOKEN) && !format!("{error:?}").contains(TOKEN), "{error:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_bad_package_json_is_git_package_json() {
     let cases: Vec<(&str, Files)> = vec![
@@ -725,6 +788,8 @@ fn the_build_checks() {
     refused(&[], serde_json::json!({"module": "./esm/index.mjs"}), "module", "./esm/index.mjs");
     refused(&[], serde_json::json!({"browser": "dist/browser.js"}), "browser", "dist/browser.js");
     refused(&[], serde_json::json!({"main": "../outside.js"}), "main", "../outside.js");
+    // An absolute path is no file of the tree, also when the tree has a file of that name.
+    refused(&[("x.js", "")], serde_json::json!({"main": "/x.js"}), "main", "/x.js");
     refused(&[], serde_json::json!({"exports": {".": {"import": "./x.mjs"}}}), "exports", "./x.mjs");
     refused(&[], serde_json::json!({"exports": "./index.js"}), "exports", "./index.js");
     refused(&[("dist", "")], serde_json::json!({"exports": {".": {"node": {"require": "./dist/a.cjs"}}}}), "exports", "./dist/a.cjs");
