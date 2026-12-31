@@ -31,7 +31,9 @@ const MONO: &str = "4444444444444444444444444444444444444444";
 /// `@acme/crm@1.1.0` (on `nanoid` too); `main` moves to it in the upgrade tests.
 pub(crate) const NEXT: &str = "5555555555555555555555555555555555555555";
 /// `@acme/crm@1.0.0` again, with another server route.
-const SAME: &str = "6666666666666666666666666666666666666666";
+pub(crate) const SAME: &str = "6666666666666666666666666666666666666666";
+/// `@acme/crm@1.1.0` again: the files of `NEXT` in another commit (a tag that moves after a dry run).
+pub(crate) const NEXT_AGAIN: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
 /// A `package.json` of another npm name.
 const OTHER: &str = "7777777777777777777777777777777777777777";
 /// A commit that the forge has no archive of: the tag `v1` of `acme/lib` moves to it.
@@ -120,6 +122,7 @@ fn set_archives(forge: &FakeForge, host: &str) {
     forge.replace_archive(CRM, archive("crm-main", CRM, &crm_files(Some(crm_package_json(host, "1.0.0", "")))));
     let next = with_package_json(crm_version("1.1.0").files, Some(crm_package_json(host, "1.1.0", "\"nanoid\":\"^5\",")));
     forge.replace_archive(NEXT, archive("crm-next", NEXT, &next));
+    forge.replace_archive(NEXT_AGAIN, archive("crm-next-again", NEXT_AGAIN, &next));
     forge.replace_archive(SAME, archive("crm-same", SAME, &same_files(host)));
 }
 
@@ -139,9 +142,10 @@ fn repos() -> Vec<FakeRepo> {
                 FakeCommit { sha: CRM.to_owned(), files: crm_files(None), comment: FakeComment::Sha },
                 FakeCommit { sha: NEEDS_BUILD.to_owned(), files: crm_files(None), comment: FakeComment::Sha },
                 FakeCommit { sha: MONO.to_owned(), files: mono_files(), comment: FakeComment::Sha },
-                // `forge` sets the archives of these two, whose `package.json` names the host of the forge.
+                // `forge` sets the archives of these three, whose `package.json` names the host of the forge.
                 FakeCommit { sha: NEXT.to_owned(), files: Vec::new(), comment: FakeComment::Sha },
                 FakeCommit { sha: SAME.to_owned(), files: Vec::new(), comment: FakeComment::Sha },
+                FakeCommit { sha: NEXT_AGAIN.to_owned(), files: Vec::new(), comment: FakeComment::Sha },
                 FakeCommit {
                     sha: OTHER.to_owned(),
                     files: with_package_json(

@@ -301,6 +301,15 @@ fn classify_git_move(
         return Err(refusal("git_spec", format!("{DOWNGRADE_NAMES_A_COMMIT}, and {:?} is a branch", spec.text())));
     }
     let sha = tree.identity.sha().to_owned();
+    // An automatic upgrade installs the commit that its dry run read: a tag that moved since is a change of the set.
+    if let Some(planned) = request.expect_from.get(name).and_then(|expected| expected.to_sha.as_deref())
+        && planned != sha
+    {
+        return Err(refusal(
+            "set_changed",
+            format!("{name}: the ref picks the commit {}, not the commit {} of the dry run", short_sha(&sha), short_sha(planned)),
+        ));
+    }
     let version = tree.meta.version.as_str();
     let mut same_version = false;
     if request.kind == OpKind::Upgrade {

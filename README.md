@@ -2103,7 +2103,7 @@ An app package (origin `app`) gets each capability that its manifest asks for. I
 
 **The steps.** An attempt has no permission for data loss and gives no grant.
 
-1. For each package, a dry run finds the newest version in the stored npm range. A package is left out when the move changes the major version (for `0.x`, the minor version; for `0.0.x`, the patch), when the new version is a pre-release, or when the dry run of that package refuses. `result.leftOut` names each one with its `reason`. A new version that is equal to the installed version is never taken. A git package moves only when its committish is `semver:`. A branch is left out with `git_moving_ref`. An equal version with a new commit is never taken. See "Packages from git".
+1. For each package, a dry run finds the newest version in the stored npm range. A package is left out when the move changes the major version (for `0.x`, the minor version; for `0.0.x`, the patch), when the new version is a pre-release, or when the dry run of that package refuses. `result.leftOut` names each one with its `reason`. A new version that is equal to the installed version is never taken. A git package moves only when its committish is `semver:`. A branch is left out with `git_moving_ref`, and a stored ref that does not parse with `git_ref_unparsable`. An equal version with a new commit is never taken. See "Packages from git".
 2. The set of new versions is compared with the record. A set that failed or was refused is not tried again.
 3. A dry run of the whole set finds a refusal, such as data loss or a missing grant. Then nothing changes. A refusal of the set itself marks the set as refused. Do that upgrade with `ferrobase package upgrade`.
 4. The server records the set, then runs one upgrade operation with the actor `system`. The stored npm range of each package stays.
@@ -2120,7 +2120,7 @@ While another operation or a seed run has the server, the attempt tries again ev
 | The dry run or the start of the upgrade fails for another reason, such as too little memory | `failed`, the code | not recorded; the next window tries again | `null` |
 | The npm registry does not answer | `failed` `npm_unreachable` | not recorded; the next window tries again | `null` |
 | The server is busy until the window ends | `failed` `window_closed` | not recorded | `null` |
-| An installed version changed during the attempt | `failed` `set_changed` | not recorded | `null` |
+| An installed version changed during the attempt (of git: also another commit of the version), or the tag of a git package names another commit than at the dry run | `failed` `set_changed` | not recorded | `null` |
 | The upgrade ends `done` | `done` | done | `null` |
 | The upgrade fails before its commit | `failed`, the code of the operation | failed | `{kind: "notNeeded"}` |
 | The new set cannot serve (`swap_failed`), and the way back ends `done` | `done_with_errors` `swap_failed` | failed | `{kind: "downgraded", operation}` |
@@ -2408,7 +2408,7 @@ A value of `peerSources` can be a git spec in a form of the command line (a pref
 - **`package upgrade <name>@<committish>`** moves to that committish and stores it.
 - **`package downgrade <name>@<committish>`** needs a SHA or a tag, else the error is `git_spec`. It stores the SHA, as `=<version>` for npm, so a later `upgrade <name>` is `not_an_upgrade`.
 - **Git dependencies** below the root keep their locked commit, unless the spec text of their dependant changed.
-- **Automatic upgrades** (`upgrades.auto`) move a git package only when its stored committish is `semver:`. The rules of npm apply: the same major version, and no pre-release. A branch is left out with `leftOut.reason` `git_moving_ref`, because a move of a branch runs code that no one reviewed. The default branch and each ref that is not a full `refs/tags/<tag>` name are also left out with `git_moving_ref`. The stored text cannot tell such a ref from a branch. A tag (`refs/tags/<tag>`) or a SHA has no new version. An equal version with a new commit is never taken. The way back of a failed set is a downgrade to the installed SHA. To follow a branch, run `package upgrade` by hand.
+- **Automatic upgrades** (`upgrades.auto`) move a git package only when its stored committish is `semver:`. The rules of npm apply: the same major version, and no pre-release. A branch is left out with `leftOut.reason` `git_moving_ref`, because a move of a branch runs code that no one reviewed. The default branch and each ref that is not a full `refs/tags/<tag>` name are also left out with `git_moving_ref`. The stored text cannot tell such a ref from a branch. A tag (`refs/tags/<tag>`) or a SHA has no new version. A stored ref that does not parse (a damaged row) is left out with `git_ref_unparsable`, and the server writes the warn line `auto_upgrade_git_ref_unparsable` with the package name and no ref text. An equal version with a new commit is never taken. The upgrade installs the commit that its dry run read. When the operator moved the package to another commit since the attempt read it, or the tag now names another commit, the attempt is `set_changed` and changes nothing. The way back of a failed set is a downgrade to the installed SHA. To follow a branch, run `package upgrade` by hand.
 - An upgrade keeps the trust of the installed source (see below). It never makes an untrusted source trusted.
 
 ### The settings
@@ -2495,7 +2495,7 @@ A package from git needs its commit on the forge after the install. A start afte
 | `package_store_missing` | A start or a fetch cannot get a locked tree from the forge |
 | `operations_need_serve` | `ferrobase dev` and `test-server` run no git operation |
 
-The warnings are `git_prepare_skipped`, `git_submodules_skipped`, `git_lfs_pointer`, `git_sha_unadvertised` and `git_tag_moved`. A plan shows them in `npm.warnings`. `git_moving_ref` is the `leftOut.reason` of an automatic upgrade.
+The warnings are `git_prepare_skipped`, `git_submodules_skipped`, `git_lfs_pointer`, `git_sha_unadvertised` and `git_tag_moved`. A plan shows them in `npm.warnings`. `git_moving_ref` and `git_ref_unparsable` are `leftOut.reason` values of an automatic upgrade.
 
 ## Seed data
 

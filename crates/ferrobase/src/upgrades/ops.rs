@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use ferrobase_packages::npm::git::{Committish, Selector};
 
-use super::attempt::{BoxFuture, Candidate, GitCandidate, OpEnd, OpsError, UpgradeOps};
+use super::attempt::{BoxFuture, Candidate, Expected, GitCandidate, OpEnd, OpsError, UpgradeOps};
 use crate::operation::live::{Operations, SystemRequest, TaskEnd};
 use crate::operation::npm::{GitSource, git_of, is_operator_git, is_operator_npm};
 use crate::operation::request::OpKind;
@@ -59,13 +59,13 @@ impl Inner {
     }
 }
 
-fn request(specs: Vec<String>, dry_run: bool, expect_from: BTreeMap<String, String>) -> SystemRequest {
+fn request(specs: Vec<String>, dry_run: bool, expect_from: BTreeMap<String, Expected>) -> SystemRequest {
     SystemRequest { specs, dry_run, keep_range: true, expect_from }
 }
 
 /// What an attempt needs of the stored ref of a package from git (U3). The stored text alone tells a branch from a tag
 /// only in the full form `refs/tags/<tag>`: each other ref can be a branch, so it counts as one that moves. A ref that
-/// does not parse neither moves nor is `semver:`, so the attempt does not touch it.
+/// does not parse neither moves nor is `semver:`: the attempt leaves it out with its own reason.
 fn git_candidate(source: &GitSource) -> GitCandidate {
     let selector = match &source.committish {
         None => Some(Selector::Default),
@@ -77,7 +77,13 @@ fn git_candidate(source: &GitSource) -> GitCandidate {
         Some(Selector::Ref(name)) => (false, !name.starts_with("refs/tags/")),
         Some(Selector::Sha(_)) | None => (false, false),
     };
-    GitCandidate { semver, moving, sha: source.sha.clone() }
+    GitCandidate { semver, moving, unparsable: selector.is_none(), sha: source.sha.clone() }
+}
+
+/// The commit that `plan` picks for each operator package from git, by package name.
+fn planned_shas(plan: &Value) -> BTreeMap<String, String> {
+    let packages = plan["npm"]["packages"].as_array().map_or(&[][..], Vec::as_slice);
+    packages.iter().filter_map(|one| Some((one["package"].as_str()?.to_string(), one["git"]["sha"].as_str()?.to_string()))).collect()
 }
 
 /// A downgrade takes an exact version with no `=`: `<name>@<version>`. A way back of git (`<name>@<sha>`) stays as it is.
@@ -116,7 +122,7 @@ impl UpgradeOps for OperationsOps {
         })
     }
 
-    fn dry_set(&self, specs: &[String]) -> BoxFuture<Result<(), OpsError>> {
+    fn dry_set(&self, specs: &[String]) -> BoxFuture<Result<BTreeMap<String, String>, OpsError>> {
         let specs = specs.to_vec();
         self.call(|inner| async move {
             let (answer, _) = inner.system(OpKind::Upgrade, request(specs, true, BTreeMap::new())).await?;
@@ -125,11 +131,11 @@ impl UpgradeOps for OperationsOps {
             if grants.is_some_and(|lines| lines.iter().any(|line| line["state"] == "missing")) {
                 return Err(error("grant_missing"));
             }
-            Ok(())
+            Ok(planned_shas(&answer["plan"]))
         })
     }
 
-    fn run_set(&self, specs: &[String], expect: BTreeMap<String, String>) -> BoxFuture<Result<String, OpsError>> {
+    fn run_set(&self, specs: &[String], expect: BTreeMap<String, Expected>) -> BoxFuture<Result<String, OpsError>> {
         let specs = specs.to_vec();
         self.call(|inner| async move { inner.start(OpKind::Upgrade, request(specs, false, expect)).await })
     }
@@ -165,7 +171,7 @@ mod tests {
 
     const SHA: &str = "1111111111111111111111111111111111111111";
 
-    fn kind_of(committish: Option<&str>) -> (bool, bool) {
+    fn kind_of(committish: Option<&str>) -> (bool, bool, bool) {
         let source = GitSource {
             spec: "github:acme/crm".to_string(),
             committish: committish.map(str::to_string),
@@ -176,21 +182,22 @@ mod tests {
         };
         let candidate = git_candidate(&source);
         assert_eq!(candidate.sha, SHA);
-        (candidate.semver, candidate.moving)
+        (candidate.semver, candidate.moving, candidate.unparsable)
     }
 
-    /// `(semver, moving)` of each stored ref: only `refs/tags/` tells a tag from a branch.
+    /// `(semver, moving, unparsable)` of each stored ref: only `refs/tags/` tells a tag from a branch.
     #[test]
     fn the_stored_ref_gives_the_kind_of_a_candidate() {
         let cases = [
-            (None, (false, true)),
-            (Some("main"), (false, true)),
-            (Some("refs/heads/main"), (false, true)),
-            (Some("v1.0.0"), (false, true)),
-            (Some("refs/tags/v1.0.0"), (false, false)),
-            (Some(SHA), (false, false)),
-            (Some("semver:^1"), (true, false)),
-            (Some("semver:not a range"), (false, false)),
+            (None, (false, true, false)),
+            (Some("main"), (false, true, false)),
+            (Some("refs/heads/main"), (false, true, false)),
+            (Some("v1.0.0"), (false, true, false)),
+            (Some("refs/tags/v1.0.0"), (false, false, false)),
+            (Some(SHA), (false, false, false)),
+            (Some("semver:^1"), (true, false, false)),
+            (Some("semver:not a range"), (false, false, true)),
+            (Some("a..b"), (false, false, true)),
         ];
         for (committish, expected) in cases {
             assert_eq!(kind_of(committish), expected, "{committish:?}");

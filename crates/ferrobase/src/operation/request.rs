@@ -210,11 +210,23 @@ pub struct OpRequest {
     /// An automatic upgrade and its way back: each asked npm package keeps its stored range, not the text of the request.
     /// No control-op argument and no CLI flag sets it.
     pub keep_range: bool,
-    /// The version that each named package must have when the operation takes the one-run mutex, else `set_changed`. No
-    /// control-op argument and no CLI flag sets it.
-    pub expect_from: BTreeMap<String, String>,
+    /// What each named package must be when the operation takes the one-run mutex, and what its plan must pick, else
+    /// `set_changed`. No control-op argument and no CLI flag sets it.
+    pub expect_from: BTreeMap<String, Expected>,
     /// Who asked.
     pub actor: Actor,
+}
+
+/// What an automatic upgrade expects of one package ([`OpRequest::expect_from`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expected {
+    /// The installed version.
+    pub version: String,
+    /// The installed commit of a package from git: a move to another commit of the version is a change too.
+    pub sha: Option<String>,
+    /// The commit that the dry run picked for a package from git: the plan of the run must pick it (a tag can move
+    /// between the two plans).
+    pub to_sha: Option<String>,
 }
 
 /// Reads each `--grant` of the command (ruling 11 of plan 4f), before any other step.

@@ -25,6 +25,7 @@ use ferrobase_data::{Clock, Database, NewJob, Origin, WriteError};
 use ferrobase_packages::version::PackageVersion;
 use serde_json::{Value, json};
 
+pub use crate::operation::request::Expected;
 use crate::operator_http::RunBoard;
 use crate::upgrade_settings::ResultJob;
 
@@ -56,6 +57,9 @@ pub struct GitCandidate {
     pub semver: bool,
     /// True when the stored ref moves: the default branch or a branch. Such a package is left out (`git_moving_ref`).
     pub moving: bool,
+    /// True when the stored ref does not parse (a damaged row, or a ref of a later grammar). Such a package is left out
+    /// (`git_ref_unparsable`) with a warn line.
+    pub unparsable: bool,
     /// The installed commit: the way back is a downgrade to it.
     pub sha: String,
 }
@@ -92,10 +96,12 @@ pub trait UpgradeOps: Send + Sync {
     /// The new version of the package `name` in its stored range, from a dry run; `None` (or the error
     /// `not_an_upgrade`) when there is none.
     fn dry_upgrade(&self, name: &str) -> BoxFuture<Result<Option<String>, OpsError>>;
-    /// The dry run of the upgrade of the whole set, with no permission for data loss and no grant.
-    fn dry_set(&self, specs: &[String]) -> BoxFuture<Result<(), OpsError>>;
-    /// Starts the upgrade, when each package of `expect` still has that version. Gives the id of the operation.
-    fn run_set(&self, specs: &[String], expect: BTreeMap<String, String>) -> BoxFuture<Result<String, OpsError>>;
+    /// The dry run of the upgrade of the whole set, with no permission for data loss and no grant. Gives the commit
+    /// that its plan picks for each package from git, by name.
+    fn dry_set(&self, specs: &[String]) -> BoxFuture<Result<BTreeMap<String, String>, OpsError>>;
+    /// Starts the upgrade, when each package of `expect` is still as it says, and its plan picks the commit that it
+    /// names. Gives the id of the operation.
+    fn run_set(&self, specs: &[String], expect: BTreeMap<String, Expected>) -> BoxFuture<Result<String, OpsError>>;
     /// The end of the operation `op`, an id of [`UpgradeOps::run_set`] or [`UpgradeOps::run_downgrade`].
     fn wait_end(&self, op: &str) -> BoxFuture<Result<OpEnd, OpsError>>;
     /// The dry run of the downgrade to `specs`, with no permission for data loss.
@@ -162,6 +168,8 @@ struct Move {
     to: String,
     /// The spec of the way back: `<name>@=<from>` of npm, `<name>@<installed commit>` of git.
     back: String,
+    /// The installed commit of a package from git.
+    from_sha: Option<String>,
 }
 
 /// The end of the steps of an attempt, before it is written.
@@ -215,6 +223,8 @@ struct Plan {
     moves: Vec<Move>,
     left_out: Vec<Value>,
     key: Option<String>,
+    /// The commit that the dry run of the set picked for each package from git: the run must pick it too.
+    to_shas: BTreeMap<String, String>,
 }
 
 impl Plan {
@@ -452,11 +462,22 @@ impl Steps<'_> {
     async fn candidates(&self, plan: &mut Plan) -> Result<(), Box<End>> {
         let candidates = self.patient(|| self.ops.candidates()).await.map_err(|error| Box::new(End::failed(&error.code)))?;
         for Candidate { name, version: from, git } in candidates {
+            let from_sha = git.as_ref().map(|git| git.sha.clone());
             // U3: only a `semver:` ref of git moves. A branch runs code that no one reviewed, and a tag or a commit has no
             // new version.
             let back = match &git {
                 None => format!("{name}@={from}"),
                 Some(git) if git.semver => format!("{name}@{}", git.sha),
+                Some(git) if git.unparsable => {
+                    // The ref text is not in the line: a damaged row can hold any text.
+                    tracing::warn!(
+                        event = "auto_upgrade_git_ref_unparsable",
+                        package = name.as_str(),
+                        "auto_upgrade_git_ref_unparsable: the stored ref of a package from git does not parse; it is left out"
+                    );
+                    plan.left_out.push(json!({"name": name, "from": from, "reason": "git_ref_unparsable"}));
+                    continue;
+                }
                 Some(git) => {
                     if git.moving {
                         plan.left_out.push(json!({"name": name, "from": from, "reason": "git_moving_ref"}));
@@ -467,7 +488,7 @@ impl Steps<'_> {
             match self.patient(|| self.ops.dry_upgrade(&name)).await {
                 // R12: an equal version is no move, also when it is a new commit of git.
                 Ok(Some(to)) if to == from => {}
-                Ok(Some(to)) if in_major(&from, &to) => plan.moves.push(Move { name, from, to, back }),
+                Ok(Some(to)) if in_major(&from, &to) => plan.moves.push(Move { name, from, to, back, from_sha }),
                 Ok(Some(to)) => plan.left_out.push(json!({"name": name, "from": from, "to": to, "reason": "major"})),
                 Ok(None) => {}
                 Err(error) if error.code == "not_an_upgrade" => {}
@@ -501,16 +522,28 @@ impl Steps<'_> {
             None => return End::failed("server_error").stop(),
         }
         plan.key = Some(key);
-        self.patient(|| self.ops.dry_set(specs)).await.map_err(|error| {
+        plan.to_shas = self.patient(|| self.ops.dry_set(specs)).await.map_err(|error| {
             let end = End::failed(&error.code);
             Box::new(if PLAN_CODES.contains(&error.code.as_str()) { end.with_set(SetState::Refused) } else { end })
-        })
+        })?;
+        Ok(())
     }
 
     /// Step 4: records the set `attempting`, then starts the upgrade. Gives the id of the operation.
     async fn start(&self, plan: &Plan, specs: &[String]) -> Result<String, Box<End>> {
         let Some(key) = plan.key.clone() else { return End::failed("server_error").stop() };
-        let expect: BTreeMap<String, String> = plan.moves.iter().map(|one| (one.name.clone(), one.from.clone())).collect();
+        // A move of the operator between the candidates and this start (another version, or another commit of the
+        // version) is `set_changed`, so the way back never puts back a commit that the operator removed; a tag that
+        // moved after the dry run is `set_changed` too.
+        let expect: BTreeMap<String, Expected> = plan
+            .moves
+            .iter()
+            .map(|one| {
+                let expected =
+                    Expected { version: one.from.clone(), sha: one.from_sha.clone(), to_sha: plan.to_shas.get(&one.name).cloned() };
+                (one.name.clone(), expected)
+            })
+            .collect();
         // The run has the packages before the operation starts: the start after a stop reads them there.
         let result = plan.result(None, &Value::Null, false);
         loop {
