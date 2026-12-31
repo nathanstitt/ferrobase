@@ -10,7 +10,7 @@ use std::{
 use ferrobase_data::{PackageName, PackageRow, package_lock::LockRow};
 use ferrobase_packages::{
     manifest::CompiledManifest,
-    npm::{DepsInput, DepsRoot, Integrity, Modules, NpmName, NpmRange, NpmVersion, Platform, Request, Store, resolve_deps},
+    npm::{DepsInput, DepsRoot, Integrity, Modules, NpmName, NpmRange, NpmVersion, Platform, Request, RowIntegrity, Store, resolve_deps},
     plan::PlanRefusal,
     rust_package::RustPackages,
     solve::{Asked, AvailableRust, Chosen, ChosenReason, Fixed, Solution, SolveInput, solve},
@@ -462,11 +462,16 @@ pub(crate) fn trim_npm(data: &Path, app: &Path) -> anyhow::Result<()> {
     let store = Store::open(data)?;
     let modules = Modules::open(data)?;
     modules.materialize(&store, &lock, app)?;
-    let mut keep = BTreeSet::new();
+    let (mut keep, mut keep_trees) = (BTreeSet::new(), BTreeSet::new());
     for row in &lock {
-        keep.extend(Integrity::parse(&row.integrity).map_err(|error| anyhow::anyhow!("{error}"))?.hexes());
+        match RowIntegrity::of_row(row).map_err(|error| anyhow::anyhow!("{error}"))? {
+            RowIntegrity::Tarball(integrity) => keep.extend(integrity.hexes()),
+            RowIntegrity::Tree(integrity) => {
+                keep_trees.insert(integrity.hex());
+            }
+        }
     }
-    store.trim(&keep)?;
+    store.trim(&keep, &keep_trees)?;
     modules.trim(&lock, &keep_sources)?;
     Ok(())
 }

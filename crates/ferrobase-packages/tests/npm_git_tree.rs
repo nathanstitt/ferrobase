@@ -1,0 +1,495 @@
+//! Tests of the git archive unpack, the tree hash `ftree-sha512` and the git store namespace (lane git, Task 5).
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use ferrobase_data::package_lock::{GitIdentity, LockRow};
+use ferrobase_packages::npm::git::{Sha40, SubPath, TreeIntegrity};
+use ferrobase_packages::npm::rawtar::{RawEntry, raw_tgz};
+use ferrobase_packages::npm::store::make_writable_for_tests;
+use ferrobase_packages::npm::{GitUnpack, Integrity, RowIntegrity, Store, StoreError, TarballError, UnpackLimits};
+
+const LIMITS: UnpackLimits = UnpackLimits { max_bytes: 256 * 1024 * 1024, max_entries: 100_000 };
+
+const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+const OTHER_SHA: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+/// The value of the files `a` "x", `b/c` "yz" and the link `l` -> `a`, computed by hand from the canonical input
+/// (`printf 'ferrobase-tree-v1\nf\0a\01\0<hex of x>f\0b/c\02\0<hex of yz>l\0l\0a\0' | openssl dgst -sha512 -binary | base64`).
+const VECTOR: &str = "ftree-sha512-CnziKJ8K00al4MLQUZWdtYtLGgbfeT1UMd8VjKIexMkg0nKLnG3liXV0NSFlASOWYNmxSbP2VRrl7JPtRqWAPg==";
+
+/// A data directory below a private parent; its store entries are made writable before the tempdir drops.
+struct Data {
+    parent: tempfile::TempDir,
+}
+
+impl Data {
+    fn new() -> Data {
+        let data = Data { parent: ferrobase_testlog::private_tempdir() };
+        fs::create_dir(data.path()).expect("data dir");
+        fs::set_permissions(data.path(), fs::Permissions::from_mode(0o700)).expect("data mode");
+        data
+    }
+
+    fn path(&self) -> PathBuf {
+        self.parent.path().join("data")
+    }
+
+    fn store(&self) -> Store {
+        Store::open(&self.path()).expect("open the store")
+    }
+
+    fn store_dir(&self, part: &str) -> PathBuf {
+        self.path().join("packages/store").join(part)
+    }
+}
+
+impl Drop for Data {
+    fn drop(&mut self) {
+        // A failure here leaves a tempdir that cannot drop; the test has its own result.
+        let _ = make_writable_for_tests(&self.path());
+    }
+}
+
+fn b(text: &str) -> Vec<u8> {
+    text.as_bytes().to_vec()
+}
+
+fn sha() -> Sha40 {
+    Sha40::parse(SHA).expect("sha")
+}
+
+fn mode_of(path: &Path) -> u32 {
+    fs::symlink_metadata(path).expect("metadata").permissions().mode() & 0o7777
+}
+
+fn comment(text: &str) -> RawEntry {
+    RawEntry::PaxGlobal(vec![("comment".to_owned(), b(text))])
+}
+
+/// A git archive: the pax comment of [`SHA`], then `entries` as given.
+fn archive(entries: Vec<RawEntry>) -> Vec<u8> {
+    let mut all = vec![comment(SHA)];
+    all.extend(entries);
+    raw_tgz(&all)
+}
+
+fn file(path: &str, data: &str) -> RawEntry {
+    RawEntry::File(b(path), b(data))
+}
+
+fn package_json(top: &str) -> RawEntry {
+    file(&format!("{top}/package.json"), "{\"name\":\"lib\",\"version\":\"1.0.0\"}")
+}
+
+/// The unpack of `tgz` with the comment required and no `path:`.
+fn put(
+    data: &Data,
+    expected: Option<&TreeIntegrity>,
+    tgz: &[u8],
+    subdir: Option<&SubPath>,
+) -> Result<(PathBuf, TreeIntegrity), StoreError> {
+    let sha = sha();
+    let git = GitUnpack { subdir, sha: &sha, comment_required: true };
+    data.store().put_tree(expected, tgz, &LIMITS, &git)
+}
+
+fn code_of(result: Result<(PathBuf, TreeIntegrity), StoreError>) -> &'static str {
+    match result {
+        Err(StoreError::Tarball(TarballError { code, .. })) => code,
+        Err(StoreError::TreeMismatch) => "git_integrity_mismatch",
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// Each path below `dir`, relative to it (links not followed), with `/` after a directory.
+fn tree_of(dir: &Path) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        for item in fs::read_dir(&next).expect("read dir") {
+            let item = item.expect("item");
+            let path = item.path();
+            let relative = path.strip_prefix(dir).expect("below").to_string_lossy().into_owned();
+            if item.file_type().expect("type").is_dir() {
+                found.insert(format!("{relative}/"));
+                stack.push(path);
+            } else {
+                found.insert(relative);
+            }
+        }
+    }
+    found
+}
+
+fn assert_nothing_written(data: &Data) {
+    assert!(tree_of(&data.store_dir("ftree-sha512")).is_empty(), "an entry in store/ftree-sha512");
+    assert!(tree_of(&data.store_dir("sha512")).is_empty(), "an entry in store/sha512");
+    assert!(tree_of(&data.store_dir("tmp")).is_empty(), "a directory left in store/tmp");
+}
+
+/// `tgz` decompressed and compressed again at `level`: other archive bytes, the same tree.
+fn regzip(tgz: &[u8], level: u32) -> Vec<u8> {
+    let mut tar = Vec::new();
+    flate2::read::GzDecoder::new(tgz).read_to_end(&mut tar).expect("gunzip");
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(level));
+    encoder.write_all(&tar).expect("gzip");
+    encoder.finish().expect("finish")
+}
+
+fn vector_entries(top: &str) -> Vec<RawEntry> {
+    vec![file(&format!("{top}/a"), "x"), file(&format!("{top}/b/c"), "yz"), RawEntry::Symlink(b(&format!("{top}/l")), b("a"))]
+}
+
+#[test]
+fn the_tree_hash_is_canonical() {
+    let data = Data::new();
+    let tgz = archive(vector_entries("lib-0123"));
+    let (entry, integrity) = put(&data, None, &tgz, None).expect("put the tree");
+    assert_eq!(integrity.to_text(), VECTOR);
+    assert_eq!(TreeIntegrity::parse(VECTOR).expect("parse"), integrity);
+    let hex = integrity.hex();
+    assert_eq!(hex.len(), 128);
+    assert_eq!(entry, data.store_dir("ftree-sha512").join(&hex[0..2]).join(&hex[2..4]).join(&hex));
+    assert_eq!(format!("{integrity:?}"), format!("ftree-sha512-{}…", &hex[..12]));
+    assert_eq!(tree_of(&entry), BTreeSet::from(["a".to_owned(), "b/".to_owned(), "b/c".to_owned(), "l".to_owned()]));
+    assert_eq!(fs::read_link(entry.join("l")).expect("link"), Path::new("a"));
+
+    // Another order of the entries, another top directory, directory entries and another gzip level: one value.
+    let mut reversed = vector_entries("acme-lib-0123456");
+    reversed.reverse();
+    reversed.insert(0, RawEntry::Dir(b("acme-lib-0123456/b/")));
+    reversed.insert(0, RawEntry::Dir(b("acme-lib-0123456/")));
+    for other in [archive(reversed), regzip(&tgz, 1), regzip(&tgz, 9)] {
+        let fresh = Data::new();
+        let (_, again) = put(&fresh, Some(&integrity), &other, None).expect("the same tree");
+        assert_eq!(again, integrity);
+    }
+    // The twin: one byte of one file changes the value.
+    let changed = archive(vec![file("lib-0123/a", "X"), file("lib-0123/b/c", "yz"), RawEntry::Symlink(b("lib-0123/l"), b("a"))]);
+    let (_, other) = put(&Data::new(), None, &changed, None).expect("put");
+    assert!(!other.matches(&integrity));
+    assert!(integrity.matches(&TreeIntegrity::parse(VECTOR).expect("parse")));
+}
+
+#[test]
+fn the_store_entry_is_read_only() {
+    let data = Data::new();
+    let tgz = archive(vector_entries("lib"));
+    let (entry, _) = put(&data, None, &tgz, None).expect("put");
+    assert_eq!(mode_of(&data.store_dir("ftree-sha512")), 0o700);
+    assert_eq!(mode_of(&data.store_dir("tmp")), 0o700);
+    assert_eq!(mode_of(&entry), 0o555);
+    assert_eq!(mode_of(&entry.join("b")), 0o555);
+    assert_eq!(mode_of(&entry.join("a")), 0o444);
+    assert_eq!(mode_of(&entry.join("b/c")), 0o444);
+    assert!(tree_of(&data.store_dir("tmp")).is_empty());
+    // A second put of the tree keeps the entry.
+    let (again, _) = put(&data, None, &regzip(&tgz, 1), None).expect("put again");
+    assert_eq!(again, entry);
+    assert!(tree_of(&data.store_dir("tmp")).is_empty());
+}
+
+#[test]
+fn the_pax_comment_binds_the_commit() {
+    let entries = || vec![package_json("lib"), file("lib/index.js", "1")];
+    let missing = raw_tgz(&entries());
+    let mut other_entries = vec![comment(OTHER_SHA)];
+    other_entries.extend(entries());
+    let other = raw_tgz(&other_entries);
+    let mut twice_entries = vec![comment(SHA), comment(SHA)];
+    twice_entries.extend(entries());
+    let twice = raw_tgz(&twice_entries);
+    let mut no_comment_entries = vec![RawEntry::PaxGlobal(vec![("mtime".to_owned(), b("0"))])];
+    no_comment_entries.extend(entries());
+    let no_comment = raw_tgz(&no_comment_entries);
+    let sha = sha();
+    let unpack = |tgz: &[u8], comment_required: bool| {
+        let data = Data::new();
+        let git = GitUnpack { subdir: None, sha: &sha, comment_required };
+        let result = data.store().put_tree(None, tgz, &LIMITS, &git);
+        if result.is_err() {
+            assert_nothing_written(&data);
+        }
+        result.map(|_| ())
+    };
+    let code = |tgz: &[u8], comment_required: bool| match unpack(tgz, comment_required) {
+        Err(StoreError::Tarball(error)) => error.code,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    assert_eq!(code(&missing, true), "git_archive_mismatch");
+    assert_eq!(code(&no_comment, true), "git_archive_mismatch");
+    assert_eq!(code(&other, true), "git_archive_mismatch");
+    assert_eq!(code(&other, false), "git_archive_mismatch", "a comment is checked when it is there");
+    assert_eq!(code(&twice, true), "git_archive_mismatch");
+    unpack(&missing, false).expect("no comment, and none required");
+    unpack(&no_comment, false).expect("no comment, and none required");
+    unpack(&archive(entries()), true).expect("the comment of the commit");
+}
+
+#[test]
+fn two_first_parts_are_refused() {
+    for entries in [
+        vec![package_json("lib-1"), file("lib-2/index.js", "1")],
+        vec![package_json("lib-1"), RawEntry::Dir(b("lib-2/"))],
+        vec![package_json("lib-1"), file("LIB-1/index.js", "1")],
+    ] {
+        let data = Data::new();
+        assert_eq!(code_of(put(&data, None, &archive(entries), None)), "tarball_entry");
+        assert_nothing_written(&data);
+    }
+    // The twin: one first part passes; an npm tarball with two first parts keeps today's rule (RL3).
+    put(&Data::new(), None, &archive(vec![package_json("lib-1"), file("lib-1/index.js", "1")]), None).expect("one first part");
+    let npm = raw_tgz(&[file("package/package.json", "{}"), file("other/index.js", "1")]);
+    Data::new().store().put(&Integrity::of_bytes(&npm), &npm, &LIMITS).expect("an npm tarball");
+}
+
+#[test]
+fn path_writes_only_the_subdir() {
+    let subdir = SubPath::parse("packages/lib").expect("subdir");
+    let monorepo = |extra: Vec<RawEntry>| {
+        let mut entries = vec![
+            file("repo/README.md", "readme"),
+            file("repo/package.json", "{\"name\":\"root\"}"),
+            RawEntry::Dir(b("repo/packages/")),
+            RawEntry::Dir(b("repo/packages/lib/")),
+            package_json("repo/packages/lib"),
+            file("repo/packages/lib/src/index.js", "1"),
+            RawEntry::Symlink(b("repo/packages/lib/main.js"), b("src/index.js")),
+            file("repo/packages/other/x.js", "x"),
+            RawEntry::Symlink(b("repo/packages/other/up"), b("../..")),
+        ];
+        entries.extend(extra);
+        archive(entries)
+    };
+    let data = Data::new();
+    let (entry, integrity) = put(&data, None, &monorepo(Vec::new()), Some(&subdir)).expect("put the subdir");
+    let expected = BTreeSet::from(["package.json", "src/", "src/index.js", "main.js"].map(str::to_owned));
+    assert_eq!(tree_of(&entry), expected);
+    assert_eq!(fs::read_to_string(entry.join("package.json")).expect("package.json"), "{\"name\":\"lib\",\"version\":\"1.0.0\"}");
+    // The paths of the hash are relative to the `path:` directory: the same files at the top give the same value.
+    let top = archive(vec![package_json("lib"), file("lib/src/index.js", "1"), RawEntry::Symlink(b("lib/main.js"), b("src/index.js"))]);
+    let (_, at_top) = put(&Data::new(), None, &top, None).expect("put the top");
+    assert_eq!(at_top, integrity);
+
+    let refusals: Vec<(&str, Vec<u8>, Option<&SubPath>, &str)> = vec![
+        (
+            "a link out of the subdir",
+            monorepo(vec![RawEntry::Symlink(b("repo/packages/lib/o"), b("../other"))]),
+            Some(&subdir),
+            "tarball_entry",
+        ),
+        (
+            "the subdir is a link",
+            archive(vec![RawEntry::Symlink(b("repo/packages"), b("elsewhere")), package_json("repo/packages/lib")]),
+            Some(&subdir),
+            "tarball_entry",
+        ),
+        ("the subdir is a file", archive(vec![file("repo/packages/lib", "x"), package_json("repo/other")]), Some(&subdir), "tarball_entry"),
+        (
+            "no entry under the subdir",
+            archive(vec![package_json("repo"), file("repo/packages/other/x.js", "x")]),
+            Some(&subdir),
+            "git_path",
+        ),
+        (
+            "no package.json at the top of the subdir",
+            archive(vec![package_json("repo"), package_json("repo/packages/lib/src"), file("repo/packages/lib/index.js", "1")]),
+            Some(&subdir),
+            "git_path",
+        ),
+        (
+            "a package.json that is a link",
+            archive(vec![
+                file("repo/packages/lib/real.json", "{}"),
+                RawEntry::Symlink(b("repo/packages/lib/package.json"), b("real.json")),
+            ]),
+            Some(&subdir),
+            "git_path",
+        ),
+        ("an outside entry is path-checked", monorepo(vec![file("repo/packages/../../x", "x")]), Some(&subdir), "tarball_entry"),
+        ("an outside entry type is checked", monorepo(vec![RawEntry::Fifo(b("repo/packages/other/f"))]), Some(&subdir), "tarball_entry"),
+    ];
+    for (label, tgz, subdir, code) in refusals {
+        let data = Data::new();
+        assert_eq!(code_of(put(&data, None, &tgz, subdir)), code, "{label}");
+        assert_nothing_written(&data);
+    }
+
+    // The entries outside the subdir count: 100 001 of them pass no limit of 100 000.
+    let mut many = vec![comment(SHA), package_json("repo/packages/lib")];
+    many.extend((0..100_001).map(|index| RawEntry::Dir(format!("repo/o/{index}/").into_bytes())));
+    let data = Data::new();
+    assert_eq!(code_of(put(&data, None, &raw_tgz(&many), Some(&subdir))), "tarball_too_large");
+    assert_nothing_written(&data);
+}
+
+/// The hostile cases of `npm_store.rs`, in a git archive, give their codes.
+#[test]
+fn every_tarball_rule_applies_to_git() {
+    let cases: Vec<(&str, Vec<RawEntry>, &str)> = vec![
+        ("dot dot", vec![file("../../x", "x")], "tarball_entry"),
+        ("absolute", vec![file("/tmp/x", "x")], "tarball_entry"),
+        ("inner dot dot", vec![file("package/../../x", "x")], "tarball_entry"),
+        ("first part alone", vec![file("package", "x")], "tarball_entry"),
+        ("hard link", vec![RawEntry::HardLink(b("package/h"), b("package/a.js"))], "tarball_entry"),
+        ("char device", vec![RawEntry::CharDevice(b("package/c"))], "tarball_entry"),
+        ("fifo", vec![RawEntry::Fifo(b("package/f"))], "tarball_entry"),
+        ("sparse", vec![RawEntry::Sparse(b("package/s"))], "tarball_entry"),
+        ("link out", vec![RawEntry::Symlink(b("package/l"), b("../../.."))], "tarball_entry"),
+        ("control", vec![file("package/a\u{1}b", "x")], "tarball_entry"),
+        ("long", vec![RawEntry::File(format!("package/{}", "y".repeat(1100)).into_bytes(), b("x"))], "tarball_entry"),
+        ("case twins", vec![file("package/A.js", "a")], "tarball_entry"),
+        (
+            "link chain",
+            vec![RawEntry::Symlink(b("package/r/q"), b(".")), RawEntry::Symlink(b("package/r/p"), b("q/../.."))],
+            "tarball_entry",
+        ),
+        ("write through a link", vec![RawEntry::Symlink(b("package/lib"), b("sub")), file("package/lib/x", "x")], "tarball_entry"),
+        ("non-ASCII link", vec![RawEntry::Symlink(b("package/a/p"), b("e\u{301}/../.."))], "tarball_entry"),
+        ("bomb", vec![RawEntry::File(b("package/big"), vec![0_u8; 3 * 1024 * 1024])], "tarball_too_large"),
+    ];
+    let small = UnpackLimits { max_bytes: 2 * 1024 * 1024, max_entries: 100 };
+    let sha = sha();
+    let git = GitUnpack { subdir: None, sha: &sha, comment_required: true };
+    for (label, hostile, code) in cases {
+        let data = Data::new();
+        let mut entries = vec![package_json("package"), file("package/a.js", "a")];
+        entries.extend(hostile);
+        let result = data.store().put_tree(None, &archive(entries), &small, &git);
+        assert_eq!(code_of(result), code, "{label}");
+        assert_nothing_written(&data);
+    }
+    for (label, bytes) in [("not gzip", b("not a gzip stream")), ("gzip, not tar", regzip_raw(&[7_u8; 1024]))] {
+        let data = Data::new();
+        assert_eq!(code_of(data.store().put_tree(None, &bytes, &LIMITS, &git)), "tarball_format", "{label}");
+        assert_nothing_written(&data);
+    }
+}
+
+fn regzip_raw(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(bytes).expect("write");
+    encoder.finish().expect("finish")
+}
+
+#[test]
+fn a_changed_archive_writes_nothing() {
+    let first = archive(vec![package_json("lib"), file("lib/index.js", "1")]);
+    let changed = archive(vec![package_json("lib"), file("lib/index.js", "2")]);
+    let (_, expected) = put(&Data::new(), None, &first, None).expect("the first fetch");
+
+    let data = Data::new();
+    let store = data.store();
+    let before = tree_of(&data.store_dir(""));
+    assert!(matches!(put(&data, Some(&expected), &changed, None), Err(StoreError::TreeMismatch)));
+    assert_eq!(tree_of(&data.store_dir("")), before);
+    assert!(!store.contains_tree(&expected));
+
+    // With the entry of the first fetch there, a changed refetch still writes nothing.
+    let (entry, _) = put(&data, Some(&expected), &first, None).expect("the same tree");
+    let before = tree_of(&data.store_dir(""));
+    assert!(matches!(put(&data, Some(&expected), &changed, None), Err(StoreError::TreeMismatch)));
+    assert_eq!(tree_of(&data.store_dir("")), before);
+    assert!(tree_of(&data.store_dir("tmp")).is_empty());
+    assert_eq!(fs::read_to_string(entry.join("index.js")).expect("index.js"), "1");
+    assert_eq!(StoreError::TreeMismatch.to_string().split(':').next(), Some("git_integrity_mismatch"));
+}
+
+#[test]
+fn the_namespaces_never_meet() {
+    let data = Data::new();
+    let store = data.store();
+    let (tree_entry, tree) = put(&data, None, &archive(vec![package_json("lib")]), None).expect("put the tree");
+    // A tarball value of the same 64 bytes names another directory, and no entry.
+    let twin = Integrity::parse(&tree.to_text().replacen("ftree-sha512-", "sha512-", 1)).expect("a tarball value");
+    assert_eq!(twin.hex(), tree.hex());
+    assert!(!store.contains(&twin));
+    assert_ne!(store.entry_dir(&twin), tree_entry);
+    assert!(tree_entry.starts_with(data.store_dir("ftree-sha512")));
+    assert_eq!(store.tree_entry_dir(&tree), tree_entry);
+    assert!(store.contains_tree(&tree));
+    assert_eq!(store.entry_of(&RowIntegrity::Tree(tree.clone())), tree_entry);
+    assert!(store.contains_of(&RowIntegrity::Tree(tree.clone())));
+    assert!(!store.contains_of(&RowIntegrity::Tarball(twin.clone())));
+
+    let npm = raw_tgz(&[file("package/package.json", "{}")]);
+    let tarball = Integrity::of_bytes(&npm);
+    store.put(&tarball, &npm, &LIMITS).expect("put the tarball");
+    assert!(store.contains_of(&RowIntegrity::Tarball(tarball.clone())));
+
+    // A keep of the tree hex as a tarball hex keeps no tree, and the other way.
+    let report = store.trim(&BTreeSet::from([tree.hex()]), &BTreeSet::from([tarball.hex()])).expect("trim");
+    let removed: BTreeSet<String> = report.removed.into_iter().collect();
+    assert_eq!(removed, BTreeSet::from([format!("sha512/{}", tarball.hex()), format!("ftree-sha512/{}", tree.hex())]));
+    assert!(!store.contains_tree(&tree) && !store.contains(&tarball));
+
+    let (_, tree) = put(&data, None, &archive(vec![package_json("lib")]), None).expect("put the tree again");
+    store.put(&tarball, &npm, &LIMITS).expect("put the tarball again");
+    let report = store.trim(&BTreeSet::new(), &BTreeSet::from([tree.hex()])).expect("trim");
+    assert_eq!(report.removed, vec![format!("sha512/{}", tarball.hex())]);
+    assert!(store.contains_tree(&tree));
+    assert!(!store.contains(&tarball));
+    assert!(tree_of(&data.store_dir("sha512")).is_empty(), "the empty parents of the tarball entry go");
+}
+
+fn lock_row(integrity: &str, git: Option<GitIdentity>) -> LockRow {
+    LockRow {
+        name: "lib".to_owned(),
+        version: "1.0.0".to_owned(),
+        integrity: integrity.to_owned(),
+        resolved: String::new(),
+        package: None,
+        dependencies: "{}".to_owned(),
+        peers: "{}".to_owned(),
+        optional: false,
+        os: Vec::new(),
+        cpu: Vec::new(),
+        libc: Vec::new(),
+        git,
+    }
+}
+
+#[test]
+fn a_git_row_needs_a_tree_value() {
+    let identity = GitIdentity::parse(&format!("github.com/acme/lib#{SHA}")).expect("identity");
+    let tarball = Integrity::of_bytes(b"abc").to_sri();
+    let tree = TreeIntegrity::parse(VECTOR).expect("tree");
+
+    assert_eq!(RowIntegrity::of_row(&lock_row(VECTOR, Some(identity.clone()))).expect("a git row"), RowIntegrity::Tree(tree.clone()));
+    assert_eq!(
+        RowIntegrity::of_row(&lock_row(&tarball, None)).expect("a registry row"),
+        RowIntegrity::Tarball(Integrity::parse(&tarball).expect("sri"))
+    );
+    assert_eq!(RowIntegrity::of_row(&lock_row(&tarball, Some(identity))).expect_err("a git row with a tarball value").code, "npm_metadata");
+    assert_eq!(RowIntegrity::of_row(&lock_row(VECTOR, None)).expect_err("a registry row with a tree value").code, "npm_metadata");
+
+    assert_eq!(RowIntegrity::parse(VECTOR).expect("tree"), RowIntegrity::Tree(tree));
+    assert!(matches!(RowIntegrity::parse(&tarball), Ok(RowIntegrity::Tarball(_))));
+    // An old binary reads a tree value with `Integrity::parse` and refuses it (R1).
+    assert_eq!(Integrity::parse(VECTOR).expect_err("an old binary").code, "npm_integrity_missing");
+    assert_eq!(RowIntegrity::parse("sha1-AAAA").expect_err("sha1").code, "npm_integrity_missing");
+
+    let base64_32 = data_encoding::BASE64.encode(&[1_u8; 32]);
+    for bad in [
+        format!("{VECTOR} {VECTOR}"),
+        format!(" {VECTOR}"),
+        format!("{VECTOR} "),
+        format!("{VECTOR}\n"),
+        format!("{VECTOR}?opt"),
+        "ftree-sha512-!!!".to_owned(),
+        format!("ftree-sha512-{base64_32}"),
+        "ftree-sha512-".to_owned(),
+        VECTOR.trim_end_matches('=').to_owned(),
+        VECTOR.replacen("ftree-sha512-", "ftree-sha256-", 1),
+        VECTOR.replacen("ftree-sha512-", "FTREE-SHA512-", 1),
+    ] {
+        assert_eq!(TreeIntegrity::parse(&bad).expect_err(&bad).code, "npm_metadata", "{bad:?}");
+    }
+    for bad in [format!("{VECTOR} {VECTOR}"), "ftree-sha512-!!!".to_owned()] {
+        assert_eq!(RowIntegrity::parse(&bad).expect_err(&bad).code, "npm_metadata", "{bad:?}");
+    }
+}

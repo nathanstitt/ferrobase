@@ -1,9 +1,12 @@
-//! The `sha512` integrity value of a tarball (ruling 11).
+//! The `sha512` integrity value of a tarball (ruling 11), and the integrity value of a lock row (a tarball or a git
+//! tree).
 
 use data_encoding::BASE64;
+use ferrobase_data::package_lock::LockRow;
 use sha2::{Digest, Sha512};
 use subtle::ConstantTimeEq;
 
+use super::git::{TREE_PREFIX, TreeIntegrity};
 use super::{NpmError, clip};
 
 /// The message of `npm_integrity_missing`; the caller adds the package and the version.
@@ -80,6 +83,48 @@ impl Integrity {
     #[must_use]
     pub fn to_sri(&self) -> String {
         self.digests.iter().map(|digest| format!("sha512-{}", BASE64.encode(digest))).collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// The integrity value of a lock row: the `sha512` SRI of a registry tarball, or the `ftree-sha512` value of a git tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowIntegrity {
+    /// The value of a registry row.
+    Tarball(Integrity),
+    /// The value of a git row.
+    Tree(TreeIntegrity),
+}
+
+impl RowIntegrity {
+    /// A text with the prefix `ftree-sha512-` is a tree value; any other text is read by [`Integrity::parse`] unchanged,
+    /// as a binary with no git support reads it (so that binary refuses a tree value with `npm_integrity_missing`, R1).
+    ///
+    /// # Errors
+    /// The error of [`TreeIntegrity::parse`] or of [`Integrity::parse`].
+    pub fn parse(text: &str) -> Result<RowIntegrity, NpmError> {
+        if text.starts_with(TREE_PREFIX) {
+            return TreeIntegrity::parse(text).map(RowIntegrity::Tree);
+        }
+        Integrity::parse(text).map(RowIntegrity::Tarball)
+    }
+
+    /// The value of `row`: a git row must hold a tree value, a registry row a tarball value.
+    ///
+    /// # Errors
+    /// `npm_metadata` for a value of the other kind; the error of [`RowIntegrity::parse`].
+    pub fn of_row(row: &LockRow) -> Result<RowIntegrity, NpmError> {
+        let integrity = RowIntegrity::parse(&row.integrity)?;
+        match (&integrity, row.git.is_some()) {
+            (RowIntegrity::Tree(_), true) | (RowIntegrity::Tarball(_), false) => Ok(integrity),
+            (RowIntegrity::Tarball(_), true) => Err(NpmError::new(
+                "npm_metadata",
+                format!("the git row {}@{} has a tarball integrity value", clip(&row.name), clip(&row.version)),
+            )),
+            (RowIntegrity::Tree(_), false) => Err(NpmError::new(
+                "npm_metadata",
+                format!("the registry row {}@{} has a git tree integrity value", clip(&row.name), clip(&row.version)),
+            )),
+        }
     }
 }
 

@@ -1,5 +1,5 @@
-//! The npm source of packages: names, versions, ranges and specs; the integrity of a tarball, its safe unpack and the
-//! store of unpacked tarballs; the registry client; the dependency resolver and the edges of a lock row; the module tree
+//! The npm source of packages: names, versions, ranges and specs; the integrity of a tarball or a git tree, their safe
+//! unpack and the store of unpacked tarballs and trees; the registry client; the dependency resolver and the edges of a lock row; the module tree
 //! that the builds walk.
 
 mod deps;
@@ -22,7 +22,7 @@ mod tarball;
 
 pub use deps::{AppPin, DepsInput, DepsRefusal, DepsRoot, Metadata, Resolved, resolve_deps};
 pub use edge::{Edge, EdgeTarget, edges_json, parse_edges};
-pub use integrity::Integrity;
+pub use integrity::{Integrity, RowIntegrity};
 pub use modules::{LinkFn, MODULE_TREE_MARKER, MaterializeReport, Modules, ModulesError};
 pub use name::{NpmName, parse_scope};
 pub use packument::{Packument, Platform, VersionMeta};
@@ -31,7 +31,7 @@ pub use row_key::{RowId, RowKey, edge_id, entry_dir_name, row_id};
 pub use semver::{NpmRange, NpmVersion};
 pub use spec::{DepSpec, InstallSpec, Request};
 pub use store::{Store, StoreError, TrimReport};
-pub use tarball::{TarballError, UnpackLimits, UnpackReport};
+pub use tarball::{GitUnpack, TarballError, UnpackLimits, UnpackReport};
 
 /// The longest piece of input that an error message holds, in characters.
 const CLIP_CHARS: usize = 120;

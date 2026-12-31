@@ -10,6 +10,7 @@ mod npm_git_fetch;
 mod npm_git_forge;
 mod npm_git_refs;
 mod npm_git_spec;
+mod npm_git_tree;
 mod npm_modules;
 mod npm_packument;
 mod npm_real;

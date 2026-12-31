@@ -1431,8 +1431,8 @@ pub(crate) fn tree_of_the_lock(data: &Path, app_dir: &Path) -> anyhow::Result<()
     }
     tracing::info!(event = "npm_tree_of_the_lock", "npm_tree_of_the_lock: the module tree is made from the lock before the load");
     npm::trim_npm(data, app_dir).map_err(|error| match error.downcast_ref::<ModulesError>() {
-        Some(ModulesError::StoreMissing(name, version)) => anyhow::anyhow!(
-            "package_store_missing: {name}@{version} is in the lockfile and not in the store, so the module tree of the lock cannot be made and nothing was changed; run `ferrobase package fetch` (or start `serve`), which fetches it again"
+        Some(ModulesError::StoreMissing(label)) => anyhow::anyhow!(
+            "package_store_missing: {label} is in the lockfile and not in the store, so the module tree of the lock cannot be made and nothing was changed; run `ferrobase package fetch` (or start `serve`), which fetches it again"
         ),
         _ => error,
     })

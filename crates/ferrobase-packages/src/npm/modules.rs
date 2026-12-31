@@ -24,7 +24,7 @@ use ferrobase_data::{PackageName, UlidMaker};
 use sha2::{Digest, Sha512};
 
 use super::row_key::{RowId, edge_id, entry_dir_name, row_id, row_label};
-use super::{Edge, EdgeTarget, Integrity, NpmError, NpmName, NpmVersion, Store, clip, parse_edges};
+use super::{Edge, EdgeTarget, NpmError, NpmName, NpmVersion, RowIntegrity, Store, clip, parse_edges};
 use crate::version::PackageVersion;
 
 /// The most tries to make a new directory in `tmp/` (each try takes the next ULID).
@@ -55,9 +55,9 @@ pub enum ModulesError {
     /// Two names (of rows, or of the links of one entry) that differ only in case.
     #[error("npm_case_conflict: {0} and {1} have one directory name on a case-insensitive file system")]
     Case(String, String),
-    /// A row whose store entry is not there.
-    #[error("package_store_missing: {0}@{1} is in the lockfile and not in the store")]
-    StoreMissing(String, String),
+    /// A row whose store entry is not there: `<name>@<version>`, with ` from <identity>` for a git row.
+    #[error("package_store_missing: {0} is in the lockfile and not in the store")]
+    StoreMissing(String),
     /// An `app` edge whose pin the app does not have.
     #[error("npm_pin_missing: {0} is a pin of an edge and the app has no node_modules/{0}")]
     PinMissing(String),
@@ -71,9 +71,10 @@ pub enum ModulesError {
     /// Two rows of the lockfile with one `(name, version, git)`.
     #[error("npm_lock_duplicate: the lockfile has two rows for {0}")]
     Duplicate(String),
-    /// The store entry of a row has no `package.json` that is a regular file.
-    #[error("npm_not_a_package: the tarball of {0}@{1} has no package.json that is a file")]
-    NotAPackage(String, String),
+    /// The store entry of a row (`<name>@<version>`, with ` from <identity>` for a git row) has no `package.json` that is
+    /// a regular file.
+    #[error("npm_not_a_package: the tarball of {0} has no package.json that is a file")]
+    NotAPackage(String),
     /// A write of the module tree failed.
     #[error("cannot write the module tree: {0}")]
     Io(String),
@@ -105,7 +106,7 @@ struct Planned {
     store: PathBuf,
     /// The path parts of each edge key below `node_modules/`, and the target of its link.
     links: BTreeMap<Vec<String>, PathBuf>,
-    /// The hex of the integrity of the row, written in the entry's stamp file.
+    /// The name of the row's store entry ([`stamp_of`]), written in the entry's stamp file.
     stamp: String,
 }
 
@@ -113,6 +114,16 @@ struct Planned {
 /// made from: an entry whose row has another integrity at the same name and version differs, also when its files are
 /// copies with equal bytes.
 const STAMP: &str = ".integrity";
+
+/// The stamp text of the store entry `entry` of `integrity`: the hex of a tarball entry (the form of today), and
+/// `ftree-sha512/<hex>` of a tree entry, so a stamp never names an entry of the other namespace.
+fn stamp_of(integrity: &RowIntegrity, entry: &Path) -> String {
+    let hex = entry.file_name().map_or_default(|hex| hex.to_string_lossy().into_owned());
+    match integrity {
+        RowIntegrity::Tarball(_) => hex,
+        RowIntegrity::Tree(_) => format!("ftree-sha512/{hex}"),
+    }
+}
 
 /// The one rule of `npm_case_conflict`, from the layout of the module tree; the resolver (`deps.rs`) and
 /// [`Modules::materialize`] both call it, so a plan never accepts a set that the build refuses. Two names conflict when
@@ -321,12 +332,12 @@ impl Modules {
     #[must_use]
     pub fn has_files_of(&self, store: &Store, row: &LockRow) -> bool {
         let (Ok(name), Ok(version), Ok(integrity)) =
-            (NpmName::parse(&row.name), NpmVersion::parse(&row.version), Integrity::parse(&row.integrity))
+            (NpmName::parse(&row.name), NpmVersion::parse(&row.version), RowIntegrity::of_row(row))
         else {
             return false;
         };
-        let entry = store.entry_dir(&integrity);
-        let stamp = entry.file_name().map_or_default(|hex| hex.to_string_lossy().into_owned());
+        let entry = store.entry_of(&integrity);
+        let stamp = stamp_of(&integrity, &entry);
         self.has_stamped_files(&entry_dir_name(&name, version.as_str(), row.git.as_ref()), &owned_parts(&name), &entry, &stamp)
     }
 
@@ -389,7 +400,7 @@ impl Modules {
     fn plan(store: &Store, row: &LockRow, app: &Path, keys: &BTreeMap<RowId, &str>) -> Result<Planned, ModulesError> {
         let name = NpmName::parse(&row.name).map_err(ModulesError::Name)?;
         let version = checked_version(&row.version)?;
-        let integrity = Integrity::parse(&row.integrity).map_err(ModulesError::Name)?;
+        let integrity = RowIntegrity::of_row(row).map_err(ModulesError::Name)?;
         let mut edges = checked_edges(&row.dependencies)?;
         for (key, edge) in checked_edges(&row.peers)? {
             edges.entry(key).or_insert(edge);
@@ -423,22 +434,22 @@ impl Modules {
             };
             links.insert(owned_parts(&key_name), target);
         }
-        if !store.contains(&integrity) {
-            return Err(ModulesError::StoreMissing(name.as_str().to_owned(), version.as_str().to_owned()));
+        let label = row_label(name.as_str(), version.as_str(), row.git.as_ref());
+        if !store.contains_of(&integrity) {
+            return Err(ModulesError::StoreMissing(label));
         }
         // An entry is complete by its `package.json`; one that is a link, or none, could never be, and the entry would
         // be made again at each start.
-        let manifest = store.entry_dir(&integrity).join("package.json");
-        if !fs::symlink_metadata(&manifest).is_ok_and(|metadata| metadata.file_type().is_file()) {
-            return Err(ModulesError::NotAPackage(name.as_str().to_owned(), version.as_str().to_owned()));
+        let entry = store.entry_of(&integrity);
+        if !fs::symlink_metadata(entry.join("package.json")).is_ok_and(|metadata| metadata.file_type().is_file()) {
+            return Err(ModulesError::NotAPackage(label));
         }
-        let entry = store.entry_dir(&integrity);
         Ok(Planned {
-            label: row_label(name.as_str(), version.as_str(), row.git.as_ref()),
+            label,
             version: version.as_str().to_owned(),
             dir: entry_dir_name(&name, version.as_str(), row.git.as_ref()),
             parts: owned_parts(&name),
-            stamp: entry.file_name().map_or_default(|hex| hex.to_string_lossy().into_owned()),
+            stamp: stamp_of(&integrity, &entry),
             store: entry,
             links,
             npm: name,

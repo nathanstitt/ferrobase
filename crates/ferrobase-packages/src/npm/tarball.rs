@@ -3,6 +3,10 @@
 //! The unpack reads the gzip tar stream twice. The first read takes every entry header (types, paths, links, counts)
 //! and refuses the tarball by ruling 12 before a byte is written. The second read writes the files and directories,
 //! and then the symbolic links. `tar`'s own `unpack` is never called.
+//!
+//! The unpack of a git archive (`unpack_git`) keeps each rule and adds four (R10, R11): every entry has one common
+//! first part; the pax global header (`g`) holds `comment=<sha>` of the commit; only the entries below the `path:`
+//! directory are written, and a link there never leaves it; each file is hashed as it is written, for the tree value.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,8 +16,10 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
+use sha2::{Digest, Sha512};
 
 use super::clip;
+use super::git::{Sha40, SubPath, TreeDigest};
 
 /// The longest path of an entry, and the longest target of a link, in bytes.
 const MAX_PATH_BYTES: usize = 1024;
@@ -42,12 +48,23 @@ pub struct UnpackReport {
     pub bytes: u64,
 }
 
+/// What the unpack of a git archive checks beyond the rules of a tarball.
+#[derive(Debug, Clone, Copy)]
+pub struct GitUnpack<'a> {
+    /// The `path:` directory: only the entries below it are written and hashed.
+    pub subdir: Option<&'a SubPath>,
+    /// The commit that the pax `comment` must name.
+    pub sha: &'a Sha40,
+    /// True for a forge whose archive always holds the pax comment; a comment that is there is checked also when false.
+    pub comment_required: bool,
+}
+
 /// A refusal of a tarball: a public code, the entry (clipped and escaped) and the reason.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{code}: {entry:?}: {reason}")]
 pub struct TarballError {
-    /// `tarball_entry`, `tarball_too_large` or `tarball_format`. (Inside this crate also `store_write`, which
-    /// `Store::put` makes an I/O error.)
+    /// `tarball_entry`, `tarball_too_large` or `tarball_format`; for a git archive also `git_archive_mismatch` and
+    /// `git_path`. (Inside this crate also `store_write`, which the store makes an I/O error.)
     pub code: &'static str,
     /// The path of the entry as the tarball gives it, clipped and escaped.
     pub entry: Option<String>,
@@ -70,6 +87,14 @@ impl TarballError {
 
     fn write(raw: &str, error: &io::Error) -> TarballError {
         TarballError { code: WRITE_FAILED, entry: Some(clip(raw)), reason: clip(&error.to_string()) }
+    }
+
+    fn archive_mismatch(reason: impl Into<String>) -> TarballError {
+        TarballError { code: "git_archive_mismatch", entry: None, reason: reason.into() }
+    }
+
+    fn git_path(reason: impl Into<String>) -> TarballError {
+        TarballError { code: "git_path", entry: None, reason: reason.into() }
     }
 }
 
@@ -108,9 +133,127 @@ fn key_of(parts: &[String]) -> String {
 /// # Errors
 /// `tarball_entry`, `tarball_too_large`, `tarball_format`; `store_write` when a write to the disk failed.
 pub(crate) fn unpack(tgz: &[u8], into: &Path, limits: &UnpackLimits) -> Result<UnpackReport, TarballError> {
-    let plan = read_plan(tgz, limits)?;
+    let plan = read_plan(tgz, limits, None)?;
     check_plan(&plan)?;
-    write_plan(tgz, into, limits, &plan)
+    write_plan(tgz, into, limits, &plan, None)
+}
+
+/// Unpacks the git archive `tgz` into the empty directory `into`: the rules of [`unpack`], and the checks of `git`.
+/// Only the entries below `git.subdir` are written, with that directory as the top; the digest holds each written
+/// file and link, hashed from the bytes as they were written.
+///
+/// # Errors
+/// The codes of [`unpack`]; `tarball_entry` for two first parts, a link or a file at a part of the `path:` directory,
+/// or a link that leaves it; `git_archive_mismatch` for a pax comment that is missing (when required), is not `sha`,
+/// or is given twice; `git_path` for a `path:` directory with no entry or no `package.json` file at its top.
+pub(crate) fn unpack_git(
+    tgz: &[u8],
+    into: &Path,
+    limits: &UnpackLimits,
+    git: &GitUnpack<'_>,
+) -> Result<(UnpackReport, TreeDigest), TarballError> {
+    let plan = read_plan(tgz, limits, Some(git))?;
+    check_plan(&plan)?;
+    if let Some(subdir) = git.subdir {
+        check_subdir_top(&plan, subdir)?;
+    }
+    let mut digest = TreeDigest::default();
+    let report = write_plan(tgz, into, limits, &plan, Some(&mut digest))?;
+    Ok((report, digest))
+}
+
+/// The `path:` directory has an entry, and a `package.json` that is a regular file at its top.
+fn check_subdir_top(plan: &[Option<Planned>], subdir: &SubPath) -> Result<(), TarballError> {
+    let shown = clip(&subdir.as_text());
+    if plan.iter().flatten().next().is_none() {
+        return Err(TarballError::git_path(format!("the archive has no entry below the path: directory \"{shown}\"")));
+    }
+    let has_manifest = plan.iter().flatten().any(|planned| matches!(planned.kind, Kind::File) && planned.parts == ["package.json"]);
+    if !has_manifest {
+        return Err(TarballError::git_path(format!("the path: directory \"{shown}\" has no package.json file at its top")));
+    }
+    Ok(())
+}
+
+/// Where an entry of a git archive is, from its parts below the first part.
+enum Place {
+    /// Below the `path:` directory (or anywhere, with no `path:`): the parts below it.
+    Inside(Vec<String>),
+    /// The `path:` directory or one of its parents (case ignored).
+    Above,
+    /// Another place of the archive: checked and counted, not written.
+    Outside,
+}
+
+fn place_of(parts: Vec<String>, subdir: Option<&SubPath>) -> Place {
+    let Some(subdir) = subdir else { return Place::Inside(parts) };
+    let sub = subdir.parts();
+    if parts.len() <= sub.len() && key_of(&parts) == key_of(&sub[..parts.len()]) {
+        return Place::Above;
+    }
+    if parts.len() > sub.len() && parts[..sub.len()] == *sub {
+        return Place::Inside(parts[sub.len()..].to_vec());
+    }
+    Place::Outside
+}
+
+/// The state of the git checks of the first read.
+struct GitRead<'a> {
+    git: &'a GitUnpack<'a>,
+    /// The first part of the first entry with a path.
+    first: Option<String>,
+    /// The count of `g` headers.
+    globals: u32,
+    /// True when a `g` header held `comment=<sha>`.
+    comment_seen: bool,
+}
+
+impl GitRead<'_> {
+    /// Checks the pax global header `entry`: one at most, and its `comment` (when there) is the commit.
+    fn global<R: Read>(&mut self, entry: &mut tar::Entry<'_, R>, over: &Cell<bool>, limits: &UnpackLimits) -> Result<(), TarballError> {
+        self.globals = self.globals.saturating_add(1);
+        if self.globals > 1 {
+            return Err(TarballError::archive_mismatch("the archive has more than one pax global header"));
+        }
+        let Some(extensions) = entry.pax_extensions().map_err(|error| stream_error(over, limits, None, &error))? else {
+            return Ok(());
+        };
+        for extension in extensions {
+            let extension = extension.map_err(|_| TarballError::format(None, "the pax global header is not a list of records"))?;
+            if extension.key_bytes() != b"comment" {
+                continue;
+            }
+            if extension.value_bytes() != self.git.sha.as_str().as_bytes() {
+                return Err(TarballError::archive_mismatch(format!(
+                    "the pax comment of the archive is not the commit {}",
+                    self.git.sha.as_str()
+                )));
+            }
+            self.comment_seen = true;
+        }
+        Ok(())
+    }
+
+    /// Checks that `first` is the first part of each entry.
+    fn first_part(&mut self, first: &str, shown: &str) -> Result<(), TarballError> {
+        match &self.first {
+            None => self.first = Some(first.to_owned()),
+            Some(known) if known == first => {}
+            Some(_) => return Err(TarballError::entry(shown, "the archive has more than one first part")),
+        }
+        Ok(())
+    }
+
+    /// The checks after the last entry.
+    fn finish(&self) -> Result<(), TarballError> {
+        if self.git.comment_required && !self.comment_seen {
+            return Err(TarballError::archive_mismatch(format!(
+                "the archive has no pax comment that names the commit {}",
+                self.git.sha.as_str()
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// A reader that counts the bytes of the decompressed stream and stops at `limit + 1`.
@@ -198,8 +341,8 @@ fn parts_of(text: &str, shown: &str, what: &str) -> Result<Vec<String>, TarballE
 }
 
 /// The first read: each entry header, checked alone. `None` for an entry that writes nothing (metadata, the
-/// directory of the first part).
-fn read_plan(tgz: &[u8], limits: &UnpackLimits) -> Result<Vec<Option<Planned>>, TarballError> {
+/// directory of the first part; for a git archive also each entry that is not below the `path:` directory).
+fn read_plan(tgz: &[u8], limits: &UnpackLimits, git: Option<&GitUnpack<'_>>) -> Result<Vec<Option<Planned>>, TarballError> {
     let over = Cell::new(false);
     let reader = Counting { inner: GzDecoder::new(tgz), count: 0, limit: limits.max_bytes, over: &over };
     let mut archive = tar::Archive::new(reader);
@@ -207,8 +350,9 @@ fn read_plan(tgz: &[u8], limits: &UnpackLimits) -> Result<Vec<Option<Planned>>, 
     let mut plan = Vec::new();
     let mut count: u32 = 0;
     let mut file_bytes: u64 = 0;
+    let mut git_read = git.map(|git| GitRead { git, first: None, globals: 0, comment_seen: false });
     for entry in entries {
-        let entry = entry.map_err(|error| stream_error(&over, limits, None, &error))?;
+        let mut entry = entry.map_err(|error| stream_error(&over, limits, None, &error))?;
         count = count.saturating_add(1);
         if count > limits.max_entries {
             return Err(TarballError::too_large(None, format!("the tarball has more than {} entries", limits.max_entries)));
@@ -221,6 +365,11 @@ fn read_plan(tgz: &[u8], limits: &UnpackLimits) -> Result<Vec<Option<Planned>>, 
             TypeRule::Write(Allowed::File) if raw_path.ends_with(b"/") => Allowed::Dir,
             TypeRule::Write(allowed) => allowed,
             TypeRule::Skip => {
+                if kind == b'g'
+                    && let Some(git_read) = git_read.as_mut()
+                {
+                    git_read.global(&mut entry, &over, limits)?;
+                }
                 plan.push(None);
                 continue;
             }
@@ -233,6 +382,9 @@ fn read_plan(tgz: &[u8], limits: &UnpackLimits) -> Result<Vec<Option<Planned>>, 
         let mut parts = parts_of(text, &shown, "path")?;
         if parts.iter().any(|part| part == "..") {
             return Err(TarballError::entry(&shown, "the path has a `..` part"));
+        }
+        if let (Some(git_read), Some(first)) = (git_read.as_mut(), parts.first()) {
+            git_read.first_part(first, &shown)?;
         }
         if !parts.is_empty() {
             parts.remove(0);
@@ -270,7 +422,22 @@ fn read_plan(tgz: &[u8], limits: &UnpackLimits) -> Result<Vec<Option<Planned>>, 
                 Kind::Link { target, parts: target_parts }
             }
         };
+        let parts = match place_of(parts, git.and_then(|git| git.subdir)) {
+            Place::Inside(parts) => parts,
+            Place::Above if matches!(kind, Kind::Dir) => {
+                plan.push(None);
+                continue;
+            }
+            Place::Above => return Err(TarballError::entry(&shown, "a part of the path: directory is a file or a link of the archive")),
+            Place::Outside => {
+                plan.push(None);
+                continue;
+            }
+        };
         plan.push(Some(Planned { raw: shown, parts, kind }));
+    }
+    if let Some(git_read) = &git_read {
+        git_read.finish()?;
     }
     Ok(plan)
 }
@@ -348,8 +515,15 @@ fn make_dirs(into: &Path, parts: &[String], raw: &str) -> Result<(), TarballErro
     Ok(())
 }
 
-/// The second read: writes the files (mode 0444) and directories, then the links.
-fn write_plan(tgz: &[u8], into: &Path, limits: &UnpackLimits, plan: &[Option<Planned>]) -> Result<UnpackReport, TarballError> {
+/// The second read: writes the files (mode 0444) and directories, then the links. With `digest`, each file is hashed
+/// from the bytes as they are written, and each link from its target as it is made.
+fn write_plan(
+    tgz: &[u8],
+    into: &Path,
+    limits: &UnpackLimits,
+    plan: &[Option<Planned>],
+    mut digest: Option<&mut TreeDigest>,
+) -> Result<UnpackReport, TarballError> {
     let over = Cell::new(false);
     let reader = Counting { inner: GzDecoder::new(tgz), count: 0, limit: limits.max_bytes, over: &over };
     let mut archive = tar::Archive::new(reader);
@@ -369,9 +543,13 @@ fn write_plan(tgz: &[u8], into: &Path, limits: &UnpackLimits, plan: &[Option<Pla
             Kind::Dir => make_dirs(into, &planned.parts, &planned.raw)?,
             Kind::File => {
                 let size = entry.size();
-                let bytes = write_file(&mut entry, into, planned, &over, limits)?;
+                let mut hasher = digest.is_some().then(Sha512::new);
+                let bytes = write_file(&mut entry, into, planned, &over, limits, hasher.as_mut())?;
                 if bytes != size {
                     return Err(TarballError::format(Some(&planned.raw), "the stream ends inside the entry"));
+                }
+                if let (Some(digest), Some(hasher)) = (digest.as_deref_mut(), hasher) {
+                    digest.add_file(planned.parts.join("/"), bytes, hasher.finalize().into());
                 }
                 report.files = report.files.saturating_add(1);
                 report.bytes = report.bytes.saturating_add(bytes);
@@ -389,18 +567,23 @@ fn write_plan(tgz: &[u8], into: &Path, limits: &UnpackLimits, plan: &[Option<Pla
                 }
                 Err(error) => return Err(TarballError::write(&planned.raw, &error)),
             }
+            if let Some(digest) = digest.as_deref_mut() {
+                digest.add_link(planned.parts.join("/"), target.clone());
+            }
         }
     }
     Ok(report)
 }
 
-/// Writes one file (a new file, never through a link) and sets its mode to 0444; gives its bytes.
+/// Writes one file (a new file, never through a link) and sets its mode to 0444; gives its bytes. Each chunk goes to
+/// `hasher` (when given) as it goes to the file.
 fn write_file(
     entry: &mut impl Read,
     into: &Path,
     planned: &Planned,
     over: &Cell<bool>,
     limits: &UnpackLimits,
+    mut hasher: Option<&mut Sha512>,
 ) -> Result<u64, TarballError> {
     let raw = planned.raw.as_str();
     make_dirs(into, &planned.parts[..planned.parts.len().saturating_sub(1)], raw)?;
@@ -422,6 +605,9 @@ fn write_file(
             Err(error) => return Err(stream_error(over, limits, Some(raw), &error)),
         };
         file.write_all(&buffer[..read]).map_err(|error| TarballError::write(raw, &error))?;
+        if let Some(hasher) = hasher.as_deref_mut() {
+            hasher.update(&buffer[..read]);
+        }
         bytes = bytes.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
     }
     file.set_permissions(Permissions::from_mode(0o444)).map_err(|error| TarballError::write(raw, &error))?;

@@ -14,7 +14,7 @@ use ferrobase_packages::{
     manifest::{CompiledManifest, ManifestError},
     npm::{
         EdgeTarget, FetchError, HttpRegistry, Integrity, Metadata, Modules, NpmError, NpmName, NpmRange, NpmVersion, Packument, Registry,
-        Request, Store, StoreError, UnpackLimits, VersionMeta, parse_edges,
+        Request, RowIntegrity, Store, StoreError, UnpackLimits, VersionMeta, parse_edges,
     },
     solve::{Chosen, ChosenReason, NpmCandidate, SolveError, SolveIndex},
     version::PackageVersion,
@@ -87,6 +87,7 @@ fn store_error(error: &StoreError) -> SolveError {
     match error {
         StoreError::Tarball(failure) => SolveError { code: failure.code, text: failure.to_string() },
         StoreError::Mismatch => SolveError { code: "npm_integrity_mismatch", text: error.to_string() },
+        StoreError::TreeMismatch => SolveError { code: "git_integrity_mismatch", text: error.to_string() },
         StoreError::Io(_) => SolveError { code: "storage", text: error.to_string() },
     }
 }
@@ -317,7 +318,7 @@ pub(crate) async fn refill_store(
     let open = data.clone();
     let store = refill_step("storage", move || Ok(Store::open(&open)?)).await?;
     let missing: Vec<LockRow> =
-        lock.iter().filter(|row| !Integrity::parse(&row.integrity).is_ok_and(|integrity| store.contains(&integrity))).cloned().collect();
+        lock.iter().filter(|row| !RowIntegrity::of_row(row).is_ok_and(|integrity| store.contains_of(&integrity))).cloned().collect();
     let mut report = RefillReport::default();
     if !missing.is_empty() {
         let settings = settings().map_err(|error| coded(&error, "invalid_config"))?;

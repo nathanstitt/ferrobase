@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 
 use ferrobase_data::PackageName;
 use ferrobase_data::package_lock::{GitIdentity, LockRow};
-use ferrobase_packages::npm::rawtar::{RawEntry, raw_tgz};
+use ferrobase_packages::npm::git::Sha40;
+use ferrobase_packages::npm::rawtar::{RawEntry, git_archive_tgz, raw_tgz};
 use ferrobase_packages::npm::store::make_writable_for_tests;
 use ferrobase_packages::npm::{
-    Edge, EdgeTarget, Integrity, MODULE_TREE_MARKER, MaterializeReport, Modules, ModulesError, NpmName, NpmVersion, Store, UnpackLimits,
-    edges_json, entry_dir_name, parse_edges,
+    Edge, EdgeTarget, GitUnpack, Integrity, MODULE_TREE_MARKER, MaterializeReport, Modules, ModulesError, NpmName, NpmVersion, Store,
+    UnpackLimits, edges_json, entry_dir_name, parse_edges,
 };
 
 const LIMITS: UnpackLimits = UnpackLimits { max_bytes: 256 * 1024 * 1024, max_entries: 100_000 };
@@ -273,7 +274,7 @@ fn refusals() {
     case.pin_react();
     let missing = row("lost", "1.0.0", &Integrity::of_bytes(b"never put").to_sri(), "{}", "{}");
     match case.materialize(&[missing]) {
-        Err(ModulesError::StoreMissing(name, version)) => assert_eq!((name.as_str(), version.as_str()), ("lost", "1.0.0")),
+        Err(ModulesError::StoreMissing(label)) => assert_eq!(label, "lost@1.0.0"),
         other => panic!("expected StoreMissing, got {other:?}"),
     }
     assert!(entries(&case).is_empty(), "{:?}", entries(&case));
@@ -321,7 +322,7 @@ fn refusals() {
     let integrity = Integrity::of_bytes(&tgz);
     case.store().put(&integrity, &tgz, &LIMITS).expect("put the tarball");
     match case.materialize(&[row("linked", "1.0.0", &integrity.to_sri(), "{}", "{}")]) {
-        Err(ModulesError::NotAPackage(name, version)) => assert_eq!((name.as_str(), version.as_str()), ("linked", "1.0.0")),
+        Err(ModulesError::NotAPackage(label)) => assert_eq!(label, "linked@1.0.0"),
         other => panic!("expected npm_not_a_package, got {other:?}"),
     }
     assert!(entries(&case).is_empty(), "{:?}", entries(&case));
@@ -547,12 +548,65 @@ fn git_identity(sha: &str) -> GitIdentity {
     GitIdentity::parse(&format!("github.com/acme/lib#{sha}")).expect("identity")
 }
 
-/// A git row of `lib 1.0.0` from the commit `sha`: its own tarball (the file `sha.txt`).
+/// The git archive of `lib 1.0.0` at the commit `sha` (the file `sha.txt` holds it), with the files `extra` below
+/// its top.
+fn git_archive(sha: &str, extra: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut files = vec![("package.json".to_owned(), b("{\"name\":\"lib\",\"version\":\"1.0.0\"}")), ("sha.txt".to_owned(), b(sha))];
+    files.extend_from_slice(extra);
+    git_archive_tgz(&format!("lib-{sha}"), &files, Some(sha))
+}
+
+/// A git row of `lib 1.0.0` from the commit `sha`, whose tree is put in the store of `case`.
 fn git_row(case: &Case, sha: &str) -> LockRow {
-    let mut row = stored_with(case, "lib", "1.0.0", "{}", "{}", &[RawEntry::File(b("package/sha.txt"), b(sha))]);
+    let commit = Sha40::parse(sha).expect("sha");
+    let git = GitUnpack { subdir: None, sha: &commit, comment_required: true };
+    let (_, tree) = case.store().put_tree(None, &git_archive(sha, &[]), &LIMITS, &git).expect("put the tree");
+    let mut row = row("lib", "1.0.0", &tree.to_text(), "{}", "{}");
     row.git = Some(git_identity(sha));
     row.resolved = format!("git+https://{}", git_identity(sha).text());
     row
+}
+
+/// A git row reads its tree from the git namespace of the store: a missing tree names the row with its identity, a
+/// tarball value on a git row is refused, and a tree entry stamps its entry with the namespace.
+#[test]
+fn a_git_row_reads_its_tree() {
+    let case = Case::new();
+    let git_a = git_row(&case, SHA_A);
+    case.made(std::slice::from_ref(&git_a));
+    let lib = NpmName::parse("lib").expect("name");
+    let entry = case.modules().package_dir(&lib, &NpmVersion::parse("1.0.0").expect("version"), git_a.git.as_ref());
+    assert_eq!(fs::read_to_string(entry.join("sha.txt")).expect("sha.txt"), SHA_A);
+    assert!(git_a.integrity.starts_with("ftree-sha512-"), "{}", git_a.integrity);
+    let stamp = fs::read_to_string(entry.parent().and_then(Path::parent).expect("entry").join(".integrity")).expect("stamp");
+    assert!(stamp.starts_with("ftree-sha512/") && stamp.len() == "ftree-sha512/".len() + 128, "{stamp}");
+    assert!(case.modules().has_files_of(&case.store(), &git_a));
+
+    // The tree of another commit was never put.
+    let commit = Sha40::parse(SHA_B).expect("sha");
+    let git = GitUnpack { subdir: None, sha: &commit, comment_required: true };
+    let other = Case::new();
+    let (_, tree_b) = other.store().put_tree(None, &git_archive(SHA_B, &[]), &LIMITS, &git).expect("put elsewhere");
+    let mut lost = row("lib", "1.0.0", &tree_b.to_text(), "{}", "{}");
+    lost.git = Some(git_identity(SHA_B));
+    match case.materialize(&[lost.clone()]) {
+        Err(ModulesError::StoreMissing(label)) => assert_eq!(label, format!("lib@1.0.0 from {}", git_identity(SHA_B).text())),
+        other => panic!("expected StoreMissing, got {other:?}"),
+    }
+    assert!(!case.modules().has_files_of(&case.store(), &lost));
+
+    // A git row with a tarball value, and a registry row with a tree value, are refused.
+    let mut tarball_on_git = stored(&case, "lib", "1.0.0", "{}", "{}");
+    tarball_on_git.git = Some(git_identity(SHA_B));
+    let mut tree_on_registry = git_a.clone();
+    tree_on_registry.git = None;
+    for refused in [tarball_on_git, tree_on_registry] {
+        match case.materialize(std::slice::from_ref(&refused)) {
+            Err(ModulesError::Name(error)) => assert_eq!(error.code, "npm_metadata"),
+            other => panic!("expected npm_metadata, got {other:?}"),
+        }
+        assert!(!case.modules().has_files_of(&case.store(), &refused));
+    }
 }
 
 /// A git row has an entry directory of its own: not the registry one, not one of another commit. An edge with `git`
@@ -605,8 +659,8 @@ fn the_lock_checks_key_by_git() {
     assert!(matches!(case.materialize(&[crm, git_a, registry]), Err(ModulesError::EdgeMissing(_, _))));
 
     // The edge names the identity of a row and another version: its link would go to a directory that no row makes.
-    let mut git_a_two = stored_with(&case, "lib", "2.0.0", "{}", "{}", &[RawEntry::File(b("package/sha.txt"), b(SHA_A))]);
-    git_a_two.git = Some(git_identity(SHA_A));
+    let mut git_a_two = git_row(&case, SHA_A);
+    git_a_two.version = "2.0.0".to_owned();
     let edges = format!(r#"{{"lib":{{"range":"github:acme/lib","to":"1.0.0","git":"{}"}}}}"#, git_identity(SHA_A).text());
     let crm = stored(&case, "@acme/crm", "1.0.0", &edges, "{}");
     let refused = case.materialize(&[crm, git_a_two]);
