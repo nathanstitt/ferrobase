@@ -54,6 +54,8 @@ pub struct NpmPlan {
     pub warnings: Vec<String>,
     /// The source JSON of each package from git of `chosen`, by package name (section 8).
     pub git_sources: BTreeMap<String, serde_json::Value>,
+    /// The packages from git of the new set that are recorded as trusted (R6): the roots of the trust of its git rows.
+    pub trusted_git: BTreeSet<String>,
     /// The packages from git that the upgrade moves to another commit of the installed version (U1): the planner lets
     /// them keep their version.
     pub same_version: BTreeSet<String>,
@@ -61,7 +63,7 @@ pub struct NpmPlan {
 
 impl NpmPlan {
     /// The JSON text of the `source` column of the row of `package` (ruling 21): `{"npm", "integrity", "range"}`, or for a
-    /// package from git `{"git", "ref", "path", "sha", "integrity"}`.
+    /// package from git `{"git", "ref", "path", "sha", "integrity", "trusted"}`.
     #[must_use]
     pub fn source_json(&self, package: &str) -> Option<String> {
         if let Some(git) = self.git_sources.get(package) {
@@ -492,7 +494,7 @@ pub(crate) async fn refill_store(
 ) -> anyhow::Result<RefillReport> {
     let (data, app) = (data.to_path_buf(), app.to_path_buf());
     let read = data.clone();
-    let (lock, operator) = refill_step("storage", move || installed_npm(&read)).await?;
+    let InstalledNpm { lock, operator, trusted_git } = refill_step("storage", move || installed_npm(&read)).await?;
     if lock.is_empty() && operator.is_empty() {
         return Ok(RefillReport::default());
     }
@@ -504,8 +506,8 @@ pub(crate) async fn refill_store(
     if !missing.is_empty() {
         let settings = settings().map_err(|error| coded(&error, "invalid_config"))?;
         let source = NpmSource::new(&data, &app, settings).map_err(|error| coded(&error, "plan_internal_error"))?;
-        // RL11: the trust of a git row is a function of the lock graph, as at the plan.
-        let trusted = git_trust(&lock);
+        // RL11: the trust of a git row is a function of the lock graph and of the trusted roots, as at the plan.
+        let trusted = git_trust(&lock, &trusted_git);
         report.fetched = refill_step("package_store_missing", move || fetch_missing(&source, &missing, &trusted)).await?;
     }
     report.warnings = refill_step("plan_internal_error", move || make_tree(&data, &app, &lock, &operator)).await?;
@@ -562,11 +564,22 @@ fn coded(error: &anyhow::Error, code: &str) -> anyhow::Error {
 /// lock row (`None` for a package from the registry).
 type NpmOperator = (PackageName, NpmName, NpmVersion, Option<GitIdentity>);
 
-/// The rows of `_package_lock` and the operator rows of `_packages` from npm and from git, on a read-only open. The npm
-/// name of an operator package from git is the name of its root lock row (RL6). Blocks.
-fn installed_npm(data: &Path) -> anyhow::Result<(Vec<LockRow>, Vec<NpmOperator>)> {
+/// What the database holds of npm and git.
+#[derive(Default)]
+struct InstalledNpm {
+    /// The rows of `_package_lock`.
+    lock: Vec<LockRow>,
+    /// The operator rows of `_packages` from npm and from git.
+    operator: Vec<NpmOperator>,
+    /// The packages from git that are recorded as trusted (R6).
+    trusted_git: BTreeSet<String>,
+}
+
+/// The rows of `_package_lock` and of `_packages`, on a read-only open. The npm name of an operator package from git is
+/// the name of its root lock row (RL6). Blocks.
+fn installed_npm(data: &Path) -> anyhow::Result<InstalledNpm> {
     use crate::operation::record::{has_table, read_only};
-    let Some(conn) = read_only(data)? else { return Ok((Vec::new(), Vec::new())) };
+    let Some(conn) = read_only(data)? else { return Ok(InstalledNpm::default()) };
     let lock = if has_table(&conn, "_package_lock")? { ferrobase_data::package_lock::lock_rows_on(&conn)? } else { Vec::new() };
     let rows = if has_table(&conn, "_packages")? { ferrobase_data::packages::rows_on(&conn)? } else { Vec::new() };
     let mut operator = Vec::new();
@@ -598,7 +611,8 @@ fn installed_npm(data: &Path) -> anyhow::Result<(Vec<LockRow>, Vec<NpmOperator>)
         };
         operator.push((package, npm, version, root.git.clone()));
     }
-    Ok((lock, operator))
+    let trusted_git = crate::operation::npm::trusted_git_packages(&rows);
+    Ok(InstalledNpm { lock, operator, trusted_git })
 }
 
 /// Puts the tarball or the tree of each row of `missing` in the store, with its integrity checked; a git row is fetched

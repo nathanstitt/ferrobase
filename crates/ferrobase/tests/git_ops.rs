@@ -247,6 +247,7 @@ async fn an_install_from_git_records_its_source_and_lock() {
         "path": null,
         "sha": CRM,
         "integrity": integrity,
+        "trusted": true,
     });
     assert_eq!(serde_json::from_str::<Value>(&rows[0][2]).unwrap(), expected);
     assert_eq!(
@@ -610,6 +611,7 @@ async fn a_path_install_stores_the_ref_and_the_path_apart() {
         "path": "packages/crm",
         "sha": MONO,
         "integrity": integrity,
+        "trusted": true,
     });
     assert_eq!(serde_json::from_str::<Value>(&source).unwrap(), expected);
 }
@@ -698,6 +700,50 @@ async fn a_missing_peer_of_a_local_package_comes_from_the_registry() {
     fixture.op(&["install", dir.to_str().unwrap()], &env_of(&registry, &forge)).done();
 
     assert_eq!(lock_set(&fixture), BTreeSet::from([owned("@acme/calendar", "1.0.0", false)]));
+}
+
+/// R6, D7: a git root that the database records as not trusted (an untrusted chain installed it) is fetched untrusted by
+/// an upgrade, `package fetch` and a start, so it reaches no private origin. After the operator installs it by name, it is
+/// trusted. The loopback fake cannot serve the untrusted install itself, so the test writes the record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_untrusted_git_root_stays_untrusted_until_the_operator_installs_it() {
+    let (registry, forge) = (registry().await, forge().await);
+    let fixture = started();
+    let env = env_of(&registry, &forge);
+    fixture.op(&["install", &calendar_spec(&forge)], &env).done();
+    let trusted = |fixture: &Fixture| {
+        let rows = strings(&database(fixture.data()), "SELECT source FROM _packages WHERE name = 'calendar'", []);
+        serde_json::from_str::<Value>(&rows[0][0]).unwrap()["trusted"].clone()
+    };
+    let distrust = |fixture: &Fixture| {
+        ferrobase_data::connection::open(fixture.data().join("db/data.sqlite"))
+            .unwrap()
+            .execute("UPDATE _packages SET source = json_set(source, '$.trusted', json('false')) WHERE name = 'calendar'", [])
+            .unwrap();
+    };
+    assert_eq!(trusted(&fixture), json!(true), "a spec of the operator");
+    distrust(&fixture);
+    let before = forge.requests().len();
+    let run = fixture.op(&["upgrade", "calendar"], &env);
+    assert_eq!(run.refused(), "git_host_unknown", "{}", run.stdout);
+    assert_eq!(forge.requests().len(), before, "no request on the forge");
+
+    // The operator installs the same root by name: it is trusted, and a lost store is fetched again.
+    fixture.op(&["uninstall", "calendar"], &env).done();
+    fixture.op(&["install", &calendar_spec(&forge)], &env).done();
+    assert_eq!(trusted(&fixture), json!(true));
+    fixture.lose_the_store(&[]);
+    let run = fixture.op(&["fetch"], &env);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+
+    distrust(&fixture);
+    fixture.lose_the_store(&[]);
+    let before = forge.requests().len();
+    let run = fixture.op(&["fetch"], &env);
+    assert!(run.code != Some(0) && run.stdout.contains("git_host_unknown"), "{}\n{}", run.stdout, run.stderr);
+    let run = fixture.refused_start(&env);
+    assert!(run.stderr.contains("git_host_unknown"), "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(forge.requests().len(), before, "no request on the forge");
 }
 
 /// D6, R6: the git `peerSources` of a registry package is fetched untrusted, so it cannot reach a private origin (the

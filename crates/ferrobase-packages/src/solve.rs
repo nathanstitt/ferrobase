@@ -423,6 +423,19 @@ impl<'a, 'b> State<'a, 'b> {
         }
     }
 
+    /// True when `dependant` is trusted, or when a trusted package that the solve has names the same source of `peer`: the
+    /// trust does not depend on which dependant is read first.
+    fn names_trusted(&self, peer: &PackageName, dependant: &PackageName, manifest: &CompiledManifest) -> bool {
+        let source = manifest.peer_sources.get(peer.as_str());
+        let fixed = self.input.fixed.iter().map(|fixed| &fixed.manifest);
+        let asked = self.manifests.values();
+        self.input.git_trusted.contains(dependant)
+            || fixed.chain(asked).any(|other| {
+                other.peer_sources.get(peer.as_str()) == source
+                    && PackageName::parse(&other.name).is_ok_and(|name| self.input.git_trusted.contains(&name))
+            })
+    }
+
     /// The source of the peer `peer` of `dependant` (ruling 6): an installed package, an asked package or a known npm
     /// package, a package that the operation uninstalls, an available Rust package, else `peerSources` of the dependant.
     fn source_of(&mut self, peer: &PackageName, dependant: &PackageName, manifest: &CompiledManifest) -> Result<(), SolveError> {
@@ -462,7 +475,7 @@ impl<'a, 'b> State<'a, 'b> {
                 PeerSource::Npm(npm) => npm,
                 PeerSource::Git(spec) => {
                     // R6: the fetch is trusted only for a dependant that the operator gave.
-                    let npm = self.index.git_source(&spec, input.git_trusted.contains(dependant))?;
+                    let npm = self.index.git_source(&spec, self.names_trusted(peer, dependant, manifest))?;
                     // The index now answers this npm name from the tree: no other source may have it.
                     let taken = self.sources.iter().find(|(_, source)| matches!(source, Source::Npm { npm: other, .. } if *other == npm));
                     if let Some((other, _)) = taken {

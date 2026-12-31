@@ -135,8 +135,15 @@ impl Real {
         let pins = [AppPin { name: name("react"), version: NpmVersion::parse("19.1.0").expect("version") }];
         let package_npm_names = BTreeSet::from([app]);
         let platform = linux();
-        let input =
-            DepsInput { roots: &roots, pins: &pins, locked: &[], kept: &[], package_npm_names: &package_npm_names, platform: &platform };
+        let input = DepsInput {
+            roots: &roots,
+            pins: &pins,
+            locked: &[],
+            kept: &[],
+            package_npm_names: &package_npm_names,
+            trusted: &BTreeSet::new(),
+            platform: &platform,
+        };
         resolve_deps(&input, &mut self.packuments.clone())
     }
 

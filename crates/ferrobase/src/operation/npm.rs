@@ -60,13 +60,33 @@ pub(crate) struct GitSource {
     pub sha: String,
     /// The tree value.
     pub integrity: String,
+    /// The record of the operator's consent (R6): true when the operator named the source, or a trusted package did. Only
+    /// then may a fetch of it use a token and a private origin.
+    pub trusted: bool,
 }
 
 /// The source of an installed row that comes from git, or `None` for another source.
 pub(crate) fn git_of(row: &PackageRow) -> Option<GitSource> {
     let source: Value = ferrobase_json::from_str(&row.source).ok()?;
     let text = |key: &str| source.get(key).and_then(Value::as_str).map(str::to_string);
-    Some(GitSource { spec: text("git")?, committish: text("ref"), path: text("path"), sha: text("sha")?, integrity: text("integrity")? })
+    Some(GitSource {
+        spec: text("git")?,
+        committish: text("ref"),
+        path: text("path"),
+        sha: text("sha")?,
+        integrity: text("integrity")?,
+        trusted: source.get("trusted").and_then(Value::as_bool) == Some(true),
+    })
+}
+
+/// The packages from git of `rows` that are recorded as trusted: the roots of `git_trust`.
+pub(crate) fn trusted_git_packages(rows: &[PackageRow]) -> BTreeSet<String> {
+    rows.iter().filter(|row| git_of(row).is_some_and(|git| git.trusted)).map(|row| row.name.clone()).collect()
+}
+
+/// The trust of a fetch of the installed source `source`.
+fn trust_of(source: &GitSource) -> Trust {
+    if source.trusted { Trust::Trusted } else { Trust::Untrusted }
 }
 
 /// The text of `selector` alone, as `ref` of the source JSON stores it: `None` for the default branch.
@@ -84,6 +104,7 @@ pub(crate) fn git_source_json(tree: &GitTree, selector: Option<String>) -> Value
         "path": tree.spec.committish.path.as_ref().map(SubPath::as_text),
         "sha": tree.identity.sha(),
         "integrity": tree.integrity.to_text(),
+        "trusted": tree.trust == Trust::Trusted,
     })
 }
 
@@ -264,7 +285,8 @@ fn classify_git_move(
     let installed_npm = npm_name_of(row, locked)
         .ok_or_else(|| refusal("plan_internal_error", format!("the lockfile has no root row of the git package {name}")))?;
     let (spec, stored_ref) = move_spec(name, source, request.kind, asked, request.keep_range)?;
-    let tree = load_git(&spec)?;
+    // A move keeps the trust of the installed source: it never raises it (R6).
+    let tree = load_git(&spec, trust_of(source))?;
     if tree.name.as_str() != installed_npm {
         return Err(refusal(
             "git_name_mismatch",
@@ -345,7 +367,7 @@ fn refuse_installed(npm: &NpmName, installed: &[PackageRow], locked: &[LockRow])
 }
 
 /// The loader of the tree of a git spec of the command.
-type LoadGit<'a> = dyn FnMut(&GitSpec) -> Result<Arc<GitTree>, PlanRefusal> + 'a;
+type LoadGit<'a> = dyn FnMut(&GitSpec, Trust) -> Result<Arc<GitTree>, PlanRefusal> + 'a;
 
 /// What the request asks of npm. A git spec of the command is fetched with `load_git` (C2: trusted) and asks the one
 /// version of its tree.
@@ -367,7 +389,8 @@ fn classify(request: &OpRequest, installed: &[PackageRow], locked: &[LockRow], l
                 work.asked.push(Asked { npm: install.name.clone(), request: install.request.clone(), package: None });
             }
             (_, Spec::Git(git)) => {
-                let tree = load_git(git)?;
+                // C2: a spec of the operator is trusted.
+                let tree = load_git(git, Trust::Trusted)?;
                 refuse_installed(&tree.name, installed, locked)?;
                 let version = tree.meta.version.as_str();
                 let range = NpmRange::parse(&format!("={version}")).map_err(|error| refusal(error.code, error.message))?;
@@ -560,9 +583,9 @@ pub(crate) fn needs_peer_source(other: &OtherChanges, installed: &[PackageRow], 
         .any(|manifest| manifest.required_peers().into_iter().any(|peer| manifest.peer_sources.contains_key(peer) && !present(peer)))
 }
 
-/// The packages whose git `peerSources` are fetched trusted (R6): each installed package that does not come from npm, each
-/// package of the command from another source, and each package of a git spec of the command. A package from the
-/// registry is never one of them.
+/// The packages whose git `peerSources` are fetched trusted (R6): each installed package that does not come from npm (a
+/// package from git only when it is recorded as trusted), each package of the command from another source, and each
+/// package of a git tree of the command that was fetched trusted. A package from the registry is never one of them.
 fn git_trusted(
     source: &NpmSource,
     installed: &[PackageRow],
@@ -570,13 +593,14 @@ fn git_trusted(
     git_trees: &BTreeMap<String, Arc<GitTree>>,
 ) -> Result<BTreeSet<PackageName>, PlanRefusal> {
     let invalid = |error: ferrobase_data::NameError| refusal("plan_internal_error", error.to_string());
-    let local = installed.iter().filter(|row| npm_of(row).is_none()).map(|row| row.name.as_str());
+    let local =
+        installed.iter().filter(|row| npm_of(row).is_none() && git_of(row).is_none_or(|git| git.trusted)).map(|row| row.name.as_str());
     let mut trusted = local
         .chain(other.manifests.iter().map(|manifest| manifest.name.as_str()))
         .map(|name| PackageName::parse(name).map_err(invalid))
         .collect::<Result<BTreeSet<_>, _>>()?;
     let mut index = source.clone();
-    for tree in git_trees.values() {
+    for tree in git_trees.values().filter(|tree| tree.trust == Trust::Trusted) {
         // A version that is no package version is no candidate of the solve.
         let Some(version) = tree.meta.version.package_version() else { continue };
         let manifest = index.manifest(&tree.name, &version).map_err(|error| PlanRefusal { code: error.code, details: vec![error.text] })?;
@@ -593,9 +617,10 @@ fn plan_blocking(
     other: &OtherChanges,
 ) -> Result<Option<NpmPlan>, PlanRefusal> {
     let locked = read_lock(source.data()).map_err(|error| refusal("storage", format!("{error:#}")))?;
-    // C2: a spec of the operator is trusted. The tree value is the first fetch's (C5); the apply checks the same value.
-    let mut load_git =
-        |spec: &GitSpec| source.git_tree(spec, Trust::Trusted).map_err(|error| PlanRefusal { code: error.code, details: vec![error.text] });
+    // The tree value is the first fetch's (C5); the apply checks the same value.
+    let mut load_git = |spec: &GitSpec, trust: Trust| {
+        source.git_tree(spec, trust).map_err(|error| PlanRefusal { code: error.code, details: vec![error.text] })
+    };
     let mut work = classify(request, installed, &locked, &mut load_git)?;
     let needs_peer = needs_peer_source(other, installed, rust);
     if work.asked.is_empty() && work.removed.is_empty() && !needs_peer {
@@ -678,8 +703,16 @@ fn plan_blocking(
     }
     let pins = crate::app::npm_pins(source.app()).map_err(|error| refusal("plan_internal_error", format!("{error:#}")))?;
     let platform = Platform::current();
-    let input =
-        DepsInput { roots: &roots, pins: &pins, locked: &locked, kept: &kept, package_npm_names: &package_npm_names, platform: &platform };
+    let trusted = trusted_git_packages(installed);
+    let input = DepsInput {
+        roots: &roots,
+        pins: &pins,
+        locked: &locked,
+        kept: &kept,
+        package_npm_names: &package_npm_names,
+        trusted: &trusted,
+        platform: &platform,
+    };
     let mut meta = source.clone();
     let resolved = resolve_deps(&input, &mut meta).map_err(|error| PlanRefusal { code: error.code, details: error.details })?;
     let mut warnings = solution.warnings.clone();
@@ -693,7 +726,12 @@ fn plan_blocking(
         .filter(|each| work.git_moves.get(each.npm.as_str()).is_some_and(|moved| moved.same_version))
         .map(|each| each.package.as_str().to_owned())
         .collect();
+    // The trusted git roots of the new set: the chosen trees that a trusted fetch gave, and the rows that stay.
+    let staying_trusted = staying.iter().filter(|row| git_of(row).is_some_and(|git| git.trusted)).map(|row| row.name.clone());
+    let fresh = roots.iter().filter(|root| root.git.as_ref().is_some_and(|tree| tree.trust == Trust::Trusted));
+    let trusted_git = staying_trusted.chain(fresh.map(|root| root.package.as_str().to_owned())).collect();
     Ok(Some(NpmPlan {
+        trusted_git,
         chosen: solution.chosen,
         rust: solution.rust,
         rows: resolved.rows,
@@ -793,10 +831,10 @@ fn link_roots(modules: &Modules, plan: &NpmPlan) -> anyhow::Result<Vec<(PackageN
 /// # Errors
 /// The code and the text of the first failure: a fetch code, `npm_integrity_mismatch`, a tarball code, `storage`.
 pub(crate) async fn fetch_npm(source: &NpmSource, plan: &NpmPlan) -> Result<(), OpRefused> {
-    let (source, rows) = (source.clone(), plan.rows.clone());
+    let (source, rows, roots) = (source.clone(), plan.rows.clone(), plan.trusted_git.clone());
     let fetch = move || -> Result<(), OpRefused> {
         // RL11: the trust of a git row is the trust that the plan gave it, a function of the lock graph.
-        let trusted = git_trust(&rows);
+        let trusted = git_trust(&rows, &roots);
         for row in &rows {
             if row.git.is_some() {
                 let trust = if trusted.contains(&row_id(row)) { Trust::Trusted } else { Trust::Untrusted };
@@ -889,12 +927,23 @@ pub(crate) fn changes_of(plan: &NpmPlan) -> BTreeMap<String, (CompiledManifest, 
 
 #[cfg(test)]
 mod tests {
-    use std::{os::unix::fs::MetadataExt as _, sync::Arc};
+    use std::{
+        os::unix::fs::MetadataExt as _,
+        sync::{Arc, Mutex},
+    };
 
     use ferrobase_packages::{
         manifest::{Capabilities, ClientParts, MANIFEST_FORMAT, ManifestCsp, PackageKind},
-        npm::{FetchError, Registry, UnpackLimits, fake::tgz},
+        npm::{
+            FetchError, Registry, UnpackLimits,
+            fake::tgz,
+            git::{
+                Advertisement, Forge, GitRepo, GitSettings, HttpForge, Sha40,
+                fake::{FakeComment, FakeCommit, FakeForge, FakeKind, FakeRepo},
+            },
+        },
     };
+    use ferrobase_sync::test_support::HANG_GUARD;
     use futures_util::future::BoxFuture;
 
     use super::*;
@@ -995,6 +1044,7 @@ mod tests {
             json: Value::Null,
             warnings: Vec::new(),
             git_sources: BTreeMap::new(),
+            trusted_git: BTreeSet::new(),
             same_version: BTreeSet::new(),
         };
         scratch_npm(&source, &plan).unwrap();
@@ -1032,6 +1082,7 @@ mod tests {
             json: Value::Null,
             warnings: Vec::new(),
             git_sources: BTreeMap::new(),
+            trusted_git: BTreeSet::new(),
             same_version: BTreeSet::new(),
         };
         let error = scratch_npm(&source, &plan).unwrap_err();
@@ -1073,7 +1124,7 @@ mod tests {
 
     /// [`classify`] of a request with no git spec and an empty lock.
     fn classify_npm(request: &OpRequest, installed: &[PackageRow]) -> Result<Work, PlanRefusal> {
-        classify(request, installed, &[], &mut |_| Err(refusal("git_fetch_failed", "this test reads no git spec")))
+        classify(request, installed, &[], &mut |_, _| Err(refusal("git_fetch_failed", "this test reads no git spec")))
     }
 
     /// With `keep_range`, a row with no stored range refuses: the text `=<version>` of the request would take its place,
@@ -1107,6 +1158,7 @@ mod tests {
             path: path.map(str::to_string),
             sha: "1".repeat(40),
             integrity: String::new(),
+            trusted: true,
         }
     }
 
@@ -1143,6 +1195,136 @@ mod tests {
         let pinned = git_source(Some(&sha), None);
         assert_eq!(moved(&pinned, OpKind::Upgrade, None, false).map(|_| ()), Err("not_an_upgrade"));
         assert_eq!(moved(&pinned, OpKind::Upgrade, Some("main"), false), Ok(("github:acme/crm#main".to_string(), text("main"))));
+    }
+
+    /// A registry with one package, `@acme/crm@1.0.0`, whose tarball is `bytes`.
+    struct OneCrm {
+        packument: Vec<u8>,
+        bytes: Vec<u8>,
+    }
+
+    impl Registry for OneCrm {
+        fn packument<'a>(&'a self, _: &'a NpmName) -> BoxFuture<'a, Result<Vec<u8>, FetchError>> {
+            Box::pin(async { Ok(self.packument.clone()) })
+        }
+
+        fn tarball<'a>(&'a self, _: &'a NpmName, _: &'a str) -> BoxFuture<'a, Result<Vec<u8>, FetchError>> {
+            Box::pin(async { Ok(self.bytes.clone()) })
+        }
+    }
+
+    /// A forge that records the trust of each fetch and serves it as a trusted one. An untrusted fetch reaches only a
+    /// public host, and a fake is on the loopback: with this forge a test can do an untrusted install.
+    struct Recording {
+        inner: HttpForge,
+        asked: Arc<Mutex<Vec<Trust>>>,
+    }
+
+    impl Forge for Recording {
+        fn refs<'a>(&'a self, repo: &'a GitRepo, trust: Trust) -> BoxFuture<'a, Result<Advertisement, FetchError>> {
+            self.asked.lock().unwrap().push(trust);
+            self.inner.refs(repo, Trust::Trusted)
+        }
+
+        fn archive<'a>(&'a self, repo: &'a GitRepo, sha: &'a Sha40, trust: Trust) -> BoxFuture<'a, Result<Vec<u8>, FetchError>> {
+            self.asked.lock().unwrap().push(trust);
+            self.inner.archive(repo, sha, Trust::Trusted)
+        }
+    }
+
+    const CALENDAR_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn package_manifest(name: &str, fields: &str) -> Vec<u8> {
+        format!(
+            "import {{ defineManifest }} from '@ferrobase/client/manifest'\n\nexport default defineManifest({{ name: '{name}', version: '1.0.0', description: 'Test package {name}', {fields} }})\n"
+        )
+        .into_bytes()
+    }
+
+    /// R6, D7: a git root that the `peerSources` of a registry package installs is recorded as not trusted, and each later
+    /// fetch of it is untrusted: the apply fetch, a later solve. Below a package that the operator gave, the same root is
+    /// recorded as trusted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_git_peer_of_a_registry_package_stays_untrusted() {
+        let calendar = FakeRepo {
+            parts: vec!["acme".to_owned(), "calendar".to_owned()],
+            refs: vec![("refs/heads/main".to_owned(), CALENDAR_SHA.to_owned())],
+            peeled: Vec::new(),
+            head: Some("refs/heads/main".to_owned()),
+            commits: vec![FakeCommit {
+                sha: CALENDAR_SHA.to_owned(),
+                files: vec![
+                    ("package.json".to_owned(), br#"{"name":"@acme/calendar","version":"1.0.0"}"#.to_vec()),
+                    ("manifest.ts".to_owned(), package_manifest("calendar", "peerVersions: { ferrobase: '*' }")),
+                ],
+                comment: FakeComment::Sha,
+            }],
+        };
+        let fake = FakeForge::start(FakeKind::Gitea, vec![calendar]).await;
+        let spec = format!("git+http://{}/acme/calendar", fake.host_item());
+        let fields = format!("peerVersions: {{ ferrobase: '*', calendar: '^1' }}, peerSources: {{ calendar: '{spec}' }}");
+        let bytes = tgz(&[
+            ("package.json".to_owned(), br#"{"name":"@acme/crm","version":"1.0.0"}"#.to_vec()),
+            ("manifest.ts".to_owned(), package_manifest("crm", &fields)),
+        ]);
+        let packument = serde_json::json!({ "name": "@acme/crm", "dist-tags": { "latest": "1.0.0" }, "versions": { "1.0.0": {
+            "name": "@acme/crm", "version": "1.0.0",
+            "dist": { "tarball": "http://r.test/crm.tgz", "integrity": Integrity::of_bytes(&bytes).to_sri() },
+        } } });
+        let registry = Arc::new(OneCrm { packument: packument.to_string().into_bytes(), bytes });
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let limits = UnpackLimits { max_bytes: 1 << 20, max_entries: 100 };
+        let settings = GitSettings::new(limits.max_bytes).with_host(&fake.host_item(), fake.kind().setting()).unwrap();
+        let source_of = |dir: &Path| {
+            let forge = HttpForge::new(settings.clone(), Arc::new(tokio::sync::Semaphore::new(2))).unwrap();
+            let forge = Arc::new(Recording { inner: forge, asked: asked.clone() });
+            NpmSource::with_sources(&dir.join("data"), &dir.join("app"), registry.clone(), forge, settings.clone(), limits).unwrap()
+        };
+
+        let dir = private_tree();
+        let source = source_of(dir.path());
+        let planner = source.clone();
+        let request = install_of("@acme/crm");
+        let plan = tokio::time::timeout(HANG_GUARD, plan_npm(&planner, &request, &[], &RustPackages::default(), &OtherChanges::default()))
+            .await
+            .expect("the plan did not end")
+            .expect("the plan")
+            .expect("npm work");
+        let stored: Value = ferrobase_json::from_str(&plan.source_json("calendar").unwrap()).unwrap();
+        assert_eq!(stored["trusted"], json!(false), "{stored}");
+        assert_eq!(*asked.lock().unwrap(), vec![Trust::Untrusted; 2], "the refs and the archive of the plan");
+
+        // The apply fetch of a store that lost the tree.
+        ferrobase_packages::npm::store::make_writable_for_tests(&dir.path().join("data")).unwrap();
+        std::fs::remove_dir_all(dir.path().join("data/packages/store")).unwrap();
+        std::fs::create_dir_all(dir.path().join("data/packages/store")).unwrap();
+        Store::open(&dir.path().join("data")).unwrap();
+        asked.lock().unwrap().clear();
+        tokio::time::timeout(HANG_GUARD, fetch_npm(&source, &plan)).await.expect("the fetch did not end").expect("the fetch");
+        assert_eq!(*asked.lock().unwrap(), vec![Trust::Untrusted]);
+
+        // The installed row is no trusted dependant of its own `peerSources`.
+        let mut row = installed_row(Origin::Operator);
+        (row.name, row.source) = ("calendar".to_owned(), stored.to_string());
+        let trusted = git_trusted(&source, &[row], &OtherChanges::default(), &BTreeMap::new()).unwrap();
+        assert!(trusted.is_empty(), "{trusted:?}");
+
+        // A package of the operator names the same root: it is trusted.
+        let dir = private_tree();
+        let source = source_of(dir.path());
+        let mut agenda = plan.chosen.iter().find(|each| each.package.as_str() == "crm").unwrap().manifest.clone();
+        agenda.name = "agenda".to_owned();
+        let other = OtherChanges { manifests: vec![agenda], uninstalled: Vec::new() };
+        let request = OpRequest { specs: Vec::new(), ..install_of("@acme/crm") };
+        asked.lock().unwrap().clear();
+        let plan = tokio::time::timeout(HANG_GUARD, plan_npm(&source, &request, &[], &RustPackages::default(), &other))
+            .await
+            .expect("the plan did not end")
+            .expect("the plan")
+            .expect("npm work");
+        let stored: Value = ferrobase_json::from_str(&plan.source_json("calendar").unwrap()).unwrap();
+        assert_eq!(stored["trusted"], json!(true), "{stored}");
+        assert_eq!(*asked.lock().unwrap(), vec![Trust::Trusted; 2]);
     }
 
     /// A database with no `_package_lock` table yet: the trim still removes the store entries that the operation fetched.

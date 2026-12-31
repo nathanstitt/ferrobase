@@ -920,5 +920,7 @@ fn trust_follows_git_rows_from_an_operator_git_root() {
         graph_row("e", Some("e"), None, &[]),
     ];
     let expected: BTreeSet<RowId> = [&rows[0], &rows[1], &rows[2]].into_iter().map(row_id).collect();
-    assert_eq!(git_trust(&rows), expected);
+    assert_eq!(git_trust(&rows, &BTreeSet::from(["crm".to_owned()])), expected);
+    // The root of a git package that is not recorded as trusted starts no path (fail closed).
+    assert_eq!(git_trust(&rows, &BTreeSet::new()), BTreeSet::new());
 }

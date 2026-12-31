@@ -815,6 +815,23 @@ fn a_git_peer_source_is_solved() {
     assert!(index.git_asked.is_empty(), "{:?}", index.git_asked);
 }
 
+/// The trust of a git source does not depend on which dependant the solve reads first: a trusted installed package that
+/// names the same spec makes the fetch trusted.
+#[test]
+fn a_git_source_that_a_trusted_package_names_is_trusted_in_any_order() {
+    for (registry, installed) in [("aaa", "zzz"), ("zzz", "aaa")] {
+        let mut index = git_peer_index();
+        let spec = Spec { peers: &[("calendar", "^2")], sources: &[("calendar", "github:acme/calendar")], ..Spec::default() };
+        index.add("@acme/other", "1.0.0", manifest(registry, "1.0.0", &spec));
+        let fixed = [fixed(installed, "1.0.0", &spec)];
+        let (binary, trusted) = (version(BINARY), BTreeSet::from([name(installed)]));
+        let asked = [asked("@acme/other", "^1")];
+        let input = SolveInput { binary: &binary, fixed: &fixed, available_rust: &[], asked: &asked, removed: &[], git_trusted: &trusted };
+        solve(&input, &mut index).unwrap();
+        assert_eq!(index.git_asked, [("github:acme/calendar".to_owned(), true)], "{registry} and {installed}");
+    }
+}
+
 /// A git repo is another source than the registry and than another repo: two `peerSources` that differ so are
 /// `package_name_taken` in both orders, and so is a tree with the npm name of another package of the solve. Two commits of
 /// one repo are one source.

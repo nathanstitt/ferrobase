@@ -264,6 +264,8 @@ struct Run<'a> {
     locked: Vec<LockRow>,
     kept: Vec<PackageName>,
     package_npm_names: BTreeSet<NpmName>,
+    /// The installed git packages that are recorded as trusted.
+    trusted: BTreeSet<String>,
     meta: &'a mut GitMeta,
 }
 
@@ -276,6 +278,7 @@ impl Run<'_> {
             locked: &self.locked,
             kept: &self.kept,
             package_npm_names: &self.package_npm_names,
+            trusted: &self.trusted,
             platform: &platform,
         };
         resolve_deps(&input, self.meta)
@@ -284,7 +287,8 @@ impl Run<'_> {
 
 fn run(roots: Vec<DepsRoot>, meta: &mut GitMeta) -> Run<'_> {
     let package_npm_names = roots.iter().map(|root| root.npm.clone()).collect();
-    Run { roots, pins: Vec::new(), locked: Vec::new(), kept: Vec::new(), package_npm_names, meta }
+    let trusted = BTreeSet::from(["crm".to_owned()]);
+    Run { roots, pins: Vec::new(), locked: Vec::new(), kept: Vec::new(), package_npm_names, trusted, meta }
 }
 
 /// Each row as `(name, version, git text)`.
@@ -676,6 +680,22 @@ async fn trusted_lock(world: &World, trees: &[(String, Arc<GitTree>)]) -> (Arc<G
     let mut meta = GitMeta::new(Vec::new(), trees.to_vec());
     let locked = run(vec![git_root(&crm)], &mut meta).resolve().expect("resolved").rows;
     (crm, locked)
+}
+
+/// The lock rows below a git root that is not recorded as trusted are not trusted: an untrusted edge reuses them, and no
+/// fetch is made. Below a trusted root the same edge fetches them again, untrusted.
+#[tokio::test]
+async fn the_locked_rows_of_an_untrusted_root_are_not_trusted() {
+    let world = World::new().await;
+    let (mid_spec, lib_spec) = (world.spec("mid", ""), world.spec("lib", "#main"));
+    let trees = vec![(mid_spec.clone(), world.tree(&mid_spec).await), (lib_spec.clone(), world.tree(&lib_spec).await)];
+    let (_, locked) = trusted_lock(&world, &trees).await;
+
+    let mut meta = GitMeta::new(Vec::new(), trees);
+    let mut work = run(vec![registry_root_of("reg", "reg", &deps("dependencies", &[("mid", &mid_spec)]))], &mut meta);
+    (work.locked, work.trusted) = (locked, BTreeSet::new());
+    work.resolve().expect("resolved");
+    assert!(meta.asked.is_empty(), "{:?}", meta.asked);
 }
 
 /// With a lock, a registry root and the git root reach the locked mid. Both orders of the roots give the same rows

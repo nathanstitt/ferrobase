@@ -102,6 +102,7 @@ impl Case {
             locked: &self.locked,
             kept: &self.kept,
             package_npm_names: &self.packages,
+            trusted: &BTreeSet::new(),
             platform: &self.platform,
         };
         resolve_deps(&input, meta)

@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use ferrobase_data::{GitIdentity, LockRow, PackageName};
 
-use super::git::{GitRepo, GitSpec, GitTree, Trust, git_trust, git_trust_without};
+use super::git::{GitRepo, GitSpec, GitTree, Trust, git_trust};
 use super::row_key::{RowId, RowKey, edge_id, row_id, row_label};
 use super::{
     DepSpec, Edge, EdgeTarget, FetchError, NpmError, NpmName, NpmRange, NpmVersion, Packument, Platform, Request, VersionMeta, clip,
@@ -94,6 +94,9 @@ pub struct DepsInput<'a> {
     pub kept: &'a [PackageName],
     /// The npm names of the Ferrobase packages of the set (installed, chosen, values of `peerSources`).
     pub package_npm_names: &'a BTreeSet<NpmName>,
+    /// The installed packages from git whose record says that they are trusted (R6): the roots of the lock whose git rows
+    /// a trusted fetch may load.
+    pub trusted: &'a BTreeSet<String>,
     /// The platform of the server.
     pub platform: &'a Platform,
 }
@@ -329,7 +332,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
             pins,
             lock,
             lock_versions,
-            lock_trusted: git_trust(input.locked),
+            lock_trusted: git_trust(input.locked, input.trusted),
             retry,
             again: false,
             rows: BTreeMap::new(),
@@ -1199,15 +1202,12 @@ impl<'a, 'm> Resolver<'a, 'm> {
         }
         // Before the failures: a failure below a row that is fetched untrusted in error can go when the row is raised.
         let (rows, _) = self.lock_rows(&BTreeSet::new())?;
-        // A root that was fetched untrusted gives no trust in this resolve, though its row has a package.
-        let untrusted: BTreeSet<Key> = self
-            .input
-            .roots
-            .iter()
-            .filter(|root| root.git.as_ref().is_some_and(|tree| tree.trust == Trust::Untrusted))
-            .map(root_key)
-            .collect();
-        let found = git_trust_without(&rows, &untrusted);
+        // The trusted roots of the result: the kept packages that are recorded as trusted, and the roots of this resolve
+        // whose tree a trusted fetch gave.
+        let kept = self.input.kept.iter().map(|package| package.as_str().to_owned()).filter(|name| self.input.trusted.contains(name));
+        let fresh = self.input.roots.iter().filter(|root| root.git.as_ref().is_some_and(|tree| tree.trust == Trust::Trusted));
+        let trusted_roots: BTreeSet<String> = kept.chain(fresh.map(|root| root.package.as_str().to_owned())).collect();
+        let found = git_trust(&rows, &trusted_roots);
         if self.trust_moved(&found) {
             return Ok(Pass::Again(self.retry));
         }

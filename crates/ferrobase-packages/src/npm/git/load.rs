@@ -386,19 +386,18 @@ fn listed(paths: &[String]) -> String {
     text
 }
 
-/// The git rows that a trusted fetch may load (RL11, R6): each git row that is the root of a package of the operator
-/// (`package` and `git` set), and each git row that a dependency edge of a row of the set reaches. A registry row ends a
-/// path: a git row below it is not trusted. A row whose edges do not read reaches nothing (fail closed).
+/// The git rows that a trusted fetch may load (RL11, R6): each git row that is the root of a package of `roots`, the
+/// packages from git that are recorded as trusted (the operator named them, or a trusted package did), and each git row
+/// that a dependency edge of such a row reaches. A registry row ends a path: a git row below it is not trusted. A row
+/// whose edges do not read reaches nothing (fail closed).
 #[must_use]
-pub fn git_trust(rows: &[LockRow]) -> BTreeSet<RowId> {
-    git_trust_without(rows, &BTreeSet::new())
-}
-
-/// [`git_trust`] where no path starts at a root of `untrusted`: the roots that this resolve fetched untrusted.
-pub(crate) fn git_trust_without(rows: &[LockRow], untrusted: &BTreeSet<RowId>) -> BTreeSet<RowId> {
+pub fn git_trust(rows: &[LockRow], roots: &BTreeSet<String>) -> BTreeSet<RowId> {
     let by_id: BTreeMap<RowId, &LockRow> = rows.iter().map(|row| (row_id(row), row)).collect();
-    let roots = rows.iter().filter(|row| row.package.is_some() && row.git.is_some());
-    let mut stack: Vec<RowId> = roots.map(row_id).filter(|id| !untrusted.contains(id)).collect();
+    let mut stack: Vec<RowId> = rows
+        .iter()
+        .filter(|row| row.git.is_some() && row.package.as_ref().is_some_and(|package| roots.contains(package)))
+        .map(row_id)
+        .collect();
     let mut trusted = BTreeSet::new();
     while let Some(id) = stack.pop() {
         let Some(row) = by_id.get(&id) else { continue };
