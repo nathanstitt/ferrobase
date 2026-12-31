@@ -27,7 +27,7 @@ use crate::{
     ops::{DeleteRequest, account_delete},
     password::MAX_PASSWORD_BYTES,
     service::{Actor, Auth, Caller, Request, SessionAnswer, SignedIn},
-    sessions::Channel,
+    sessions::{Channel, RefreshRefused},
     stepup::{FirstFactor, ReauthProof},
     throttle::{LimitClass, ThrottleKey},
 };
@@ -352,16 +352,17 @@ impl TokenBody {
     }
 }
 
-/// R3: a new access token. The cookie wins over a token in the body.
+/// R3: a new access token. The cookie wins over a token in the body. An `invalid_refresh` on the cookie channel clears
+/// the cookie, except for a cookie that names an ended session (G114 R18); `refresh_superseded` never clears it.
 async fn refresh(State(state): State<HttpState>, headers: HeaderMap, client: ClientInfo, JsonBody(body): JsonBody<TokenBody>) -> Response {
     let from_cookie = cookie_token(&headers);
     let cookie = from_cookie.is_some();
     let channel = if cookie { Channel::Cookie } else { Channel::Body };
     match refresh_answer(&state, &headers, &client, from_cookie.or_else(|| body.token()), channel).await {
         Ok(response) => response,
-        Err(error) => {
-            let clear = cookie && error.code == "invalid_refresh";
-            let mut response = error.into_response();
+        Err(refused) => {
+            let clear = cookie && refused.error.code == "invalid_refresh" && !refused.keep_cookie;
+            let mut response = refused.error.into_response();
             if clear {
                 response.headers_mut().insert(header::SET_COOKIE, clear_cookie());
             }
@@ -376,7 +377,7 @@ async fn refresh_answer(
     client: &ClientInfo,
     token: Option<Zeroizing<String>>,
     channel: Channel,
-) -> AuthResult<Response> {
+) -> Result<Response, RefreshRefused> {
     cookie_needs_origin(headers, REFRESH_COOKIE)?;
     if let Some(token) = &token {
         limit_text("refreshToken", token, TOKEN_BYTES)?;
@@ -385,17 +386,18 @@ async fn refresh_answer(
     state.throttle.check(LimitClass::T, &address)?;
     let Some(token) = token else {
         state.throttle.fail(LimitClass::T, &address);
-        return Err(AuthError::new("invalid_refresh", 401, "the request has no refresh token"));
+        return Err(AuthError::new("invalid_refresh", 401, "the request has no refresh token").into());
     };
     let (ip, user_agent, browser) = (client.ip, client.user_agent.clone(), client.browser);
-    let result = state.auth.blocking(move |auth| auth.refresh(&token, channel, &Request { ip, user_agent: &user_agent, browser })).await;
+    let result =
+        state.auth.blocking(move |auth| Ok(auth.refresh(&token, channel, &Request { ip, user_agent: &user_agent, browser }))).await?;
     match result {
         Ok(answer) => Ok(session_response(answer, browser, state.settings.session_idle_days)),
-        Err(error) => {
-            if error.code == "invalid_refresh" {
+        Err(refused) => {
+            if refused.counts {
                 state.throttle.fail(LimitClass::T, &address);
             }
-            Err(error)
+            Err(refused)
         }
     }
 }
@@ -435,9 +437,15 @@ async fn sign_out(
         limit_text("refreshToken", token, TOKEN_BYTES)?;
     }
     let mut ended = false;
+    let address = ThrottleKey::Address(limit_key(client.ip));
     for token in tokens {
         let client = client.clone();
-        ended |= state.auth.blocking(move |auth| auth.sign_out_refresh(&token, &request_of(&client))).await?;
+        let matched = state.auth.blocking(move |auth| auth.sign_out_refresh(&token, &request_of(&client))).await?;
+        ended |= matched;
+        // A token that ends nothing costs one more count of the limit of each route: a guess is not free.
+        if !ended {
+            state.throttle.fail(LimitClass::G, &address);
+        }
     }
     if let Some(verified) = verified {
         match verified {

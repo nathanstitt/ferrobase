@@ -378,7 +378,7 @@ pub(crate) fn route_identity(identity: Identity, recheck: Option<Recheck>) -> Ro
 /// The id of the session row of `binding`; `None` for an API token.
 pub(crate) fn session_of(binding: &Binding) -> Option<String> {
     match binding {
-        Binding::Session(id) => Some(id.clone()),
+        Binding::Session { id, .. } => Some(id.clone()),
         Binding::ApiToken(_) => None,
     }
 }
@@ -728,7 +728,7 @@ pub(crate) async fn bound_caller(
 ) -> Result<(RouteIdentity, String), Box<Response>> {
     let identity = caller.identity(token).await.map_err(|refusal| Box::new(refused(&refusal)))?;
     let bound = match &identity.binding {
-        Binding::Session(id) | Binding::ApiToken(id) => id.clone(),
+        Binding::Session { id, .. } | Binding::ApiToken(id) => id.clone(),
     };
     let identity = route_identity(identity, None);
     match RouteScopes::lacking(identity.scopes, needed) {
@@ -1673,7 +1673,7 @@ mod tests {
         fn authenticate(&self, token: &str) -> Result<Identity, AuthRefusal> {
             if token == "server" {
                 let user = ferrobase_data::User::server(ferrobase_data::test_id("ann").into(), "member".to_owned());
-                let binding = Binding::Session("s-server".to_owned());
+                let binding = Binding::Session { id: "s-server".to_owned(), generation: 0 };
                 return Ok(Identity {
                     user,
                     kind: SessionKind::User,
@@ -1695,7 +1695,7 @@ mod tests {
                 _ => return Err(AuthRefusal::InvalidToken),
             };
             let (kind, binding) = match scopes {
-                None => (SessionKind::User, Binding::Session(format!("s-{token}"))),
+                None => (SessionKind::User, Binding::Session { id: format!("s-{token}"), generation: 0 }),
                 Some(_) => (SessionKind::ApiToken, Binding::ApiToken(format!("t-{token}"))),
             };
             let user = session_user(ferrobase_data::test_id("ann").into(), "member".to_owned(), kind, false, None, None);
@@ -1765,8 +1765,11 @@ mod tests {
             for token in tokens {
                 let answer = api_answer(&with_bearers(&[&format!("Bearer {token}")]), needed).await;
                 if passing.contains(&token) {
-                    let binding =
-                        if token == "session" { Binding::Session(format!("s-{token}")) } else { Binding::ApiToken(format!("t-{token}")) };
+                    let binding = if token == "session" {
+                        Binding::Session { id: format!("s-{token}"), generation: 0 }
+                    } else {
+                        Binding::ApiToken(format!("t-{token}"))
+                    };
                     assert_eq!(answer, Ok(binding), "{needed:?} with {token}");
                 } else {
                     assert_eq!(answer, Err((403, "insufficient_scope".to_owned())), "{needed:?} with {token}");
@@ -1780,7 +1783,7 @@ mod tests {
     async fn api_caller_refusals() {
         let cases: [(&[&str], ApiAnswer); 6] = [
             (&[], Err((401, "unauthenticated".to_owned()))),
-            (&["Bearer session"], Ok(Binding::Session("s-session".to_owned()))),
+            (&["Bearer session"], Ok(Binding::Session { id: "s-session".to_owned(), generation: 0 })),
             (&["Bearer session", "Bearer session"], Err((400, "invalid_request".to_owned()))),
             (&["Basic session"], Err((401, "invalid_token".to_owned()))),
             (&["Bearer revoked"], Err((401, "invalid_token".to_owned()))),
@@ -1801,7 +1804,8 @@ mod tests {
         let refusal = caller_with(&table_callers(), "server", ScopeNeed::Read).await.map(|caller| caller.user).unwrap_err();
         assert_eq!(status_and_code(*refusal).await, expected);
 
-        assert_eq!(api_answer(&with_bearers(&["Bearer session"]), ScopeNeed::Read).await, Ok(Binding::Session("s-session".to_owned())));
+        let session = Binding::Session { id: "s-session".to_owned(), generation: 0 };
+        assert_eq!(api_answer(&with_bearers(&["Bearer session"]), ScopeNeed::Read).await, Ok(session));
         assert!(caller_with(&table_callers(), "session", ScopeNeed::Read).await.is_ok());
     }
 

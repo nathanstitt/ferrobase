@@ -498,7 +498,7 @@ fn held_to_end(response: Response, place: InFlight) -> Response {
 /// The key of the limit of a credential: its kind and the binding id (never the token text).
 pub(crate) fn credential_of(identity: &Identity) -> String {
     match &identity.binding {
-        Binding::Session(id) => format!("session:{id}"),
+        Binding::Session { id, .. } => format!("session:{id}"),
         Binding::ApiToken(id) => format!("token:{id}"),
     }
 }

@@ -17,6 +17,7 @@ import type {
     SessionAnswer,
     SignedIn,
 } from './http.ts'
+import { underCookieLock } from './refresh.ts'
 
 function isObject(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -116,7 +117,7 @@ export function mfaHelpers(context: MfaContext): MfaHelpers {
         async verifyMfa(proof) {
             const step = pendingOf('mfa_verify')
             const began = context.generation()
-            return sessionOf(await withPending(step, post('/mfa/verify', { pending: step.token, ...proof })), began)
+            return underCookieLock(async () => sessionOf(await withPending(step, post('/mfa/verify', { pending: step.token, ...proof })), began))
         },
         async startMfaEnrol() {
             const step = enrolStep()
@@ -130,29 +131,32 @@ export function mfaHelpers(context: MfaContext): MfaHelpers {
                 return { recoveryCodes: recoveryCodesOf(await authed(post('/mfa/enrol/confirm', { code }))) }
             }
             const began = context.generation()
-            const answer = await withPending(step, post('/mfa/enrol/confirm', { pending: step.token, code }))
-            let recoveryCodes: string[]
-            try {
-                recoveryCodes = recoveryCodesOf(answer)
-            } catch (error) {
-                // The server used the pending step also when its answer is malformed.
-                context.pendingEnded(step)
-                throw error
-            }
-            // The server turned the second factor on and made the codes, which it never shows again. So the codes go to
-            // the caller also when this client cannot keep the session (a store failed, or a sign-out came).
-            try {
-                return { recoveryCodes, session: await sessionOf(answer, began) }
-            } catch (error) {
-                // The server used the pending step: it cannot sign the user in any more.
-                context.pendingEnded(step)
-                // The auth object's own failures are FerrobaseErrors; a raw error here can only come from the app's store.
-                const sessionError =
-                    error instanceof FerrobaseError
-                        ? error
-                        : new FerrobaseError('storage', `The session cannot be kept: ${error instanceof Error ? error.message : String(error)}`)
-                return { recoveryCodes, sessionError }
-            }
+            return underCookieLock(async (): Promise<MfaConfirmed> => {
+                const answer = await withPending(step, post('/mfa/enrol/confirm', { pending: step.token, code }))
+                let recoveryCodes: string[]
+                try {
+                    recoveryCodes = recoveryCodesOf(answer)
+                } catch (error) {
+                    // The server used the pending step also when its answer is malformed.
+                    context.pendingEnded(step)
+                    throw error
+                }
+                // The server turned the second factor on and made the codes, which it never shows again. So the codes go
+                // to the caller also when this client cannot keep the session (a store failed, or a sign-out came).
+                try {
+                    return { recoveryCodes, session: await sessionOf(answer, began) }
+                } catch (error) {
+                    // The server used the pending step: it cannot sign the user in any more.
+                    context.pendingEnded(step)
+                    // The auth object's own failures are FerrobaseErrors; a raw error here can only come from the app's
+                    // store.
+                    const sessionError =
+                        error instanceof FerrobaseError
+                            ? error
+                            : new FerrobaseError('storage', `The session cannot be kept: ${error instanceof Error ? error.message : String(error)}`)
+                    return { recoveryCodes, sessionError }
+                }
+            })
         },
         async disableMfa() {
             await authed(post('/mfa/disable', {}))
@@ -167,7 +171,7 @@ export function mfaHelpers(context: MfaContext): MfaHelpers {
         },
         async verifyOtp(otpId, code) {
             const began = context.generation()
-            return context.signedInWith(await route(post('/otp/verify', { otpId, code })), began)
+            return underCookieLock(async () => context.signedInWith(await route(post('/otp/verify', { otpId, code })), began))
         },
         async listApiTokens() {
             const answer = await authed({ method: 'GET', path: '/tokens' })

@@ -9,6 +9,7 @@ use serde_json::json;
 
 use crate::{
     events::{EventFields, Source, record_in},
+    generations::GenerationState,
     service::{Actor, Auth},
     sessions::{Ended, Which},
     token::verify_access,
@@ -51,37 +52,50 @@ struct SessionRow {
     reason: Option<String>,
     /// The tag of the user.
     user_tag: Option<UserTag>,
+    /// The candidates and the dead generations of the session (G114).
+    generations: GenerationState,
 }
 
-/// The session `id`, its user and its actor, with one read.
+/// The session `id`, its user and its actor, and then its dead generations.
 fn read_session(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<SessionRow>> {
-    conn.query_row(
-        "SELECT s.user, s.kind, s.mfa_at IS NOT NULL, s.ended_at IS NOT NULL, s.expires_at, s.last_used_at, u.role, \
-         u.disabled, s.actor, a.superuser = 1 AND a.disabled = 0, s.package, s.reason, g.tag FROM _sessions s \
+    let row = conn
+        .query_row(
+            "SELECT s.user, s.kind, s.mfa_at IS NOT NULL, s.ended_at IS NOT NULL, s.expires_at, s.last_used_at, u.role, \
+         u.disabled, s.actor, a.superuser = 1 AND a.disabled = 0, s.package, s.reason, g.tag, \
+         iif(s.anchor_generation IS NULL, NULL, s.anchor_low), s.high_generation FROM _sessions s \
          LEFT JOIN users u ON u.id = s.user LEFT JOIN users a ON a.id = s.actor LEFT JOIN _user_tags g ON g.user = s.user \
          WHERE s.id = ?1",
-        [id],
-        |row| {
-            let role: Option<String> = row.get(6)?;
-            let disabled: Option<bool> = row.get(7)?;
-            let actor_may_act: Option<bool> = row.get(9)?;
-            Ok(SessionRow {
-                actor_may_act: actor_may_act == Some(true),
-                user: row.get(0)?,
-                kind: row.get(1)?,
-                mfa: row.get(2)?,
-                ended: row.get(3)?,
-                expires_at: row.get(4)?,
-                last_used_at: row.get(5)?,
-                account: role.map(|role| (role, disabled.unwrap_or(true))),
-                actor: row.get(8)?,
-                package: row.get(10)?,
-                reason: row.get(11)?,
-                user_tag: row.get::<_, Option<String>>(12)?.map(UserTag::new),
-            })
-        },
-    )
-    .optional()
+            [id],
+            |row| {
+                let role: Option<String> = row.get(6)?;
+                let disabled: Option<bool> = row.get(7)?;
+                let actor_may_act: Option<bool> = row.get(9)?;
+                let (low, high): (Option<i64>, i64) = (row.get(13)?, row.get(14)?);
+                Ok(SessionRow {
+                    generations: GenerationState { candidates: low.map(|low| (low, high)), dead: Vec::new() },
+                    actor_may_act: actor_may_act == Some(true),
+                    user: row.get(0)?,
+                    kind: row.get(1)?,
+                    mfa: row.get(2)?,
+                    ended: row.get(3)?,
+                    expires_at: row.get(4)?,
+                    last_used_at: row.get(5)?,
+                    account: role.map(|role| (role, disabled.unwrap_or(true))),
+                    actor: row.get(8)?,
+                    package: row.get(10)?,
+                    reason: row.get(11)?,
+                    user_tag: row.get::<_, Option<String>>(12)?.map(UserTag::new),
+                })
+            },
+        )
+        .optional()?;
+    let Some(mut row) = row else { return Ok(None) };
+    // Both reads see one snapshot: each caller is in a transaction (`auth_read` starts one, or the writer's).
+    row.generations.dead = conn
+        .prepare("SELECT low, high FROM _session_dead_pairs WHERE session = ?1")?
+        .query_map([id], |dead| Ok((dead.get(0)?, dead.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Some(row))
 }
 
 /// The limit that a live session row is at, with the order of refresh: `idle`, then `absolute`. The last use is the
@@ -164,8 +178,15 @@ fn end_at_limit(auth: &Arc<Auth>, id: &str, now: i64) -> AuthRefusal {
 /// The identity of the session `sid` from its row now (spec 9.2): the session must not be in the ended-session set, and
 /// one read gives the session row and the user row. The role is the one of now. The use counts for `last_used_at` (plan
 /// Correction 18). `claimed` is the user and the kind that an access token names: the row must have them. A recheck of a
-/// connection gives `None`: the row of its binding decides.
-fn session_identity(auth: &Arc<Auth>, sid: &str, claimed: Option<(&str, &str)>, now: i64) -> Result<Identity, AuthRefusal> {
+/// connection gives `None`: the row of its binding decides. `generation` is the one of the token that binds the
+/// connection (G114): the identity keeps it in its binding.
+fn session_identity(
+    auth: &Arc<Auth>,
+    sid: &str,
+    generation: i64,
+    claimed: Option<(&str, &str)>,
+    now: i64,
+) -> Result<Identity, AuthRefusal> {
     if auth.is_ended(sid) {
         return Err(AuthRefusal::SessionEnded);
     }
@@ -190,6 +211,7 @@ fn session_identity(auth: &Arc<Auth>, sid: &str, claimed: Option<(&str, &str)>, 
         Err(Refused::AtLimit) => return Err(end_at_limit(auth, sid, now)),
         Err(Refused::Other(refusal)) => return Err(refusal),
     };
+    auth.check_generation(sid, generation, Some(&row.generations))?;
     auth.note_use(sid, now);
     // The socket ends at the session's absolute limit (review 15, item 5): the end of an impersonation session, or
     // the 180 days of a user session. The idle limit moves with each use: the trim ends an idle session.
@@ -211,7 +233,7 @@ fn session_identity(auth: &Arc<Auth>, sid: &str, claimed: Option<(&str, &str)>, 
         // A package session never proves a second factor, whatever its row holds (as the hub and `session_user` do).
         mfa: row.mfa && kind != SessionKind::Package,
         scopes: None,
-        binding: Binding::Session(sid.to_string()),
+        binding: Binding::Session { id: sid.to_string(), generation },
         expires_at,
         mark,
         user_tag: row.user_tag.filter(|_| kind != SessionKind::Impersonation),
@@ -237,7 +259,7 @@ impl Authenticator for AuthAuthenticator {
             },
             other => other,
         }?;
-        session_identity(auth, &claims.sid, Some((&claims.sub, &claims.knd)), now)
+        session_identity(auth, &claims.sid, claims.generation, Some((&claims.sub, &claims.knd)), now)
     }
 
     /// The recheck of a connection (spec 2d 8.2 step 6): the row of its binding, read as `authenticate` reads it after the
@@ -247,7 +269,7 @@ impl Authenticator for AuthAuthenticator {
     fn recheck(&self, binding: &Binding) -> Result<Identity, AuthRefusal> {
         let auth = &self.0;
         match binding {
-            Binding::Session(sid) => session_identity(auth, sid, None, auth.timer.now_ms()),
+            Binding::Session { id, generation } => session_identity(auth, id, *generation, None, auth.timer.now_ms()),
             Binding::ApiToken(id) => auth.api_token_recheck(id),
         }
     }
@@ -269,9 +291,11 @@ impl Authenticator for AuthAuthenticator {
 
     /// The `token` frame (spec 9.2, D11): a new access token for a live session of kind `user` or `package`. It is signed on the
     /// writer, in the transaction that raises `tokens_until` (spec 9.4), so an end of the session that commits first
-    /// refuses it, and one that commits after it sees the new `exp`. No refresh token rotates.
+    /// refuses it, and one that commits after it sees the new `exp`. No refresh token rotates. The token has the
+    /// generation of the binding, never the one of the row, so a socket that proved one pair proves no later one (G114).
     fn access_token(&self, binding: &Binding) -> Result<(String, i64), AuthRefusal> {
-        let Binding::Session(sid) = binding else { return Err(AuthRefusal::InvalidToken) };
+        let Binding::Session { id: sid, generation } = binding else { return Err(AuthRefusal::InvalidToken) };
+        let generation = *generation;
         let auth = self.0.clone();
         if auth.is_ended(sid) {
             return Err(AuthRefusal::SessionEnded);
@@ -298,7 +322,11 @@ impl Authenticator for AuthAuthenticator {
                         return Ok((Err(AuthRefusal::InvalidToken), Vec::new()));
                     }
                 };
-                let (token, expires_at) = service.access_token_within(&row.user, &id, kind, now, row.expires_at);
+                // In this write, so no dead generation is signed (G114 section 11).
+                if let Err(refusal) = service.check_generation(&id, generation, Some(&row.generations)) {
+                    return Ok((Err(refusal), Vec::new()));
+                }
+                let (token, expires_at) = service.access_token_within(&row.user, &id, kind, generation, now, row.expires_at);
                 tx.execute("UPDATE _sessions SET tokens_until = max(tokens_until, ?1) WHERE id = ?2", rusqlite::params![expires_at, id])?;
                 Ok((Ok((token, expires_at)), Vec::new()))
             })

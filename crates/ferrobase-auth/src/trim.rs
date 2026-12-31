@@ -51,6 +51,8 @@ pub struct TrimReport {
     pub marks_deleted: usize,
     /// The step-up grants that it deleted: each grant whose end is more than a day old.
     pub grants_deleted: usize,
+    /// The dead pairs whose access tokens all expired, that it deleted.
+    pub dead_pairs_deleted: usize,
 }
 
 /// One run of a timer of [`Auth::open`].
@@ -143,8 +145,8 @@ impl Auth {
     /// The trim (spec 8): it ends the live sessions past their idle or absolute limit (the event `session.expired`) and
     /// the live sessions whose user is gone or in the state "deleted" (the reason `deleted`; review 10, item 1; spec 6a), and deletes the sessions 30 days (`auth.sessionKeepDays`) after their end with their refresh token families,
     /// the expired rows of `_auth_tokens`, `_pending`, `_otp` and `_oauth_flows`, the API tokens 30 days after they
-    /// expired or were revoked, the old grace pairs, the retired signing keys, and the events and impersonation marks
-    /// older than `auth.eventKeepDays`. Each limit is by the clock now: a clock that went back deletes less, never
+    /// expired or were revoked, the old grace pairs, the dead pairs whose access tokens all expired, the retired signing
+    /// keys, and the events and impersonation marks older than `auth.eventKeepDays`. Each limit is by the clock now: a clock that went back deletes less, never
     /// more.
     ///
     /// # Errors
@@ -154,6 +156,13 @@ impl Auth {
         self.flush_last_used()?;
         let auth = self.arc()?;
         let now = self.timer.now_ms();
+        // A dead pair is the one row that a clock that jumps forward must not remove: after the clock goes back, the
+        // access token of a dead generation has not expired, and nothing else refuses it. So its trim takes the earlier
+        // of the wall clock and the time that the monotonic clock gives since the start. What stays open: a restart
+        // while the clock is forward.
+        let (opened_at, opened) = self.opened;
+        let run_for = i64::try_from(self.timer.instant().saturating_duration_since(opened).as_millis()).unwrap_or(i64::MAX);
+        let dead_cut = now.min(opened_at.saturating_add(run_for));
         let idle_cut = self.idle_cut(now);
         let keep_cut = now.saturating_sub(i64::from(self.settings.session_keep_days) * DAY_MS);
         let event_cut = now.saturating_sub(i64::from(self.settings.event_keep_days) * DAY_MS);
@@ -222,6 +231,8 @@ impl Auth {
                 ] {
                     report.tokens_deleted += tx.execute(sql, [now])?;
                 }
+                // A dead pair is kept while an access token of it can still be used (G114 spec 4.3).
+                report.dead_pairs_deleted = tx.execute("DELETE FROM _session_dead_pairs WHERE until <= ?1", [dead_cut])?;
                 // The devices of an expired API token go now: its row stays for some days more.
                 tx.execute("DELETE FROM _push_devices WHERE session IN (SELECT id FROM _api_tokens WHERE expires_at <= ?1)", [now])?;
                 // A row of a disable waits for the change worker, which closes its sockets and writes the revoke time
@@ -240,6 +251,7 @@ impl Auth {
                 Ok((report, ended))
             })
             .map_err(storage)?;
+        self.generation_map().drop_expired(dead_cut);
         self.after_end(ended);
         report.keys_deleted = self.keys.remove_retired(&self.db)?;
         Ok(report)

@@ -116,6 +116,7 @@ fn settings_env_names() {
         ("auth.urls.oauthReturnNative", "FERROBASE_AUTH_URLS_OAUTH_RETURN_NATIVE"),
         ("auth.accessTokenSeconds", "FERROBASE_AUTH_ACCESS_TOKEN_SECONDS"),
         ("auth.refreshGraceSeconds", "FERROBASE_AUTH_REFRESH_GRACE_SECONDS"),
+        ("auth.refreshPreviousMaxSeconds", "FERROBASE_AUTH_REFRESH_PREVIOUS_MAX_SECONDS"),
         ("auth.sessionIdleDays", "FERROBASE_AUTH_SESSION_IDLE_DAYS"),
         ("auth.sessionMaxDays", "FERROBASE_AUTH_SESSION_MAX_DAYS"),
         ("auth.sessionKeepDays", "FERROBASE_AUTH_SESSION_KEEP_DAYS"),
@@ -187,7 +188,8 @@ fn settings_defaults() {
         (15, "auth.urls.oauthReturn", ""),
         (16, "auth.urls.oauthReturnNative", ""),
         (17, "auth.accessTokenSeconds", "600"),
-        (18, "auth.refreshGraceSeconds", "30"),
+        (18, "auth.refreshGraceSeconds", "60"),
+        (54, "auth.refreshPreviousMaxSeconds", "604800"),
         (19, "auth.sessionIdleDays", "30"),
         (20, "auth.sessionMaxDays", "180"),
         (21, "auth.sessionKeepDays", "30"),
@@ -247,8 +249,9 @@ fn settings_defaults() {
     );
     assert_eq!(
         [s.access_token_seconds, s.refresh_grace_seconds, s.session_idle_days, s.session_max_days, s.session_keep_days, s.event_keep_days],
-        [600, 30, 30, 180, 30, 365]
+        [600, 60, 30, 180, 30, 365]
     );
+    assert_eq!(s.refresh_previous_max_seconds, 604800);
     assert_eq!([s.password_min_length, s.argon2_memory_kib, s.argon2_iterations, s.argon2_lanes, s.hash_concurrency], [12, 19456, 2, 1, 2]);
     assert_eq!(
         [s.throttle_account_failures, s.throttle_address_failures, s.throttle_window_minutes, s.throttle_mails_per_hour],
@@ -266,7 +269,7 @@ fn settings_defaults() {
 #[test]
 fn settings_bounds() {
     // Each pair: a value that is refused, then the nearest good value (the positive control).
-    let cases: [(&str, &str, &str); 14] = [
+    let cases: [(&str, &str, &str); 15] = [
         // Review 28, item 3: the prefix matches `[a-z][a-z0-9_]{1,15}` (spec 22): 2 to 16 characters.
         ("auth.apiTokenPrefix", "a", "ab"),
         ("auth.apiTokenPrefix", "abcdefghijklmnopq", "abcdefghijklmnop"),
@@ -275,6 +278,7 @@ fn settings_bounds() {
         ("auth.accessTokenSeconds", "59", "60"),
         ("auth.accessTokenSeconds", "3601", "3600"),
         ("auth.refreshGraceSeconds", "121", "120"),
+        ("auth.refreshPreviousMaxSeconds", "2592001", "2592000"),
         ("auth.hashConcurrency", "0", "1"),
         ("auth.hashConcurrency", "17", "16"),
         ("auth.otp.minutes", "11", "10"),

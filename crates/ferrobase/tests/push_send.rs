@@ -659,6 +659,13 @@ async fn assert_unreached(rig: &Rig, user: &TestUser) {
     assert_eq!((rig.apns.requests().len(), rig.fcm.sends().len()), before);
 }
 
+/// Uses the refresh token that a rotation gave. This confirms it, so a use of the token before it, after the late
+/// window, is a reuse.
+async fn confirm_successor(rig: &Rig, refresh_token: &serde_json::Value) {
+    let reply = rig.auth.http().post("/api/auth/refresh", &json!({"refreshToken": refresh_token})).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+}
+
 /// Sign-out, with the bearer or with the refresh token, removes the devices of that session only.
 #[tokio::test]
 async fn a_signed_out_session_has_no_device() {
@@ -772,8 +779,10 @@ async fn each_end_stops_the_pushes_of_its_session() {
             }
             RefreshReuse => {
                 let body = json!({"refreshToken": lost.refresh_token});
-                assert_eq!(http.post("/api/auth/refresh", &body).await.status, 200);
-                rig.auth.clock().advance(Duration::from_secs(31));
+                let first = http.post("/api/auth/refresh", &body).await;
+                assert_eq!(first.status, 200, "{first:?}");
+                confirm_successor(&rig, &first.json()["refreshToken"]).await;
+                rig.auth.clock().advance(Duration::from_secs(61));
                 assert_eq!(rig.auth.http().post("/api/auth/refresh", &body).await.status, 401);
             }
             Impersonation | AdminOfOneSession => {
@@ -908,7 +917,8 @@ async fn a_refresh_reuse_ends_the_devices_of_the_family() {
     let first = rig.auth.http().post("/api/auth/refresh", &body).await;
     assert_eq!(first.status, 200, "{first:?}");
     assert_eq!(device_ids(&rig, &user).len(), 2, "a refresh keeps the device");
-    rig.auth.clock().advance(Duration::from_secs(31));
+    confirm_successor(&rig, &first.json()["refreshToken"]).await;
+    rig.auth.clock().advance(Duration::from_secs(61));
 
     let reuse = rig.auth.http().post("/api/auth/refresh", &body).await;
     assert_eq!(reuse.status, 401, "{reuse:?}");

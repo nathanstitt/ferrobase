@@ -11,8 +11,18 @@ export interface AuthLink {
      * token in memory comes at once (not a promise), so that the socket opens at once.
      */
     tokenFor(reason: TokenReason): string | null | Promise<string | null>
-    /** The server ended the session (close 4003, or a second 4002): `signedOut`, with no listener and `lastUserId` kept. */
-    sessionEnded(): Promise<void>
+    /**
+     * False when `sid`, the session of the token that a socket sent in its `hello`, is neither the own session nor the
+     * live impersonation: a close 4002 or 4003 of that socket then ends the socket only. True for a null `sid` (a token
+     * with no session id) and with no own session, as an unknown session counts as the current one.
+     */
+    isCurrent(sid: string | null): boolean
+    /**
+     * The server ended the session `sid` (close 4003, or a second 4002): `signedOut`, with no listener and `lastUserId`
+     * kept. When `sid` is that of the live impersonation, only the impersonation ends. Nothing when `sid` is not null and
+     * is neither: a later sign-in replaced that session.
+     */
+    sessionEnded(sid: string | null): Promise<void>
     /**
      * Calls `listener`, before the state is `signedOut`, when a refresh gave the session of another user (G131). The
      * connection then stops: its pending requests end with `user_changed`. The result ends the listening.
@@ -30,11 +40,11 @@ export interface AuthLink {
      */
     onIdentityChange(listener: () => void): () => void
     /**
-     * The server ended the session of the connection (close 4003) while an impersonation was live: the impersonation
-     * ends here and true comes back, so that the connection connects again with the own session. False with no
-     * impersonation: the own session ended.
+     * The server ended the session `sid` of the connection (close 4003). When that is the live impersonation (or `sid`
+     * is null while one is live), the impersonation ends here and true comes back, so that the connection connects again
+     * with the own session. Else false.
      */
-    impersonationEnded(): boolean
+    impersonationEnded(sid: string | null): boolean
 }
 
 const links = new WeakMap<object, AuthLink>()

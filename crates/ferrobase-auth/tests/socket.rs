@@ -3,11 +3,15 @@
 //! by the refresh cookie. No test waits on real time: the server's clock is a `TestClock`.
 use data_encoding::BASE64URL_NOPAD;
 use ferrobase_auth::{
-    test_support::{SettingsPatch, TEST_PUBLIC_URL, TestAuth},
+    AuthAuthenticator,
+    test_support::{SettingsPatch, TEST_PUBLIC_URL, TestAuth, generation_of},
     token::{AccessClaims, sign_access},
 };
 use ferrobase_data::{Clock as _, WriteError};
-use ferrobase_sync::test_support::Client;
+use ferrobase_sync::{
+    auth::{AuthRefusal, Authenticator as _, Binding},
+    test_support::{Client, HANG_GUARD},
+};
 use serde_json::{Value, json};
 
 /// The positive control: `ready` comes, with the user, the role and the kind of the session.
@@ -49,6 +53,7 @@ async fn access_token_claims() {
         aud: aud.to_string(),
         sub: user.id.clone(),
         sid: signed.session.clone(),
+        generation: 0,
         knd: "user".to_string(),
         iat: now,
         exp,
@@ -230,6 +235,154 @@ async fn hello_for_a_disabled_user() {
     assert_eq!(open.close_before_pong().await, Some(4003), "the open socket closes");
     let (client, answer) = auth.socket(&signed.access_token).await;
     assert_refused(client, &answer, "session_ended", 4003).await;
+}
+
+/// G114 (spec 4.1, test 23): the token of a `token` frame has the generation of the token that bound the socket, never
+/// the generation of the row, so a socket that proved only one pair cannot prove a later one.
+#[tokio::test]
+async fn token_frame_keeps_socket_generation() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let first = auth.http().post("/api/auth/refresh", &json!({"refreshToken": signed.refresh_token})).await;
+    assert_eq!(first.status, 200, "{first:?}");
+    let access = first.json()["accessToken"].as_str().expect("accessToken").to_string();
+    let (mut client, answer) = auth.socket(&access).await;
+    assert_ready(&answer, &user.id);
+    let second = auth.http().post("/api/auth/refresh", &json!({"refreshToken": first.json()["refreshToken"]})).await;
+    assert_eq!(second.status, 200, "{second:?}");
+    let session = signed.session.clone();
+    let generation: i64 = auth
+        .database()
+        .auth_read(move |conn| conn.query_row("SELECT generation FROM _sessions WHERE id = ?1", [session], |row| row.get(0)))
+        .expect("the session row");
+    assert_eq!(generation, 2);
+    client.send(json!({"t": "token", "id": "t1"})).await;
+    let answer = client.next().await;
+    assert_eq!((answer["t"].as_str(), answer["id"].as_str()), (Some("token"), Some("t1")), "{answer}");
+    assert_eq!(generation_of(answer["token"].as_str().expect("a token")), Some(1));
+}
+
+/// R3 with the refresh token `token`: the new pair, as (refresh, access).
+async fn refreshed(auth: &TestAuth, token: &str) -> (String, String) {
+    let reply = auth.http().post("/api/auth/refresh", &json!({"refreshToken": token})).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let body = reply.json();
+    let text = |key: &str| body[key].as_str().unwrap_or_else(|| panic!("no {key}: {body}")).to_string();
+    (text("refreshToken"), text("accessToken"))
+}
+
+/// Two candidates of the anchor `anchor`: the one of a rotation, and the one of a reissue after the grace time.
+async fn two_candidates(auth: &TestAuth, anchor: &str) -> [(String, String); 2] {
+    let b = refreshed(auth, anchor).await;
+    auth.clock().advance(std::time::Duration::from_secs(61));
+    [b, refreshed(auth, anchor).await]
+}
+
+/// Waits until one more confirmation write was attempted.
+async fn attempted(attempts: &mut tokio::sync::watch::Receiver<u64>) {
+    tokio::time::timeout(HANG_GUARD, attempts.changed()).await.expect("a confirmation write is attempted").expect("the service runs");
+}
+
+/// A socket of `access` whose own confirmation write failed, so its pair stays a candidate.
+async fn socket_of_a_candidate(auth: &TestAuth, access: &str, user: &str) -> Client {
+    let mut attempts = auth.auth().confirmation_attempts_for_tests();
+    auth.auth().fail_next_confirmation();
+    let (client, answer) = auth.socket(access).await;
+    assert_ready(&answer, user);
+    attempted(&mut attempts).await;
+    client
+}
+
+/// The binding of a socket that the access token `access` of `session` opened.
+fn binding_of(session: &str, access: &str) -> Binding {
+    Binding::Session { id: session.to_string(), generation: generation_of(access).expect("gen") }
+}
+
+/// G114 test 23 (R2): a socket whose pair becomes dead closes with 4002, by a confirmation of an access use and by one of
+/// a refresh. The socket of the winner stays open.
+#[tokio::test]
+async fn a_socket_of_a_dead_pair_closes() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    for by_refresh in [false, true] {
+        let signed = auth.sign_in(&user).await;
+        let [b, c] = two_candidates(&auth, &signed.refresh_token).await;
+        let mut loser = socket_of_a_candidate(&auth, &c.1, &user.id).await;
+        let mut winner = socket_of_a_candidate(&auth, &b.1, &user.id).await;
+        if by_refresh {
+            refreshed(&auth, &b.0).await;
+        } else {
+            let me = auth.http().with_bearer(&b.1).get("/api/auth/me").await;
+            assert_eq!(me.status, 200, "{me:?}");
+        }
+        assert_eq!(loser.close_code().await, Some(4002), "by a refresh: {by_refresh}");
+        winner.send(json!({"t": "ping"})).await;
+        assert_eq!(winner.next().await["t"], "pong", "by a refresh: {by_refresh}");
+    }
+}
+
+/// G114 test 23: the `token` frame checks the generation in its write, so it never signs a dead one.
+#[tokio::test]
+async fn token_frame_refuses_dead_generation() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let [b, c] = two_candidates(&auth, &signed.refresh_token).await;
+    refreshed(&auth, &b.0).await;
+    let authenticator = AuthAuthenticator::new(auth.auth().clone());
+    let (token, _) = authenticator.access_token(&binding_of(&signed.session, &b.1)).expect("the positive control");
+    assert_eq!(generation_of(&token), generation_of(&b.1));
+    assert_eq!(authenticator.access_token(&binding_of(&signed.session, &c.1)), Err(AuthRefusal::InvalidToken));
+}
+
+/// G114 R4: the `token` frame is a use of the pair too, so it confirms a candidate whose confirmation failed before.
+#[tokio::test]
+async fn token_frame_confirms_a_candidate() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let (_, access) = refreshed(&auth, &signed.refresh_token).await;
+    let mut client = socket_of_a_candidate(&auth, &access, &user.id).await;
+    let mut attempts = auth.auth().confirmation_attempts_for_tests();
+    client.send(json!({"t": "token", "id": "t1"})).await;
+    assert_eq!(client.next().await["t"], "token");
+    attempted(&mut attempts).await;
+    let session = signed.session.clone();
+    let anchor: Option<i64> = auth
+        .database()
+        .auth_read(move |conn| conn.query_row("SELECT anchor_generation FROM _sessions WHERE id = ?1", [session], |row| row.get(0)))
+        .expect("the session row");
+    assert_eq!(anchor, None);
+}
+
+/// G114 test 24 (M2): a `token` frame token of a candidate, made late, is refused until its `exp` once another candidate
+/// wins: the dead row lives at least as long.
+#[tokio::test]
+async fn dead_row_until_covers_frame_tokens() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let [b, c] = two_candidates(&auth, &signed.refresh_token).await;
+    auth.clock().advance(std::time::Duration::from_secs(300));
+    let authenticator = AuthAuthenticator::new(auth.auth().clone());
+    let mut attempts = auth.auth().confirmation_attempts_for_tests();
+    auth.auth().fail_next_confirmation();
+    let (late, expires_at) = authenticator.access_token(&binding_of(&signed.session, &c.1)).expect("C is a candidate");
+    attempted(&mut attempts).await;
+    assert!(authenticator.authenticate(&b.1).is_ok());
+    attempted(&mut attempts).await;
+    let session = signed.session.clone();
+    let until: i64 = auth
+        .database()
+        .auth_read(move |conn| conn.query_row("SELECT until FROM _session_dead_pairs WHERE session = ?1", [session], |row| row.get(0)))
+        .expect("the dead row");
+    assert!(until >= expires_at, "{until} < {expires_at}");
+    auth.clock().set(expires_at - 1000);
+    auth.auth().trim().expect("a trim");
+    assert_eq!(authenticator.authenticate(&late).map(|identity| identity.binding), Err(AuthRefusal::InvalidToken));
+    let me = auth.http().with_bearer(&late).get("/api/auth/me").await;
+    assert_eq!(me.status, 401, "{me:?}");
 }
 
 /// Spec 9.2 (D11): the `token` frame gives a new access token of the session, which passes `GET /me`. It does not

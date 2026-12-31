@@ -154,6 +154,8 @@ async fn rotate_master_key_keeps_reuse_detection() {
     assert!(result(&rotated)["rewrapped"].as_u64().is_some_and(|count| count >= 2), "the signing key and the family key: {rotated}");
     assert_eq!(family_keys(&auth), 1, "the rotation sealed the family key again");
     let after = refresh_works(&auth, &current).await;
+    // Past the late window of the last confirmation.
+    auth.clock().advance(std::time::Duration::from_secs(61));
     let reuse = auth.http().post(REFRESH, &json!({"refreshToken": first})).await;
     assert_eq!(code(&reuse), "invalid_refresh", "{reuse:?}");
     let session = signed.session.clone();

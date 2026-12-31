@@ -26,6 +26,7 @@ auth.otp.minutes Start Org false - dev
 auth.packageSessions.maxPerUser Start Org false - dev
 auth.passwordMinLength Start Org false - dev
 auth.refreshGraceSeconds Start Org false - dev
+auth.refreshPreviousMaxSeconds Start Org false - dev
 auth.resetMinutes Start Org false - dev
 auth.roles Start Org false - dev
 auth.sessionIdleDays Start Org false - dev

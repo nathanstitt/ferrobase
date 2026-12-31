@@ -362,7 +362,7 @@ mod tests {
                 kind: SessionKind::User,
                 mfa: false,
                 scopes: self.scopes,
-                binding: Binding::Session("s1".to_owned()),
+                binding: Binding::Session { id: "s1".to_owned(), generation: 0 },
                 expires_at: None,
                 mark: None,
                 user_tag: None,

@@ -7,7 +7,13 @@
 //! - An absolute wait, `Timer::sleep_until`: a point of the wall clock, such as the expiry of a token. The system
 //!   timer sleeps in steps of at most [`MAX_STEP`] and reads the wall clock after each, so a jump forward or a
 //!   suspend ends it at the next step, and a clock that goes back never ends it early.
-use std::{future::Future, panic::AssertUnwindSafe, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    panic::AssertUnwindSafe,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use ferrobase_data::{Clock, SystemClock};
 use futures_util::FutureExt as _;
@@ -20,6 +26,11 @@ pub const MAX_STEP: Duration = Duration::from_secs(60);
 pub trait Timer: Clock {
     /// Ends after `length`, measured from the call. A change of the wall clock does not stretch it or cut it.
     fn sleep(&self, length: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+    /// The monotonic clock: a change of the wall clock does not move it. Only the difference of two reads has a meaning.
+    fn instant(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 /// The timer of the system: the wall clock of [`SystemClock`], and tokio's monotonic clock for each sleep.

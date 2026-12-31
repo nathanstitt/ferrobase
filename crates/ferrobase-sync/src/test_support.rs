@@ -6,10 +6,10 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicI64, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicI64, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// A fixed ULID for a short name: the id of a row or a user in a test.
@@ -272,7 +272,9 @@ impl Authenticator for TestAuthenticator {
         }
         let (scopes, binding) = match kind {
             SessionKind::ApiToken => (Some(token_scopes), Binding::ApiToken(token.to_string())),
-            SessionKind::User | SessionKind::Impersonation | SessionKind::Package => (None, Binding::Session(token.to_string())),
+            SessionKind::User | SessionKind::Impersonation | SessionKind::Package => {
+                (None, Binding::Session { id: token.to_string(), generation: 0 })
+            }
         };
         let (package, reason) = package.map_or((None, None), |(package, reason)| (Some(package.to_string()), Some(reason.to_string())));
         // The sync tests have no auth guard, so a test identity carries no commit mark (a marked write needs the guard),
@@ -289,7 +291,7 @@ impl Authenticator for TestAuthenticator {
     /// The binding of a test token is the token text, so its row is the state of that text.
     fn recheck(&self, binding: &Binding) -> Result<Identity, AuthRefusal> {
         match binding {
-            Binding::Session(token) | Binding::ApiToken(token) => self.authenticate(token),
+            Binding::Session { id: token, .. } | Binding::ApiToken(token) => self.authenticate(token),
         }
     }
 
@@ -300,7 +302,7 @@ impl Authenticator for TestAuthenticator {
     fn access_token(&self, binding: &Binding) -> Result<(String, i64), AuthRefusal> {
         let mut state = self.state();
         let id = match binding {
-            Binding::Session(id) | Binding::ApiToken(id) => id,
+            Binding::Session { id, .. } | Binding::ApiToken(id) => id,
         };
         if let Some(refusal) = state.refusals.get(id) {
             return Err(refusal.clone());
@@ -373,6 +375,10 @@ pub struct TestClock(Arc<ClockState>);
 #[derive(Debug, Default)]
 struct ClockState {
     now: AtomicI64,
+    /// The sum of the advances, in milliseconds: the time of the monotonic clock, which `set` does not move.
+    advanced: AtomicU64,
+    /// The start of the monotonic clock.
+    origin: OnceLock<Instant>,
     /// The waits, the earliest first.
     sleepers: Mutex<BinaryHeap<Reverse<Sleeper>>>,
     /// Woken when a wait is added, for `sleeping`.
@@ -418,6 +424,7 @@ impl TestClock {
     /// Moves the clock forward by `by`, and ends each wait whose time it reached.
     pub fn advance(&self, by: Duration) {
         self.0.now.fetch_add(i64::try_from(by.as_millis()).expect("a test duration fits i64"), Ordering::SeqCst);
+        self.0.advanced.fetch_add(u64::try_from(by.as_millis()).expect("a test duration fits u64"), Ordering::SeqCst);
         self.wake_due();
     }
 
@@ -520,6 +527,10 @@ impl Timer for TestClock {
     fn sleep(&self, length: Duration) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
         let length = i64::try_from(length.as_millis()).unwrap_or(i64::MAX);
         self.sleep_until(self.now_ms().saturating_add(length))
+    }
+
+    fn instant(&self) -> Instant {
+        *self.0.origin.get_or_init(Instant::now) + Duration::from_millis(self.0.advanced.load(Ordering::SeqCst))
     }
 }
 

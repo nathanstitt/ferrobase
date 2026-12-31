@@ -4,6 +4,7 @@
 
 import { FerrobaseError } from '../protocol.ts'
 import type { InviteView, RouteRequest, SetupArgs, SignedIn } from './http.ts'
+import { underCookieLock } from './refresh.ts'
 
 /**
  * The token of the fragment of a link (`#token=…`), as an app's page reads it from `location.hash`; the leading `#` may
@@ -98,11 +99,11 @@ export function accountHelpers(context: AccountContext): AccountHelpers {
         },
         async acceptInvite(token, name, password) {
             const began = context.generation()
-            return context.signedInWith(await route(post('/invite/accept', { token, name, password })), began)
+            return underCookieLock(async () => context.signedInWith(await route(post('/invite/accept', { token, name, password })), began))
         },
         async setup(args) {
             const began = context.generation()
-            return context.signedInWith(await route(post('/setup', args)), began)
+            return underCookieLock(async () => context.signedInWith(await route(post('/setup', args)), began))
         },
         tokenFromLocation,
     }

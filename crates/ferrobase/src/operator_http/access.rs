@@ -154,7 +154,7 @@ async fn refused_change(auth: &Arc<Auth>, need: Need, actor: &Actor, source: &So
 /// The caller of `identity`, as the auth service takes it: the session is the id of the binding.
 fn caller_of_identity(identity: &Identity) -> Caller {
     let session = match &identity.binding {
-        Binding::Session(id) | Binding::ApiToken(id) => id.clone(),
+        Binding::Session { id, .. } | Binding::ApiToken(id) => id.clone(),
     };
     Caller { user: identity.user.id.clone(), session, kind: identity.kind, scopes: identity.scopes }
 }

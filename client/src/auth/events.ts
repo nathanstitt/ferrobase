@@ -14,6 +14,8 @@ export type AuthEventName =
     | 'sign_out'
     | 'sign_out.all'
     | 'session.reuse'
+    | 'session.reissue'
+    | 'session.late_refresh'
     | 'session.expired'
     | 'password.changed'
     | 'password.reset'

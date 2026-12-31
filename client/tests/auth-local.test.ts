@@ -1628,7 +1628,7 @@ describe('an account delete and the browser storage (G147)', () => {
             session.set(INFLIGHT_WRITES_KEY, inflight('u1', 'other'))
             // The server ends the sessions at a delete: the close of a socket can come before the answer.
             server.deleting = async () => {
-                await authLinkOf(auth)?.sessionEnded()
+                await authLinkOf(auth)?.sessionEnded(null)
             }
             await auth.deleteAccount()
             expect([...session.values()]).toEqual([inflight('other')])
@@ -1646,7 +1646,7 @@ describe('an account delete and the browser storage (G147)', () => {
             // No session answer came to this tab yet: the refresh of the delete brings the first one.
             const auth = tab()
             server.deleting = async () => {
-                await authLinkOf(auth)?.sessionEnded()
+                await authLinkOf(auth)?.sessionEnded(null)
             }
             await auth.deleteAccount()
             await written()
@@ -2372,14 +2372,14 @@ describe('the repair of a late write (G141)', () => {
         }
     })
 
-    it('waits for a read of its key that runs', async () => {
+    it('a read while a late write can still land does not take the value from the store (G153)', async () => {
         vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-        let refreshes = 0
+        const sent: unknown[] = []
         const fake = fakeFetch({
             '/api/auth/sign-in': () => json(answer('A', 's1', Date.now() + 1_000)),
-            '/api/auth/refresh': () => {
-                refreshes += 1
-                return json({ ...answer('A', 's1'), refreshToken: `fb_rt_s1_${refreshes + 1}` })
+            '/api/auth/refresh': (_path, init) => {
+                sent.push(JSON.parse(String(init?.body)))
+                return json({ ...answer('A', 's1'), refreshToken: `fb_rt_s1_${sent.length + 1}` })
             },
         })
         const storage = recordingStorage('fb_rt_s1_2')
@@ -2389,19 +2389,16 @@ describe('the repair of a late write (G141)', () => {
         await storage.writing.promise
         await vi.advanceTimersByTimeAsync(1_000)
         await first
-        // A later write of the key, then a read that runs while the late write lands.
+        // A later write of the key, then a read while the late write can still land.
         await auth.signIn('a', 'pw')
-        const started = deferred<void>()
-        const end = deferred<void>()
-        storage.control.read = { started: () => started.resolve(), end: end.promise }
-        const second = auth.accessToken()
-        await started.promise
+        let reads = 0
+        storage.control.read = { started: () => (reads += 1), end: Promise.resolve() }
+        await auth.accessToken()
+        expect(reads).toBe(0)
+        expect(sent.at(-1)).toEqual({ refreshToken: 'fb_rt_s1' })
         storage.events.length = 0
         storage.late.resolve()
         await settle()
-        end.resolve()
-        await second
-        await settle()
-        expect(storage.events.slice(0, 3)).toEqual(['set fb_rt_s1_2', 'read ends', 'set fb_rt_s1'])
+        expect(storage.events).toEqual(['set fb_rt_s1_2', 'set fb_rt_s1_3'])
     })
 })

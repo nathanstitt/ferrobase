@@ -29,6 +29,9 @@ pub struct AccessClaims {
     pub sub: String,
     /// The session id.
     pub sid: String,
+    /// The generation of the pair (G114): the refresh token of the same answer has this generation. Required.
+    #[serde(rename = "gen")]
+    pub generation: i64,
     /// The kind of the session: `user`, `impersonation` or `package`. The kind of a session never changes, so the token
     /// carries it and a route reads no row for it (review 10, item 6).
     pub knd: String,
@@ -61,7 +64,7 @@ pub fn kid_of(token: &str) -> Option<String> {
 
 /// The claims of `token` when it is an access token of this server: the header is the one header text with a `kid`
 /// that `keys` holds, the signature verifies, `iss` and `aud` are the given values, `sub` and `sid` are not empty, `knd`
-/// is `user` or `impersonation`,
+/// is `user`, `impersonation` or `package`, `gen` is there and not below 0,
 /// `exp` is not before `iat` and at most `max_life_s` seconds after it, and `exp` is after `now_ms`.
 ///
 /// # Errors
@@ -97,7 +100,7 @@ pub fn verify_access(
     let claims: AccessClaims = ferrobase_json::from_slice(&BASE64URL_NOPAD.decode(claims.as_bytes()).map_err(invalid)?).map_err(invalid)?;
     // An API token is not a JWT: a token of that kind is not a token of this server.
     let known_kind = SessionKind::parse(&claims.knd).is_some_and(|kind| kind != SessionKind::ApiToken);
-    if claims.iss != iss || claims.aud != aud || claims.sub.is_empty() || claims.sid.is_empty() || !known_kind {
+    if claims.iss != iss || claims.aud != aud || claims.sub.is_empty() || claims.sid.is_empty() || claims.generation < 0 || !known_kind {
         return Err(AuthRefusal::InvalidToken);
     }
     // A life longer than the longest that this server gives is not a token of this server (review 9, item 5).

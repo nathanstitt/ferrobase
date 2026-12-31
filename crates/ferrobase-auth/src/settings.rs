@@ -130,8 +130,13 @@ pub struct AuthSettings {
     pub urls: AuthUrls,
     /// `auth.accessTokenSeconds`.
     pub access_token_seconds: u32,
-    /// `auth.refreshGraceSeconds`.
+    /// `auth.refreshGraceSeconds`: the window of each refresh candidate, and the late window after its confirmation
+    /// (G114). It must be at least 2 × the client's refresh timeout (25 s) + 10 s, so that the client's one retry comes
+    /// inside the window; the default 60 carries the rule, as the server cannot check it. 0 is strict rotation: no
+    /// replay, no reissue, no late window.
     pub refresh_grace_seconds: u32,
+    /// `auth.refreshPreviousMaxSeconds`: the cap of an open anchor, from its rotation (G114).
+    pub refresh_previous_max_seconds: u32,
     /// `auth.sessionIdleDays`.
     pub session_idle_days: u32,
     /// `auth.sessionMaxDays`.
@@ -259,9 +264,10 @@ fn is_role(name: &str) -> bool {
 }
 
 impl AuthSettings {
-    /// The 51 start-time keys: the 49 keys of spec 24.3 (the rows 1, 2, 4 to 45, and 49 to 53, in row order), then the
-    /// two keys of the operator functions (plan G16 PR 2), `operator.permissions` and `api.tokenStepUp`. The parse of
-    /// `operator.permissions` reads `auth.roles`, so it comes after it.
+    /// The 52 start-time keys: the 50 keys of spec 24.3 (the rows 1, 2, 4 to 45, and 49 to 54, in row order, but row 54,
+    /// `auth.refreshPreviousMaxSeconds`, comes after row 18), then the two keys of the operator functions (plan G16
+    /// PR 2), `operator.permissions` and `api.tokenStepUp`. The parse of `operator.permissions` reads `auth.roles`, so
+    /// it comes after it.
     pub const KEYS: &'static [SettingKey] = &[
         SettingKey { key: "http.publicUrl", kind: SettingKind::PublicUrl, default: "", from_package_json: false },
         SettingKey { key: "http.trustedProxy", kind: SettingKind::Cidrs, default: "", from_package_json: false },
@@ -279,7 +285,8 @@ impl AuthSettings {
         key("auth.urls.oauthReturn", SettingKind::Template, ""),
         key("auth.urls.oauthReturnNative", SettingKind::NativeTemplate, ""),
         int("auth.accessTokenSeconds", "600", 60, 3600),
-        int("auth.refreshGraceSeconds", "30", 0, 120),
+        int("auth.refreshGraceSeconds", "60", 0, 120),
+        int("auth.refreshPreviousMaxSeconds", "604800", 0, 2_592_000),
         int("auth.sessionIdleDays", "30", 1, 3650),
         int("auth.sessionMaxDays", "180", 1, 3650),
         int("auth.sessionKeepDays", "30", 1, 3650),
@@ -487,6 +494,7 @@ impl AuthSettings {
             },
             access_token_seconds: int("auth.accessTokenSeconds"),
             refresh_grace_seconds: int("auth.refreshGraceSeconds"),
+            refresh_previous_max_seconds: int("auth.refreshPreviousMaxSeconds"),
             session_idle_days: int("auth.sessionIdleDays"),
             session_max_days: int("auth.sessionMaxDays"),
             session_keep_days: int("auth.sessionKeepDays"),
