@@ -928,6 +928,15 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("operator_runs::runs_page_on", Bound::Unruled("reads the record of operator runs only: no row of a collection")),
     ("operator_runs::Database::run", Bound::Unruled("reads the record of operator runs only: no row of a collection")),
     ("operator_runs::Database::runs_page", Bound::Unruled("reads the record of operator runs only: no row of a collection")),
+    // Lane D: the record of automatic upgrades. Only the scheduler of the instance and its start call these.
+    ("operator_upgrades::Database::upgrade_set", Bound::Unruled("reads the record of automatic upgrades only: no row of a collection")),
+    ("operator_upgrades::Database::upgrade_put", Bound::Unruled("writes the record of automatic upgrades only: no row of a collection")),
+    ("operator_upgrades::Database::upgrade_claim", Bound::Unruled("writes the record of automatic upgrades only: no row of a collection")),
+    ("operator_upgrades::Database::upgrade_remove", Bound::Unruled("writes the record of automatic upgrades only: no row of a collection")),
+    (
+        "operator_upgrades::Database::upgrades_at_start",
+        Bound::Unruled("writes the record of automatic upgrades only: no row of a collection"),
+    ),
 ];
 
 /// Point 1 of the task: no public entry of the crate reads or writes rows of a collection without an

@@ -227,7 +227,7 @@ fn not_of_the_set(code: &str) -> bool {
 /// The refusals of the plan that judge the set itself. Only one of these, from the dry run of the set, marks it
 /// `refused`. Each other error can pass with no change of the set (memory, paths, the server's settings, a step that did
 /// not end), so the next window tries the set again.
-static PLAN_CODES: &[&str] = &[
+const PLAN_CODES: &[&str] = &[
     // The changes against the installed packages.
     "invalid_version",
     "not_an_upgrade",
