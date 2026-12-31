@@ -6,6 +6,8 @@ mod grants;
 mod manifest;
 mod native;
 mod npm_deps;
+mod npm_git_refs;
+mod npm_git_spec;
 mod npm_modules;
 mod npm_packument;
 mod npm_real;

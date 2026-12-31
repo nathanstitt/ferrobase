@@ -206,7 +206,7 @@ fn registry_url(text: &str, what: &str) -> Result<Url, NpmError> {
 }
 
 /// True when the host of `url` is a loopback host.
-fn is_loopback(url: &Url) -> bool {
+pub(crate) fn is_loopback(url: &Url) -> bool {
     match url.host() {
         Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
         Some(Host::Ipv4(ip)) => ip.is_loopback(),

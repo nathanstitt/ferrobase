@@ -140,7 +140,7 @@ fn unsupported(kind: &str, text: &str) -> NpmError {
 }
 
 /// `text` without `prefix`, when it starts with it in any case.
-fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+pub(crate) fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     let head = text.get(..prefix.len())?;
     head.eq_ignore_ascii_case(prefix).then(|| &text[prefix.len()..])
 }

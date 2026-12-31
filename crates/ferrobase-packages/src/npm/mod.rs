@@ -6,6 +6,7 @@ mod deps;
 mod edge;
 #[cfg(feature = "test-support")]
 pub mod fake;
+pub mod git;
 mod integrity;
 mod modules;
 mod name;
