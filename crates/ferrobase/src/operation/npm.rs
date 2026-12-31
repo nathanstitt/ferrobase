@@ -13,7 +13,7 @@ use ferrobase_packages::{
     manifest::CompiledManifest,
     npm::{
         DepsInput, DepsRoot, Integrity, Modules, NpmName, NpmRange, NpmVersion, Platform, Request, Resolved, RowIntegrity, Store,
-        git::{Committish, GitSpec, GitTree, SubPath, Trust, git_trust},
+        git::{Committish, GitSpec, GitTree, PickedKind, Selector, SubPath, Trust, git_trust},
         resolve_deps, row_id,
     },
     plan::PlanRefusal,
@@ -69,14 +69,18 @@ pub(crate) fn git_of(row: &PackageRow) -> Option<GitSource> {
     Some(GitSource { spec: text("git")?, committish: text("ref"), path: text("path"), sha: text("sha")?, integrity: text("integrity")? })
 }
 
-/// The source JSON of a package from git (section 8): the spec with no committish, the asked committish, the subdirectory,
-/// the commit and the tree value. It holds no `resolved` text and no token.
-pub(crate) fn git_source_json(tree: &GitTree) -> Value {
+/// The text of `selector` alone, as `ref` of the source JSON stores it: `None` for the default branch.
+fn selector_text(selector: &Selector) -> Option<String> {
+    Committish { selector: selector.clone(), path: None }.text()
+}
+
+/// The source JSON of a package from git (section 8): the spec with no committish, `selector` (the stored `ref`), the
+/// subdirectory, the commit and the tree value. It holds no `resolved` text and no token.
+pub(crate) fn git_source_json(tree: &GitTree, selector: Option<String>) -> Value {
     // `ref` is the selector alone (branch, tag, commit or `semver:<range>`); the subdirectory is `path`.
-    let selector = Committish { selector: tree.spec.committish.selector.clone(), path: None };
     json!({
         "git": tree.spec.without_committish(),
-        "ref": selector.text(),
+        "ref": selector,
         "path": tree.spec.committish.path.as_ref().map(SubPath::as_text),
         "sha": tree.identity.sha(),
         "integrity": tree.integrity.to_text(),
@@ -134,6 +138,168 @@ struct Work {
     removed: Vec<PackageName>,
     /// The tree of each git spec of the command, by its npm name.
     git_trees: BTreeMap<String, Arc<GitTree>>,
+    /// Each upgrade and downgrade of an installed package from git, by its npm name.
+    git_moves: BTreeMap<String, GitMove>,
+    /// The warnings of the request (`git_tag_moved`).
+    warnings: Vec<String>,
+}
+
+/// The upgrade or the downgrade of an installed package from git (U1, U2).
+struct GitMove {
+    /// The commit that is installed now.
+    from_sha: String,
+    /// The `ref` that the new source JSON stores.
+    stored_ref: Option<String>,
+    /// True when the new commit has the installed version (`sameVersion`).
+    same_version: bool,
+}
+
+/// The `ref` that a move of a package from git stores.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StoredRef {
+    /// This text (`None`: the default branch).
+    Text(Option<String>),
+    /// The commit that the fetch picked (a downgrade, as `=<version>` of npm).
+    Sha,
+}
+
+/// The text of the refusal of a downgrade of a git package that names no commit and no tag.
+const DOWNGRADE_NAMES_A_COMMIT: &str = "a downgrade of a git package names a commit SHA or a tag";
+
+/// The spec that a move of the installed git package `name` (of `source`) fetches, and the `ref` that it stores (U1, U2).
+/// `asked` is the text after `@`; with `keep_range` the stored committish stays, and the text of an upgrade is read as
+/// `semver:<text>`. A committish with no `path:` keeps the stored subdirectory. Reads nothing.
+///
+/// # Errors
+/// `not_an_upgrade` for an upgrade with no `@` of a package pinned to a commit; `git_spec` for a downgrade that names no
+/// commit and no tag that the text can show (no `@`, `semver:`, only `path:`), and for a text that does not parse.
+fn move_spec(
+    name: &str,
+    source: &GitSource,
+    kind: OpKind,
+    asked: Option<&str>,
+    keep_range: bool,
+) -> Result<(GitSpec, StoredRef), PlanRefusal> {
+    let parse = |text: &str| Committish::parse(text).map_err(|error| refusal(error.code, error.message));
+    let stored = match &source.committish {
+        Some(text) => parse(text)?.selector,
+        None => Selector::Default,
+    };
+    let asked = match asked {
+        Some(text) if keep_range && kind == OpKind::Upgrade => Some(parse(&format!("semver:{text}"))?),
+        Some(text) => Some(parse(text)?),
+        None => None,
+    };
+    if kind == OpKind::Downgrade
+        && asked.as_ref().is_none_or(|committish| matches!(committish.selector, Selector::Default | Selector::Semver(_)))
+    {
+        return Err(refusal("git_spec", format!("{DOWNGRADE_NAMES_A_COMMIT}: `downgrade {name}@<sha or tag>`")));
+    }
+    if kind == OpKind::Upgrade
+        && asked.is_none()
+        && let Selector::Sha(sha) = &stored
+    {
+        return Err(refusal(
+            "not_an_upgrade",
+            format!("{name} is pinned to the commit {}; to move it, name a committish: `upgrade {name}@<committish>`", sha.as_str()),
+        ));
+    }
+    let stored_path = source.path.as_deref().map(SubPath::parse).transpose().map_err(|error| refusal(error.code, error.message))?;
+    let (selector, path) = match &asked {
+        Some(committish) => (committish.selector.clone(), committish.path.clone().or(stored_path)),
+        None => (stored.clone(), stored_path),
+    };
+    let stored_ref = match (&asked, kind) {
+        (None, _) => StoredRef::Text(source.committish.clone()),
+        (Some(_), _) if keep_range => StoredRef::Text(source.committish.clone()),
+        (Some(_), OpKind::Downgrade) => StoredRef::Sha,
+        (Some(committish), _) => StoredRef::Text(selector_text(&committish.selector)),
+    };
+    let text = match (Committish { selector, path }).text() {
+        Some(committish) => format!("{}#{committish}", source.spec),
+        None => source.spec.clone(),
+    };
+    let spec = GitSpec::parse_top(&text)
+        .map_err(|error| refusal(error.code, error.message))?
+        .ok_or_else(|| refusal("plan_internal_error", format!("the stored git source of {name} is not a git spec")))?;
+    Ok((spec, stored_ref))
+}
+
+/// The first 12 hex digits of a commit, as the plan texts show it.
+fn short_sha(sha: &str) -> &str {
+    sha.get(..12).unwrap_or(sha)
+}
+
+/// The upgrade or the downgrade of the installed git package `row` (U1, U2, R12): fetches the new commit with `load_git`
+/// and checks it against the installed one. Adds the asked package, its tree and its move to `work`.
+///
+/// # Errors
+/// The errors of [`move_spec`] and of the fetch; `git_name_mismatch` for a `package.json` of another npm name; `git_spec`
+/// for a downgrade to a branch; `not_an_upgrade` for an upgrade to the installed commit or to a lower version.
+fn classify_git_move(
+    work: &mut Work,
+    request: &OpRequest,
+    row: &PackageRow,
+    source: &GitSource,
+    locked: &[LockRow],
+    asked: Option<&str>,
+    load_git: &mut LoadGit<'_>,
+) -> Result<(), PlanRefusal> {
+    let name = row.name.as_str();
+    if row.origin == Origin::App.as_str() {
+        return Err(refusal("package_origin_app", format!("{name} comes from the app; change it with a deploy")));
+    }
+    let installed_npm = npm_name_of(row, locked)
+        .ok_or_else(|| refusal("plan_internal_error", format!("the lockfile has no root row of the git package {name}")))?;
+    let (spec, stored_ref) = move_spec(name, source, request.kind, asked, request.keep_range)?;
+    let tree = load_git(&spec)?;
+    if tree.name.as_str() != installed_npm {
+        return Err(refusal(
+            "git_name_mismatch",
+            format!(
+                "the package.json of {} names {}, not {installed_npm}; install the other package by its own spec",
+                tree.identity.text(),
+                tree.name.as_str()
+            ),
+        ));
+    }
+    if request.kind == OpKind::Downgrade && !matches!(tree.picked.kind, PickedKind::Sha | PickedKind::Tag(_)) {
+        return Err(refusal("git_spec", format!("{DOWNGRADE_NAMES_A_COMMIT}, and {:?} is a branch", spec.text())));
+    }
+    let sha = tree.identity.sha().to_owned();
+    let version = tree.meta.version.as_str();
+    let mut same_version = false;
+    if request.kind == OpKind::Upgrade {
+        if sha == source.sha {
+            return Err(refusal("not_an_upgrade", format!("{name} is at the commit {} already", short_sha(&sha))));
+        }
+        let invalid = |error: ferrobase_packages::version::VersionError| refusal("invalid_version", format!("{name}: {error}"));
+        let (new, old) = (PackageVersion::parse(version).map_err(invalid)?, PackageVersion::parse(&row.version).map_err(invalid)?);
+        if new < old {
+            return Err(refusal(
+                "not_an_upgrade",
+                format!("{name} {new} of the commit {} is not above the installed {old}; downgrade it instead", short_sha(&sha)),
+            ));
+        }
+        same_version = new == old;
+    }
+    if let PickedKind::Tag(tag) = &tree.picked.kind
+        && sha != source.sha
+        && source.committish.as_deref().is_some_and(|stored| stored == tag || stored.strip_prefix("refs/tags/") == Some(tag.as_str()))
+    {
+        work.warnings.push(format!("git_tag_moved: {name}: the tag {tag} moved from {} to {}", short_sha(&source.sha), short_sha(&sha)));
+    }
+    let range = NpmRange::parse(&format!("={version}")).map_err(|error| refusal(error.code, error.message))?;
+    let package = PackageName::parse(name).map_err(|error| refusal("invalid_spec", error.to_string()))?;
+    let stored_ref = match stored_ref {
+        StoredRef::Text(text) => text,
+        StoredRef::Sha => Some(sha),
+    };
+    work.asked.push(Asked { npm: tree.name.clone(), request: Request::Range(range), package: Some(package) });
+    work.named.insert(name.to_owned());
+    work.git_moves.insert(tree.name.as_str().to_owned(), GitMove { from_sha: source.sha.clone(), stored_ref, same_version });
+    work.git_trees.insert(tree.name.as_str().to_owned(), tree);
+    Ok(())
 }
 
 /// The refusal of a downgrade that does not name an exact version.
@@ -172,8 +338,15 @@ type LoadGit<'a> = dyn FnMut(&GitSpec) -> Result<Arc<GitTree>, PlanRefusal> + 'a
 /// What the request asks of npm. A git spec of the command is fetched with `load_git` (C2: trusted) and asks the one
 /// version of its tree.
 fn classify(request: &OpRequest, installed: &[PackageRow], locked: &[LockRow], load_git: &mut LoadGit<'_>) -> Result<Work, PlanRefusal> {
-    let mut work =
-        Work { asked: Vec::new(), kept_ranges: BTreeMap::new(), named: BTreeSet::new(), removed: Vec::new(), git_trees: BTreeMap::new() };
+    let mut work = Work {
+        asked: Vec::new(),
+        kept_ranges: BTreeMap::new(),
+        named: BTreeSet::new(),
+        removed: Vec::new(),
+        git_trees: BTreeMap::new(),
+        git_moves: BTreeMap::new(),
+        warnings: Vec::new(),
+    };
     let keep_range = request.keep_range;
     for spec in &request.specs {
         match (request.kind, spec) {
@@ -196,11 +369,12 @@ fn classify(request: &OpRequest, installed: &[PackageRow], locked: &[LockRow], l
                 }
             }
             (OpKind::Upgrade | OpKind::Downgrade, Spec::Name(name) | Spec::NameAt(name, _)) => {
-                if installed.iter().any(|row| row.name == *name && npm_of(row).is_none() && git_of(row).is_some()) {
-                    return Err(refusal(
-                        "package_source_later",
-                        format!("{name} comes from git, and this version cannot upgrade or downgrade a package from git"),
-                    ));
+                let git_row =
+                    installed.iter().find(|row| row.name == *name && npm_of(row).is_none()).and_then(|row| Some((row, git_of(row)?)));
+                if let Some((row, source)) = git_row {
+                    let asked = if let Spec::NameAt(_, text) = spec { Some(text.as_str()) } else { None };
+                    classify_git_move(&mut work, request, row, &source, locked, asked, load_git)?;
+                    continue;
                 }
                 let Some((row, npm)) = installed.iter().find(|row| row.name == *name).and_then(|row| Some((row, npm_of(row)?))) else {
                     continue;
@@ -280,11 +454,15 @@ fn plan_json(solution: &Solution, work: &Work, resolved: &Resolved, locked: &[Lo
                 Some(asked) => work.kept_ranges.get(&each.npm).cloned().unwrap_or_else(|| stored_range(&asked.request, version)),
                 None => peer_range(version),
             };
-            let git = work
-                .git_trees
-                .get(each.npm.as_str())
-                .map(|tree| json!({ "spec": tree.spec.without_committish(), "sha": tree.identity.sha() }));
-            json!({
+            let moved = work.git_moves.get(each.npm.as_str());
+            let git = work.git_trees.get(each.npm.as_str()).map(|tree| {
+                let mut git = json!({ "spec": tree.spec.without_committish(), "sha": tree.identity.sha() });
+                if let Some(moved) = moved {
+                    git["fromSha"] = json!(moved.from_sha);
+                }
+                git
+            });
+            let mut entry = json!({
                 "package": each.package.as_str(),
                 "npm": each.npm.as_str(),
                 "version": version,
@@ -292,7 +470,11 @@ fn plan_json(solution: &Solution, work: &Work, resolved: &Resolved, locked: &[Lo
                 "range": range,
                 "reason": reason_text(&each.reason),
                 "git": git,
-            })
+            });
+            if moved.is_some_and(|moved| moved.same_version) {
+                entry["sameVersion"] = json!(true);
+            }
+            entry
         })
         .collect();
     let git_fetches: Vec<Value> = resolved
@@ -397,7 +579,11 @@ fn plan_blocking(
     let mut git_sources = BTreeMap::new();
     for each in &solution.chosen {
         if let Some(tree) = work.git_trees.get(each.npm.as_str()) {
-            git_sources.insert(each.package.as_str().to_string(), git_source_json(tree));
+            let selector = match work.git_moves.get(each.npm.as_str()) {
+                Some(moved) => moved.stored_ref.clone(),
+                None => selector_text(&tree.spec.committish.selector),
+            };
+            git_sources.insert(each.package.as_str().to_string(), git_source_json(tree, selector));
             roots.push(DepsRoot { package: each.package.clone(), npm: each.npm.clone(), meta: tree.meta.clone(), git: Some(tree.clone()) });
             continue;
         }
@@ -428,9 +614,25 @@ fn plan_blocking(
     let resolved = resolve_deps(&input, &mut meta).map_err(|error| PlanRefusal { code: error.code, details: error.details })?;
     let mut warnings = solution.warnings.clone();
     warnings.extend(resolved.warnings.iter().cloned());
+    warnings.extend(work.warnings.iter().cloned());
     warnings.sort();
     let json = plan_json(&solution, &work, &resolved, &locked, &warnings);
-    Ok(Some(NpmPlan { chosen: solution.chosen, rust: solution.rust, rows: resolved.rows, locked, json, warnings, git_sources }))
+    let same_version = solution
+        .chosen
+        .iter()
+        .filter(|each| work.git_moves.get(each.npm.as_str()).is_some_and(|moved| moved.same_version))
+        .map(|each| each.package.as_str().to_owned())
+        .collect();
+    Ok(Some(NpmPlan {
+        chosen: solution.chosen,
+        rust: solution.rust,
+        rows: resolved.rows,
+        locked,
+        json,
+        warnings,
+        git_sources,
+        same_version,
+    }))
 }
 
 /// The npm part of the plan of `request`: `None` when the request has no npm work. Reads the registry and puts the tarball
@@ -596,8 +798,33 @@ pub(crate) fn trim_npm(data: &Path, app: &Path) -> anyhow::Result<()> {
             }
         }
     }
+    relink_sources(data, &modules, &lock, &keep_sources)?;
     store.trim(&keep, &keep_trees)?;
     modules.trim(&lock, &keep_sources)?;
+    Ok(())
+}
+
+/// Points the link `sources/<package>/<version>` of each installed package of `keep_sources` at the entry of its root lock
+/// row again. The plan of a git upgrade to another commit of the same version (`sameVersion`) moves that link to the new
+/// tree; after a dry run or a failed operation the link must name the tree of the lock again, before the trim deletes the
+/// new entry. Only a link that names a directory of the module tree is changed: a link that is gone stays gone
+/// (`package_source_gone` of an uninstall reads it), a link that leaves the tree stays (the load refuses it, F9), and a
+/// package with no root row keeps its link (there is no tree to name, and the load reports it).
+fn relink_sources(data: &Path, modules: &Modules, lock: &[LockRow], keep_sources: &[(String, String)]) -> anyhow::Result<()> {
+    let (sources, tree) = (data.join("packages").join("sources"), data.join("packages").join("modules"));
+    for (package, version) in keep_sources {
+        let in_tree = std::fs::read_link(sources.join(package).join(version)).is_ok_and(|target| {
+            target.strip_prefix(&tree).is_ok_and(|rest| rest.components().all(|part| matches!(part, std::path::Component::Normal(_))))
+        });
+        if !in_tree {
+            continue;
+        }
+        let Some(root) = lock.iter().find(|row| row.package.as_deref() == Some(package.as_str())) else { continue };
+        let npm = NpmName::parse(&root.name).map_err(|error| anyhow::anyhow!("{error}"))?;
+        let npm_version = NpmVersion::parse(&root.version).map_err(|error| anyhow::anyhow!("{error}"))?;
+        let package = PackageName::parse(package).map_err(|error| anyhow::anyhow!("{error}"))?;
+        modules.link_source(&package, version, &modules.package_dir(&npm, &npm_version, root.git.as_ref()))?;
+    }
     Ok(())
 }
 
@@ -717,6 +944,7 @@ mod tests {
             json: Value::Null,
             warnings: Vec::new(),
             git_sources: BTreeMap::new(),
+            same_version: BTreeSet::new(),
         };
         scratch_npm(&source, &plan).unwrap();
         assert_eq!(std::fs::metadata(&top).unwrap().ino(), top_ino, "the live entry was replaced");
@@ -753,6 +981,7 @@ mod tests {
             json: Value::Null,
             warnings: Vec::new(),
             git_sources: BTreeMap::new(),
+            same_version: BTreeSet::new(),
         };
         let error = scratch_npm(&source, &plan).unwrap_err();
         assert!(format!("{error:#}").contains("no lock row for crm-lib@1.0.0"), "{error:#}");
@@ -818,6 +1047,51 @@ mod tests {
         let text = &app.details[0];
         assert!(text.contains("ferrobase.packages") && text.contains("package.json"), "{text}");
         assert!(!text.contains("upgrade") && !text.contains("downgrade"), "{text}");
+    }
+
+    fn git_source(committish: Option<&str>, path: Option<&str>) -> GitSource {
+        GitSource {
+            spec: "github:acme/crm".to_string(),
+            committish: committish.map(str::to_string),
+            path: path.map(str::to_string),
+            sha: "1".repeat(40),
+            integrity: String::new(),
+        }
+    }
+
+    /// `(spec text, stored ref)` of [`move_spec`], or the refusal code.
+    fn moved(source: &GitSource, kind: OpKind, asked: Option<&str>, keep_range: bool) -> Result<(String, StoredRef), &'static str> {
+        move_spec("crm", source, kind, asked, keep_range)
+            .map(|(spec, stored)| (spec.text().to_string(), stored))
+            .map_err(|error| error.code)
+    }
+
+    /// U1, U2: the committish that a move fetches and the `ref` that it stores.
+    #[test]
+    fn a_git_move_fetches_and_stores_its_committish() {
+        let text = |value: &str| StoredRef::Text(Some(value.to_string()));
+        let main = git_source(Some("main"), None);
+        assert_eq!(moved(&main, OpKind::Upgrade, None, false), Ok(("github:acme/crm#main".to_string(), text("main"))));
+        assert_eq!(moved(&main, OpKind::Upgrade, Some("v2"), false), Ok(("github:acme/crm#v2".to_string(), text("v2"))));
+        // With keep_range the text is a range, and the stored committish stays.
+        assert_eq!(moved(&main, OpKind::Upgrade, Some("^1.2"), true), Ok(("github:acme/crm#semver:^1.2".to_string(), text("main"))));
+        let default = git_source(None, None);
+        assert_eq!(moved(&default, OpKind::Upgrade, None, false), Ok(("github:acme/crm".to_string(), StoredRef::Text(None))));
+        // A committish with no path: keeps the stored subdirectory.
+        let mono = git_source(Some("mono"), Some("packages/crm"));
+        assert_eq!(moved(&mono, OpKind::Upgrade, Some("v2"), false), Ok(("github:acme/crm#v2::path:packages/crm".to_string(), text("v2"))));
+
+        let sha = "2".repeat(40);
+        assert_eq!(moved(&main, OpKind::Downgrade, Some(&sha), false), Ok((format!("github:acme/crm#{sha}"), StoredRef::Sha)));
+        assert_eq!(moved(&main, OpKind::Downgrade, Some("v1"), false), Ok(("github:acme/crm#v1".to_string(), StoredRef::Sha)));
+        // A downgrade with keep_range still names a commit or a tag, and keeps the stored committish.
+        assert_eq!(moved(&main, OpKind::Downgrade, Some("v1"), true), Ok(("github:acme/crm#v1".to_string(), text("main"))));
+        for asked in [None, Some("semver:^1"), Some("path:packages/crm")] {
+            assert_eq!(moved(&main, OpKind::Downgrade, asked, false).map(|_| ()), Err("git_spec"), "{asked:?}");
+        }
+        let pinned = git_source(Some(&sha), None);
+        assert_eq!(moved(&pinned, OpKind::Upgrade, None, false).map(|_| ()), Err("not_an_upgrade"));
+        assert_eq!(moved(&pinned, OpKind::Upgrade, Some("main"), false), Ok(("github:acme/crm#main".to_string(), text("main"))));
     }
 
     /// A database with no `_package_lock` table yet: the trim still removes the store entries that the operation fetched.

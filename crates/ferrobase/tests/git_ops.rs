@@ -12,7 +12,7 @@ use crate::common;
 
 use std::collections::BTreeSet;
 
-use common::npm_scene::{Fixture, Run, crm_version, database, file, registry, registry_env, strings};
+use common::npm_scene::{Fixture, Run, crm_version, crm_with, database, file, registry, registry_env, strings};
 use common::start_app;
 use ferrobase_packages::npm::{
     fake::{FakeRegistry, RawEntry, raw_tgz},
@@ -24,15 +24,46 @@ const CRM: &str = "1111111111111111111111111111111111111111";
 const NEEDS_BUILD: &str = "2222222222222222222222222222222222222222";
 const LIB: &str = "3333333333333333333333333333333333333333";
 const MONO: &str = "4444444444444444444444444444444444444444";
+/// `@acme/crm@1.1.0` (on `nanoid` too); `main` moves to it in the upgrade tests.
+const NEXT: &str = "5555555555555555555555555555555555555555";
+/// `@acme/crm@1.0.0` again, with another server route.
+const SAME: &str = "6666666666666666666666666666666666666666";
+/// A `package.json` of another npm name.
+const OTHER: &str = "7777777777777777777777777777777777777777";
+/// A commit that the forge has no archive of: the tag `v1` of `acme/lib` moves to it.
+const LIB_MOVED: &str = "8888888888888888888888888888888888888888";
+/// `@acme/crm@0.9.0`.
+const OLDER: &str = "9999999999999999999999999999999999999999";
 
 /// The files of `@acme/crm@1.0.0` of the npm scene, with `package_json` in place of its `package.json`.
 fn crm_files(package_json: Option<String>) -> Vec<(String, Vec<u8>)> {
-    let mut files = crm_version("1.0.0").files;
+    with_package_json(crm_version("1.0.0").files, package_json)
+}
+
+fn with_package_json(mut files: Vec<(String, Vec<u8>)>, package_json: Option<String>) -> Vec<(String, Vec<u8>)> {
     if let Some(text) = package_json {
         for entry in &mut files {
             if entry.0 == "package.json" {
                 entry.1 = text.clone().into_bytes();
             }
+        }
+    }
+    files
+}
+
+/// The `package.json` of `@acme/crm@<version>` on `debug`, `extra` and `lib` of `acme/lib#v1` of the forge at `host`.
+fn crm_package_json(host: &str, version: &str, extra: &str) -> String {
+    format!(
+        "{{\"name\":\"@acme/crm\",\"version\":\"{version}\",\"dependencies\":{{\"debug\":\"^4\",{extra}\"lib\":\"git+http://{host}/acme/lib#v1\"}}}}"
+    )
+}
+
+/// The files of the commit `SAME`: the files of `main` with a server route that answers `crm same <debug tag>`.
+fn same_files(host: &str) -> Vec<(String, Vec<u8>)> {
+    let mut files = crm_files(Some(crm_package_json(host, "1.0.0", "")));
+    for entry in &mut files {
+        if entry.0 == "server/index.ts" {
+            entry.1 = b"import { routes } from 'ferrobase:server'\nimport debug from 'debug'\nroutes.get('/hello', async () => new Response(`crm same ${debug.tag}`), { public: true })\n".to_vec();
         }
     }
     files
@@ -59,10 +90,10 @@ fn archive(top: &str, sha: &str, files: &[(String, Vec<u8>)]) -> Vec<u8> {
 async fn forge() -> FakeForge {
     let forge = FakeForge::start(FakeKind::Gitea, repos()).await;
     let host = forge.host_item();
-    let package_json = format!(
-        "{{\"name\":\"@acme/crm\",\"version\":\"1.0.0\",\"dependencies\":{{\"debug\":\"^4\",\"lib\":\"git+http://{host}/acme/lib#v1\"}}}}"
-    );
-    forge.replace_archive(CRM, archive("crm-main", CRM, &crm_files(Some(package_json))));
+    forge.replace_archive(CRM, archive("crm-main", CRM, &crm_files(Some(crm_package_json(&host, "1.0.0", "")))));
+    let next = with_package_json(crm_version("1.1.0").files, Some(crm_package_json(&host, "1.1.0", "\"nanoid\":\"^5\",")));
+    forge.replace_archive(NEXT, archive("crm-next", NEXT, &next));
+    forge.replace_archive(SAME, archive("crm-same", SAME, &same_files(&host)));
     forge
 }
 
@@ -74,6 +105,7 @@ fn repos() -> Vec<FakeRepo> {
                 ("refs/heads/main".to_owned(), CRM.to_owned()),
                 ("refs/heads/needs-build".to_owned(), NEEDS_BUILD.to_owned()),
                 ("refs/heads/mono".to_owned(), MONO.to_owned()),
+                ("refs/tags/crm-1".to_owned(), CRM.to_owned()),
             ],
             peeled: Vec::new(),
             head: Some("refs/heads/main".to_owned()),
@@ -81,6 +113,25 @@ fn repos() -> Vec<FakeRepo> {
                 FakeCommit { sha: CRM.to_owned(), files: crm_files(None), comment: FakeComment::Sha },
                 FakeCommit { sha: NEEDS_BUILD.to_owned(), files: crm_files(None), comment: FakeComment::Sha },
                 FakeCommit { sha: MONO.to_owned(), files: mono_files(), comment: FakeComment::Sha },
+                // `forge` sets the archives of these two, whose `package.json` names the host of the forge.
+                FakeCommit { sha: NEXT.to_owned(), files: Vec::new(), comment: FakeComment::Sha },
+                FakeCommit { sha: SAME.to_owned(), files: Vec::new(), comment: FakeComment::Sha },
+                FakeCommit {
+                    sha: OTHER.to_owned(),
+                    files: with_package_json(
+                        crm_version("1.1.0").files,
+                        Some(r#"{"name":"@acme/other","version":"1.1.0","dependencies":{"debug":"^4","nanoid":"^5"}}"#.to_owned()),
+                    ),
+                    comment: FakeComment::Sha,
+                },
+                FakeCommit {
+                    sha: OLDER.to_owned(),
+                    files: with_package_json(
+                        crm_with("0.9.0", &[("debug", "^4")]).files,
+                        Some(r#"{"name":"@acme/crm","version":"0.9.0","dependencies":{"debug":"^4"}}"#.to_owned()),
+                    ),
+                    comment: FakeComment::Sha,
+                },
             ],
         },
         FakeRepo {
@@ -267,11 +318,191 @@ async fn a_second_install_of_one_package_is_refused() {
         assert_eq!(run.refused(), "package_installed", "{spec}: {}", run.stdout);
         assert!(run.stdout.contains("upgrade or downgrade it"), "{spec}: {}", run.stdout);
     }
-    // Until upgrades of git packages exist (Task 11), an upgrade or a downgrade of one is refused, never a silent no-op.
-    for args in [["upgrade", "crm"], ["downgrade", "crm@1.0.0"]] {
-        let run = fixture.op(&args, &env);
-        assert_eq!(run.refused(), "package_source_later", "{args:?}: {}", run.stdout);
-    }
+    assert_eq!(fixture.database_digest(), before);
+}
+
+/// The source JSON of the row `crm`.
+fn crm_source(fixture: &Fixture) -> Value {
+    let rows = strings(&database(fixture.data()), "SELECT source FROM _packages WHERE name = 'crm'", []);
+    serde_json::from_str(&rows[0][0]).unwrap()
+}
+
+/// The `git` text of the lock row of `name`.
+fn lock_git(fixture: &Fixture, name: &str) -> Vec<String> {
+    strings(&database(fixture.data()), "SELECT git FROM _package_lock WHERE name = ?1", [name])
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect()
+}
+
+/// The entry of `crm` in `npm.packages` of a plan.
+fn crm_entry(value: &Value) -> Value {
+    value["plan"]["npm"]["packages"].as_array().unwrap().iter().find(|entry| entry["package"] == "crm").cloned().unwrap()
+}
+
+/// The answer of `/api/crm/hello` of a start of the app.
+fn hello(fixture: &Fixture) -> String {
+    let server = start_app(&fixture.app, fixture.data());
+    ureq::get(&format!("{}/api/crm/hello", server.url)).call().unwrap().into_string().unwrap()
+}
+
+/// U1: `upgrade crm` of a package of a branch takes the head of the branch now. The dry run shows the old and the new
+/// commit. The git dependency keeps its locked commit (P4), also when its tag moved (the forge has no archive of the
+/// moved tag).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upgrade_follows_the_branch() {
+    let (registry, forge) = (registry().await, forge().await);
+    let fixture = started();
+    let env = env_of(&registry, &forge);
+    fixture.op(&["install", &crm_spec(&forge, "main")], &env).done();
+    forge.set_ref("refs/heads/main", NEXT);
+    forge.set_ref("refs/tags/v1", LIB_MOVED);
+
+    let dry = fixture.op(&["upgrade", "crm", "--dry-run"], &env);
+    assert_eq!(dry.code, Some(0), "{}\n{}", dry.stdout, dry.stderr);
+    let entry = crm_entry(&dry.json());
+    let spec = format!("git+http://{}/acme/crm", forge.host_item());
+    assert_eq!(entry["git"], json!({"spec": spec, "sha": NEXT, "fromSha": CRM}), "{entry}");
+    assert_eq!(entry["version"], "1.1.0", "{entry}");
+    assert!(entry.get("sameVersion").is_none(), "{entry}");
+
+    fixture.op(&["upgrade", "crm"], &env).done();
+    let source = crm_source(&fixture);
+    assert_eq!((source["sha"].as_str(), source["ref"].as_str()), (Some(NEXT), Some("main")), "{source}");
+    let root = lock_git(&fixture, "@acme/crm");
+    assert_eq!(root.len(), 1, "{root:?}");
+    assert!(root[0].ends_with(&format!("#{NEXT}")), "{root:?}");
+    let lib = lock_git(&fixture, "lib");
+    assert_eq!(lib.len(), 1, "{lib:?}");
+    assert!(lib[0].ends_with(&format!("#{LIB}")), "{lib:?}");
+    assert_eq!(hello(&fixture), "crm 1.1.0 debug-4.0.0+ms-2.1.0 nanoid-5.0.0");
+}
+
+/// U1: an upgrade to another commit of the installed version is allowed and the plan says `sameVersion: true`. The dry
+/// run leaves the package as it was (its `sources/` link names the old tree again); the apply moves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_equal_version_with_a_new_sha_is_same_version() {
+    let (registry, forge) = (registry().await, forge().await);
+    let fixture = started();
+    let env = env_of(&registry, &forge);
+    fixture.op(&["install", &crm_spec(&forge, "main")], &env).done();
+    forge.set_ref("refs/heads/main", SAME);
+
+    let dry = fixture.op(&["upgrade", "crm", "--dry-run"], &env);
+    assert_eq!(dry.code, Some(0), "{}\n{}", dry.stdout, dry.stderr);
+    let entry = crm_entry(&dry.json());
+    assert_eq!(entry["sameVersion"], json!(true), "{entry}");
+    assert_eq!(entry["git"]["fromSha"], json!(CRM), "{entry}");
+    let link = fixture.data().join("packages/sources/crm/1.0.0");
+    let target = std::fs::read_link(&link).unwrap();
+    let old_identity = lock_git(&fixture, "@acme/crm").remove(0);
+    assert!(target.to_string_lossy().contains(&format!("-git-{}/", hex16(&old_identity))), "{target:?}");
+    assert!(target.join("manifest.ts").is_file(), "the link names a tree: {target:?}");
+    assert_eq!(hello(&fixture), "crm 1.0.0 debug-4.0.0+ms-2.1.0", "the dry run changes nothing");
+
+    fixture.op(&["upgrade", "crm"], &env).done();
+    let source = crm_source(&fixture);
+    assert_eq!(source["sha"], json!(SAME), "{source}");
+    assert_eq!(strings(&database(fixture.data()), "SELECT version FROM _packages WHERE name = 'crm'", []), [["1.0.0"]]);
+    assert_eq!(hello(&fixture), "crm same debug-4.0.0+ms-2.1.0");
+}
+
+/// U1: a package pinned to a commit has no upgrade; a branch that did not move has none either. Neither reads an archive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pinned_sha_is_not_an_upgrade() {
+    let (registry, forge) = (registry().await, forge().await);
+    let env = env_of(&registry, &forge);
+    let pinned = started();
+    pinned.op(&["install", &crm_spec(&forge, CRM)], &env).done();
+    let before = (pinned.database_digest(), forge.requests().len());
+    let run = pinned.op(&["upgrade", "crm"], &env);
+    assert_eq!(run.refused(), "not_an_upgrade", "{}", run.stdout);
+    assert_eq!((pinned.database_digest(), forge.requests().len()), before, "no write and no forge request");
+
+    let branch = started();
+    branch.op(&["install", &crm_spec(&forge, "main")], &env).done();
+    let before = branch.database_digest();
+    let run = branch.op(&["upgrade", "crm"], &env);
+    assert_eq!(run.refused(), "not_an_upgrade", "{}", run.stdout);
+    assert_eq!(branch.database_digest(), before);
+}
+
+/// U1: a commit of a lower version is no upgrade (a downgrade names it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lower_version_is_not_an_upgrade() {
+    let (registry, forge) = (registry().await, forge().await);
+    let fixture = started();
+    let env = env_of(&registry, &forge);
+    fixture.op(&["install", &crm_spec(&forge, "main")], &env).done();
+    forge.set_ref("refs/heads/main", OLDER);
+    let before = fixture.database_digest();
+    let run = fixture.op(&["upgrade", "crm"], &env);
+    assert_eq!(run.refused(), "not_an_upgrade", "{}", run.stdout);
+    assert!(run.stdout.contains("0.9.0"), "{}", run.stdout);
+    assert_eq!(fixture.database_digest(), before);
+}
+
+/// R12: a manual upgrade of a package of a tag that moved takes the tag now, with the warning `git_tag_moved`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moved_tag_warns() {
+    let (registry, forge) = (registry().await, forge().await);
+    let fixture = started();
+    let env = env_of(&registry, &forge);
+    fixture.op(&["install", &crm_spec(&forge, "crm-1")], &env).done();
+    forge.set_ref("refs/tags/crm-1", NEXT);
+    let dry = fixture.op(&["upgrade", "crm", "--dry-run"], &env);
+    assert_eq!(dry.code, Some(0), "{}\n{}", dry.stdout, dry.stderr);
+    let value = dry.json();
+    let warnings: BTreeSet<String> =
+        value["plan"]["npm"]["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).map(str::to_owned).collect();
+    let moved = format!("git_tag_moved: crm: the tag crm-1 moved from {} to {}", &CRM[..12], &NEXT[..12]);
+    assert!(warnings.contains(&moved), "{warnings:?}");
+    assert_eq!(crm_entry(&value)["git"]["sha"], json!(NEXT));
+}
+
+/// U2: a downgrade names a commit or a tag (a branch is `git_spec`) and stores the commit, so a later `upgrade crm` is
+/// `not_an_upgrade`. `upgrade crm@<committish>` stores the new committish; a downgrade to a tag stores the commit of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_downgrade_needs_a_sha_or_a_tag() {
+    let (registry, forge) = (registry().await, forge().await);
+    let fixture = started();
+    let env = env_of(&registry, &forge);
+    forge.set_ref("refs/heads/main", NEXT);
+    fixture.op(&["install", &crm_spec(&forge, "main")], &env).done();
+    let before = fixture.database_digest();
+    let run = fixture.op(&["downgrade", "crm@main"], &env);
+    assert_eq!(run.refused(), "git_spec", "{}", run.stdout);
+    assert!(run.stdout.contains("a downgrade of a git package names a commit SHA or a tag"), "{}", run.stdout);
+    assert_eq!(fixture.database_digest(), before);
+
+    fixture.op(&["downgrade", &format!("crm@{CRM}")], &env).done();
+    let source = crm_source(&fixture);
+    assert_eq!((source["ref"].as_str(), source["sha"].as_str()), (Some(CRM), Some(CRM)), "{source}");
+    let before = fixture.database_digest();
+    let run = fixture.op(&["upgrade", "crm"], &env);
+    assert_eq!(run.refused(), "not_an_upgrade", "{}", run.stdout);
+    assert_eq!(fixture.database_digest(), before);
+
+    fixture.op(&["upgrade", "crm@main"], &env).done();
+    let source = crm_source(&fixture);
+    assert_eq!((source["ref"].as_str(), source["sha"].as_str()), (Some("main"), Some(NEXT)), "{source}");
+    fixture.op(&["downgrade", "crm@crm-1"], &env).done();
+    let source = crm_source(&fixture);
+    assert_eq!((source["ref"].as_str(), source["sha"].as_str()), (Some(CRM), Some(CRM)), "{source}");
+    assert_eq!(hello(&fixture), "crm 1.0.0 debug-4.0.0+ms-2.1.0");
+}
+
+/// M2: an upgrade whose new commit names another npm package is `git_name_mismatch`; nothing changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upgrade_to_another_name_is_refused() {
+    let (registry, forge) = (registry().await, forge().await);
+    let fixture = started();
+    let env = env_of(&registry, &forge);
+    fixture.op(&["install", &crm_spec(&forge, "main")], &env).done();
+    forge.set_ref("refs/heads/main", OTHER);
+    let before = fixture.database_digest();
+    let run = fixture.op(&["upgrade", "crm"], &env);
+    assert_eq!(run.refused(), "git_name_mismatch", "{}", run.stdout);
     assert_eq!(fixture.database_digest(), before);
 }
 

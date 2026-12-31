@@ -768,6 +768,8 @@ async fn plan_inner(
     }
     let installed = installed_of(&rows)?;
     let binary = PackageVersion::parse(env!("CARGO_PKG_VERSION")).map_err(|error| internal(anyhow::anyhow!("{error}")))?;
+    let no_same_version = BTreeSet::new();
+    let same_version = npm_work.as_ref().and_then(|(_, found)| found.as_ref()).map_or(&no_same_version, |found| &found.same_version);
     let input = PlanInput {
         kind: request.kind.change_kind(),
         installed: &installed,
@@ -775,6 +777,7 @@ async fn plan_inner(
         binary: &binary,
         operator: true,
         grants: GrantInput { given: &request.grants, all: request.grant_all },
+        same_version,
     };
     let mut plan: Plan = ferrobase_packages::plan::plan(&input).map_err(|refusal| OpRefused {
         code: refusal.code.to_string(),

@@ -54,6 +54,9 @@ pub struct NpmPlan {
     pub warnings: Vec<String>,
     /// The source JSON of each package from git of `chosen`, by package name (section 8).
     pub git_sources: BTreeMap<String, serde_json::Value>,
+    /// The packages from git that the upgrade moves to another commit of the installed version (U1): the planner lets
+    /// them keep their version.
+    pub same_version: BTreeSet<String>,
 }
 
 impl NpmPlan {

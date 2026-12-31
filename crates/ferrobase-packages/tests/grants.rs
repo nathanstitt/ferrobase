@@ -70,7 +70,8 @@ fn run(
     all: bool,
 ) -> Result<Plan, PlanRefusal> {
     let binary = PackageVersion::parse("0.0.1").expect("version");
-    plan(&PlanInput { kind, installed, changes, binary: &binary, operator, grants: GrantInput { given, all } })
+    let same_version = std::collections::BTreeSet::new();
+    plan(&PlanInput { kind, installed, changes, binary: &binary, operator, grants: GrantInput { given, all }, same_version: &same_version })
 }
 
 fn install(manifest: CompiledManifest) -> Change {

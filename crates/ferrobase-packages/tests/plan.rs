@@ -1,6 +1,6 @@
 //! The planner (plan 4c, task 7).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ferrobase_data::PackageName;
 use ferrobase_data::grants::Grants;
@@ -68,7 +68,17 @@ fn binary() -> PackageVersion {
 }
 
 fn run(kind: ChangeKind, installed: &[Installed], changes: &[Change], operator: bool) -> Result<Plan, PlanRefusal> {
-    plan(&PlanInput { kind, installed, changes, binary: &binary(), operator, grants: GrantInput::default() })
+    run_same(kind, installed, changes, operator, &BTreeSet::new())
+}
+
+fn run_same(
+    kind: ChangeKind,
+    installed: &[Installed],
+    changes: &[Change],
+    operator: bool,
+    same_version: &BTreeSet<String>,
+) -> Result<Plan, PlanRefusal> {
+    plan(&PlanInput { kind, installed, changes, binary: &binary(), operator, grants: GrantInput::default(), same_version })
 }
 
 fn refusal(result: Result<Plan, PlanRefusal>) -> PlanRefusal {
@@ -280,4 +290,20 @@ fn the_native_check_has_its_fields_and_its_changed_lines() {
     );
     let none = NativeModules { new: Vec::new(), lines: vec![line("aa", &[])] };
     assert!(none.changed_lines().is_empty());
+}
+
+/// An upgrade that keeps the installed version passes only for a package of `same_version` (a git package that moves to
+/// another commit of its version, U1); a lower version and a downgrade to the same version stay refused.
+#[test]
+fn a_same_version_upgrade_passes_only_when_named() {
+    let now = [installed(demo("1.0.0"), "operator")];
+    let same = [Change::Upgrade(demo("1.0.0"), "{}".to_owned())];
+    let named = BTreeSet::from(["demo".to_owned()]);
+    let other = BTreeSet::from(["extra".to_owned()]);
+    assert_eq!(refusal(run_same(ChangeKind::Upgrade, &now, &same, true, &other)).code, "not_an_upgrade");
+    assert!(run_same(ChangeKind::Upgrade, &now, &same, true, &named).is_ok());
+    let lower = [Change::Upgrade(demo("0.9.0"), "{}".to_owned())];
+    assert_eq!(refusal(run_same(ChangeKind::Upgrade, &now, &lower, true, &named)).code, "not_an_upgrade");
+    let down = [Change::Downgrade(demo("1.0.0"), "{}".to_owned())];
+    assert_eq!(refusal(run_same(ChangeKind::Downgrade, &now, &down, true, &named)).code, "not_a_downgrade");
 }

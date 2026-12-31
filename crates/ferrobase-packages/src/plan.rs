@@ -1,7 +1,7 @@
 //! The plan of an operation (plan 4c, task 7): the pure part. It checks the asked changes against the installed
 //! packages and the binary, and gives the order of the new set. The binary adds the facts of the database.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ferrobase_data::PackageName;
 use ferrobase_data::grants::Grants;
@@ -71,6 +71,9 @@ pub struct PlanInput<'a> {
     pub operator: bool,
     /// The grants that the command gives.
     pub grants: GrantInput<'a>,
+    /// The packages whose upgrade may keep the installed version: a package from git that moves to another commit of
+    /// the same version (U1, `sameVersion`).
+    pub same_version: &'a BTreeSet<String>,
 }
 
 /// A refusal of the plan: the code and each failure.
@@ -236,7 +239,8 @@ fn check_installed_change(input: &PlanInput<'_>, change: &Change, current: &Inst
             return;
         }
     };
-    if new_version.cmp(&old_version) != ordering {
+    let same_version_move = matches!(change, Change::Upgrade(..)) && new_version == old_version && input.same_version.contains(name);
+    if new_version.cmp(&old_version) != ordering && !same_version_move {
         let (code, word) = if ordering == std::cmp::Ordering::Greater { ("not_an_upgrade", "above") } else { ("not_a_downgrade", "below") };
         failures.push((code, format!("{name} {new_version} is not {word} the installed {old_version}")));
     }
