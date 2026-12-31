@@ -95,7 +95,7 @@ A write with no queue is sent again, with its key, after `server_busy` and after
 
 ## The refresh of `createAuth`
 
-The client gets a new access token with `POST /api/auth/refresh`. One refresh runs at a time (on web, across the tabs, with the Web Lock `REFRESH_LOCK`). On web, the requests of a sign-in and of a sign-out run under the same lock, so a sign-in can wait for a refresh that runs.
+The client gets a new access token with `POST /api/auth/refresh`. One refresh runs at a time (on web, across the tabs, with the Web Lock `REFRESH_LOCK`). On web, the requests of a sign-in and of a sign-out run under the same lock, as they change the refresh cookie.
 
 - **Timeout.** The client waits at most `REFRESH_TIMEOUT_MS` (25 s) for the answer, or `requestTimeoutMs` when that is shorter.
 - **One retry.** When the answer is lost or late, the client sends the request one time more, after the first one ended.
@@ -105,6 +105,22 @@ The client gets a new access token with `POST /api/auth/refresh`. One refresh ru
 - **Lost answers.** The server permits only some uses of one refresh token. How many lost answers in a row recover depends on the channel and on the time between the requests. A body token (native) recovers from 3 to 7. A cookie (web) recovers from 3 to 23. The low number is for requests that are one grace time or more apart. The high number needs each new pair to get all its repeats inside its grace time. The use after the last one that can recover ends the session: at the low number the 5th use of the token, at the high number the 9th use of a body token and the 25th of a cookie. A request that does not reach the server does not count.
 - **A sign-out** ends the session with any refresh token of it, also an old one.
 - **A late close of a socket.** A close of an old socket, or of an old session, never signs out the current session. The connection connects again with the current session.
+
+**A sign-in and the lock (web).** A sign-in does not wait behind a refresh or a sign-out that hangs.
+
+- Each sign-in (`signIn`, `adoptSession`, `acceptInvite`, `setup`, `verifyMfa`, `confirmMfaEnrol` with a pending step, `verifyOtp`, and `finishProvider` of a sign-in) aborts the refresh or sign-out of each tab of the origin that holds the lock or waits for it. It tells the other tabs on the BroadcastChannel `YIELD_CHANNEL`. The message has no token and no user id.
+- When the lock is not free after at most `SIGN_IN_STEAL_MS` (2 s), the sign-in takes the lock from its holder. A tab that does not give way is frozen, or does not read the channel.
+- `auth.signInWaiting` is true while a sign-in waits for the lock, and `subscribe` reports each change. Show it on the sign-in button.
+- A refresh that gives way rejects with a `TypeError`, as `fetch` does. It starts no wait, and the next call sends a refresh at once.
+- A sign-out that gives way gives `(await result.server).error.code === 'aborted'`, with `serverEnded: false`. The local sign-out already ended. The session can still be live on the server.
+- A sign-out never aborts another sign-out. A sign-out behind the held sign-out of another tab is sent when that one ends.
+- In React Native and in Node, the refresh token is in the client's own store: a sign-in runs at once, and tells no tab.
+
+**Known limits.**
+
+- **A. A holder that does not give way.** A tab can hold the lock and not abort its request: a page that the browser stops fully, or a script that holds `REFRESH_LOCK` outside the client. (A page that Chromium freezes through DevTools still gets the message of the channel, and gives way.) The sign-in takes the lock after 2 s, but the request of that tab goes on. The browser keeps the cookie of its late answer: Chromium sets the refresh cookie of the session before again (e2e/auth-yield.spec.ts). Then the next refresh of each tab gives that session, of the same user, until the next sign-in. A session of another user is caught at that refresh (`user_changed`). Chrome's energy saver does not freeze a page that holds a Web Lock.
+- **B. A request that is on its way.** An abort does not stop a request that already reached the server. A sign-out that gave way can still end the session on the server. When it ends the session of the new sign-in, the server closes its socket (4003), and the app shows the sign-in again.
+- **C. The order on the network.** The client sends the request of the sign-in only after the aborted request failed. The browser can still send both on the network in the other order.
 
 ## Server functions: `call()`
 

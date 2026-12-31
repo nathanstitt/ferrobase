@@ -54,22 +54,34 @@ export interface CookieLock {
     giveWay(): void
     /**
      * A request of a sign-in. On web it aborts each yielding request of this Auth, asks each other Auth of the origin to
-     * give way, and runs `work` under REFRESH_LOCK. Elsewhere `work` runs at once.
+     * give way, and runs `work` under REFRESH_LOCK. When the lock is not granted in SIGN_IN_STEAL_MS, it takes the lock
+     * from its holder (a frozen tab cannot give way). Elsewhere `work` runs at once.
      */
     signIn<T>(work: () => Promise<T>): Promise<T>
 }
+
+/** The longest time that a sign-in on web waits for REFRESH_LOCK before it takes the lock from its holder (G175). */
+export const SIGN_IN_STEAL_MS = 2_000
 
 const isYield = (data: unknown) => typeof data === 'object' && data !== null && (data as { t?: unknown }).t === 'yield'
 
 /**
  * The cookie lock of one `Auth`. On web it opens one BroadcastChannel of {@link YIELD_CHANNEL} for the life of the page
- * (as the `storage` listener: `Auth` has no dispose), when the platform has `BroadcastChannel`.
+ * (as the `storage` listener: `Auth` has no dispose), when the platform has `BroadcastChannel`. `onWaiting` gets true
+ * when a sign-in of this Auth starts to wait for the lock, and false when no sign-in of it waits any more.
  */
-export function cookieLock(): CookieLock {
+export function cookieLock(options: { onWaiting: (waiting: boolean) => void }): CookieLock {
     // The controllers of the yielding requests in flight of this Auth. Each request removes its own at its end.
     const yielders = new Set<AbortController>()
     const giveWay = () => {
         for (const controller of [...yielders]) controller.abort()
+    }
+    // The sign-ins of this Auth that wait for the lock.
+    let waiting = 0
+    const changeWaiting = (step: 1 | -1) => {
+        const before = waiting > 0
+        waiting += step
+        if (waiting > 0 !== before) options.onWaiting(waiting > 0)
     }
     const channel = onWeb() && typeof BroadcastChannel === 'function' ? new BroadcastChannel(YIELD_CHANNEL) : null
     if (channel !== null) {
@@ -106,18 +118,44 @@ export function cookieLock(): CookieLock {
             if (!onWeb()) return work()
             giveWay()
             channel?.postMessage({ t: 'yield' })
-            return underRefreshLock(work)
+            const locks = locksOf()
+            if (locks === undefined) return work()
+            return new Promise((resolve, reject) => {
+                // Two lock requests can run `work`: the one in the queue and, after SIGN_IN_STEAL_MS, the steal. The
+                // first one that is granted runs it, one time; the other one then ends at its grant and sends nothing.
+                let started = false
+                let timer: ReturnType<typeof setTimeout> | undefined
+                const start = () => {
+                    if (started) return false
+                    started = true
+                    clearTimeout(timer)
+                    changeWaiting(-1)
+                    return true
+                }
+                // The lock stays held until `work` ends.
+                const run = async () => {
+                    if (!start()) return
+                    try {
+                        resolve(await work())
+                    } catch (error) {
+                        reject(error)
+                    }
+                }
+                const failed = (error: unknown) => {
+                    if (start()) reject(error)
+                }
+                changeWaiting(1)
+                // The request in the queue gets no `signal` (see `yielding`): after a steal it stays in the queue, and
+                // ends at its grant.
+                locks.request(REFRESH_LOCK, run).catch(failed)
+                // A holder that did not give way in time is frozen, or has no channel: the sign-in takes its lock. The
+                // browser can still keep the cookie of a late answer of the holder (limit A in the README).
+                timer = setTimeout(() => {
+                    if (!started) locks.request(REFRESH_LOCK, { steal: true }, run).catch(failed)
+                }, SIGN_IN_STEAL_MS)
+            })
         },
     }
-}
-
-/**
- * {@link underRefreshLock} for a request of a sign-in, on web only (where a `document` exists): there the refresh token
- * is a cookie that the answer of an R3 in flight, of this tab or another, can write over. Elsewhere the token is in the
- * client's own store, so `work` runs at once.
- */
-export function underCookieLock<T>(work: () => Promise<T>): Promise<T> {
-    return onWeb() ? underRefreshLock(work) : work()
 }
 
 /** A function whose calls share the run in flight: a call while one runs gets its result; a call after it starts a new one. */

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, useSyncExternalStore } from 'react'
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
 import { auth } from '../lib/auth'
 
@@ -34,9 +34,22 @@ function Problem({ message }: ProblemProps) {
     )
 }
 
+const isSignInWaiting = () => auth.signInWaiting
+
+interface WaitingProps {
+    isVisible: boolean
+}
+
+// On web a sign-in can wait for another tab to give way, at most 2 s (`auth.signInWaiting`).
+function Waiting({ isVisible }: WaitingProps) {
+    if (!isVisible) return null
+    return <Text testID="sign-in-waiting">Waiting for another tab</Text>
+}
+
 /** The sign-in page: the layout shows it while no user is signed in. */
 export default function SignIn() {
     const form = useSignIn()
+    const waiting = useSyncExternalStore(auth.subscribe, isSignInWaiting)
     return (
         <View style={styles.screen} testID="sign-in">
             <Text style={styles.heading}>Sign in</Text>
@@ -53,6 +66,7 @@ export default function SignIn() {
             <Pressable style={styles.button} onPress={form.submit} testID="sign-in-submit">
                 <Text>Sign in</Text>
             </Pressable>
+            <Waiting isVisible={waiting} />
             <Problem message={form.problem} />
         </View>
     )

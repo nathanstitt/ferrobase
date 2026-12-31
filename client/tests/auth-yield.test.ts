@@ -1,10 +1,11 @@
 // G175: on web a sign-in does not wait behind a held refresh or sign-out of any tab. It aborts the held request of its
 // own `Auth`, and asks each other `Auth` of the origin to give way through the BroadcastChannel `YIELD_CHANNEL`. Two
 // `createAuth` objects with one `plainStorage` are two tabs of one browser: Node has `navigator.locks` and
-// `BroadcastChannel` between two objects of one thread. Each wait is on an event of the fake `fetch`.
+// `BroadcastChannel` between two objects of one thread. Each wait is on an event of the fake `fetch`, of a channel or of
+// a lock. The 2 s steal is driven by fake timers.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createAuth, YIELD_CHANNEL } from '../src/auth/index.ts'
+import { type Auth, createAuth, REFRESH_LOCK, SIGN_IN_STEAL_MS, YIELD_CHANNEL } from '../src/auth/index.ts'
 import { FerrobaseError } from '../src/index.ts'
 import { memoryStorage } from './auth-server.ts'
 import { tagOf } from './fake-socket.ts'
@@ -26,7 +27,7 @@ function answer(user: string, session: string, expiresAt = Date.now() + HOUR) {
         refreshToken: `fb_rt_${session}`,
         user: { id: user, name: user, email: `${user}@example.test`, username: null, role: 'member', superuser: false, emailVerified: false },
         userTag: tagOf(user),
-        session: { id: session, kind: 'user', mfa: false, provedAt: 0, package: null, reason: null },
+        session: { id: session, kind: 'user' as const, mfa: false, provedAt: 0, package: null, reason: null },
     }
 }
 
@@ -59,13 +60,15 @@ afterEach(() => {
 
 /**
  * The `fetch` of one tab. It records `sent <path>` at each request, and `aborted <path>` at the abort of its signal, in
- * `events`. A request rejects at its abort, as `fetch` does, unless its route is `deaf`.
+ * `events` (of this tab) and in `log` (of the tabs that share it). A request rejects at its abort, as `fetch` does,
+ * unless its route is `deaf`.
  */
-function tabFetch(routes: Record<string, Route>) {
+function tabFetch(routes: Record<string, Route>, log: string[]) {
     const events: string[] = []
     const waiters = new Set<() => void>()
     const record = (event: string) => {
         events.push(event)
+        log.push(event)
         for (const waiter of [...waiters]) waiter()
     }
     const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -111,8 +114,8 @@ function tabFetch(routes: Record<string, Route>) {
 }
 
 /** One tab: an `Auth` of the shared `plainStorage`, and its fake `fetch`. */
-function tab(routes: Record<string, Route>, plainStorage: ReturnType<typeof memoryStorage>) {
-    const fake = tabFetch(routes)
+function tab(routes: Record<string, Route>, plainStorage: ReturnType<typeof memoryStorage>, log: string[] = []) {
+    const fake = tabFetch(routes, log)
     const storage = memoryStorage()
     const auth = createAuth({ url: URL, storage, plainStorage, fetch: fake.fetcher })
     return { auth, fake, storage }
@@ -206,8 +209,8 @@ describe('web: a sign-in gives way to no held request (G175)', () => {
         // lock, 20 runs out of 20), as the message left before the release.
         const b = tab({ [SIGN_IN]: () => json(answer('A', 's2')), [SIGN_OUT_ALL]: () => new Response(null, { status: 204 }) }, plainStorage)
         const a = tab({ [SIGN_IN]: () => json(answer('A', 's1', Date.now() + 1000)), [REFRESH]: () => 'held' }, plainStorage)
-        await a.auth.signIn('a', 'pw')
-        await b.auth.signIn('a', 'pw')
+        await signedIn(a.auth)
+        await signedIn(b.auth)
         b.fake.events.length = 0
         const held = outcomeOf(a.auth.accessToken())
         await a.fake.until(`sent ${REFRESH}`)
@@ -229,8 +232,8 @@ describe('web: a sign-in gives way to no held request (G175)', () => {
             { [SIGN_IN]: () => json(answer('A', 's2')), [REFRESH]: () => json(answer('A', 's2')), [SIGN_OUT]: () => new Response(null, { status: 204 }) },
             plainStorage
         )
-        await a.auth.signIn('a', 'pw')
-        await b.auth.signIn('a', 'pw')
+        await signedIn(a.auth)
+        await signedIn(b.auth)
         const all = await a.auth.signOutAll()
         await a.fake.until(`sent ${SIGN_OUT_ALL}`)
         const one = await b.auth.signOut()
@@ -300,5 +303,256 @@ describe('without a document (React Native)', () => {
         // The sign-in came while the refresh ran: its answer is dropped.
         expect(await call).toBeNull()
         expect(auth.session?.id).toBe('s2')
+    })
+
+    it('without a document a sign-in never sets signInWaiting', async () => {
+        const holder = await rawHolder()
+        const { auth } = tab({ [SIGN_IN]: () => json(answer('A', 's1')) }, memoryStorage())
+        const seen = waitingValues(auth)
+        await auth.signIn('a', 'pw')
+        expect(auth.state).toBe('signedIn')
+        expect(seen).toEqual([])
+        holder.end()
+    })
+})
+
+/**
+ * A holder of REFRESH_LOCK that does not give way: a frozen tab, or one with no channel. `taken` is the outcome of its
+ * lock request: an AbortError after a steal. `end` releases it.
+ */
+async function rawHolder(): Promise<{ taken: Promise<unknown>; end: () => void }> {
+    let end = () => {}
+    let granted = () => {}
+    const holds = new Promise<void>((resolve) => {
+        granted = resolve
+    })
+    const taken = outcomeOf(
+        navigator.locks.request(
+            REFRESH_LOCK,
+            () =>
+                new Promise<void>((resolve) => {
+                    end = resolve
+                    heldEnds.add(resolve)
+                    granted()
+                })
+        )
+    )
+    await holds
+    return { taken, end: () => end() }
+}
+
+/** The values of `auth.signInWaiting` that a listener reads, each one time when it changes. */
+function waitingValues(auth: Auth): boolean[] {
+    const seen: boolean[] = []
+    let last = auth.signInWaiting
+    auth.subscribe(() => {
+        const waiting: boolean = auth.signInWaiting
+        if (waiting === last) return
+        last = waiting
+        seen.push(waiting)
+    })
+    return seen
+}
+
+/** A route that answers each request when the test releases it, and counts the requests in flight. */
+function gate(body: () => unknown) {
+    const arrived: (() => void)[] = []
+    const waiters: ((release: () => void) => void)[] = []
+    let inFlight = 0
+    let most = 0
+    const route: Route = () =>
+        new Promise<Response>((resolve) => {
+            inFlight += 1
+            most = Math.max(most, inFlight)
+            const release = () => {
+                inFlight -= 1
+                resolve(json(body()))
+            }
+            const waiter = waiters.shift()
+            if (waiter === undefined) arrived.push(release)
+            else waiter(release)
+        })
+    return {
+        route,
+        most: () => most,
+        /** The release of the next request, when it has come. */
+        next: () =>
+            new Promise<() => void>((resolve) => {
+                const release = arrived.shift()
+                if (release === undefined) waiters.push(resolve)
+                else resolve(release)
+            }),
+    }
+}
+
+/**
+ * Signs `auth` in, and resolves when each channel of the other tabs has the yield of that sign-in. Else the yield can
+ * come to a tab after the sign-in ended, and make a request that the tab starts later give way.
+ */
+async function signedIn(auth: Auth): Promise<void> {
+    // The probe is made after the other tabs: Node gives it the message after them.
+    const delivered = nextYield()
+    await auth.signIn('a', 'pw')
+    await delivered
+}
+
+/** Resolves when a channel of YIELD_CHANNEL that is made now gets a yield. */
+function nextYield(): Promise<void> {
+    const probe = new BroadcastChannel(YIELD_CHANNEL)
+    return new Promise((resolve) => {
+        probe.onmessage = () => {
+            probe.close()
+            resolve()
+        }
+    })
+}
+
+describe('web: the steal and the wait state (G175)', () => {
+    beforeEach(() => {
+        vi.stubGlobal('document', {})
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    })
+
+    afterEach(() => {
+        vi.useRealTimers()
+        vi.unstubAllGlobals()
+    })
+
+    it('a sign-in steals the lock of a holder that does not give way, after SIGN_IN_STEAL_MS', async () => {
+        const holder = await rawHolder()
+        const { auth, fake } = tab({ [SIGN_IN]: () => json(answer('A', 's1')) }, memoryStorage())
+        const entering = auth.signIn('a', 'pw')
+        await vi.advanceTimersByTimeAsync(SIGN_IN_STEAL_MS - 1)
+        expect(fake.sent()).toEqual([])
+        expect(auth.signInWaiting).toBe(true)
+        await vi.advanceTimersByTimeAsync(1)
+        await entering
+        expect(auth.state).toBe('signedIn')
+        expect(auth.signInWaiting).toBe(false)
+        expect((await holder.taken) as Error).toMatchObject({ name: 'AbortError' })
+    })
+
+    it('signInWaiting is reported through subscribe, typed boolean', async () => {
+        const holder = await rawHolder()
+        const { auth } = tab({ [SIGN_IN]: () => json(answer('A', 's1')) }, memoryStorage())
+        const seen = waitingValues(auth)
+        const entering = auth.signIn('a', 'pw')
+        await vi.advanceTimersByTimeAsync(SIGN_IN_STEAL_MS)
+        await entering
+        expect(seen).toEqual([true, false])
+        await holder.taken
+    })
+
+    it('after a steal, a sign-out queued before the sign-in sends nothing', async () => {
+        const plainStorage = memoryStorage()
+        const b = tab({ [SIGN_IN]: () => json(answer('A', 's1')), [REFRESH]: () => json(answer('A', 's1')), [SIGN_OUT]: () => new Response(null, { status: 204 }) }, plainStorage)
+        await b.auth.signIn('a', 'pw')
+        b.fake.events.length = 0
+        const holder = await rawHolder()
+        const left = await b.auth.signOut()
+        // The probe is made after B: Node gives the message to B first, as a browser does (see the queued sign-out test).
+        const seenByB = nextYield()
+        const c = tab({ [SIGN_IN]: () => json(answer('A', 's2')) }, plainStorage)
+        const entering = c.auth.signIn('a', 'pw')
+        await seenByB
+        await vi.advanceTimersByTimeAsync(SIGN_IN_STEAL_MS)
+        await entering
+        expect((await left.server).error?.code).toBe('aborted')
+        expect(b.fake.sent()).toEqual([])
+        expect(c.auth.state).toBe('signedIn')
+        await holder.taken
+    })
+
+    it('two sign-ins at once: each ends signed in, one after the other', async () => {
+        const plainStorage = memoryStorage()
+        const signIns = gate(() => answer('A', 's1'))
+        const a = tab({ [SIGN_IN]: signIns.route }, plainStorage)
+        const b = tab({ [SIGN_IN]: signIns.route }, plainStorage)
+        const both = Promise.all([a.auth.signIn('a', 'pw'), b.auth.signIn('a', 'pw')])
+        ;(await signIns.next())()
+        ;(await signIns.next())()
+        await both
+        expect([a.auth.state, b.auth.state]).toEqual(['signedIn', 'signedIn'])
+        expect([...a.fake.sent(), ...b.fake.sent()]).toEqual([SIGN_IN, SIGN_IN])
+        expect(signIns.most()).toBe(1)
+    })
+})
+
+// Each path that signs a user in, with the route of its own request (null: it sends none), the routes that it needs,
+// what it does first, and its call.
+interface SignInPath {
+    name: string
+    path: string | null
+    routes: Record<string, Route>
+    /** The answer of its sign-in, for a path that needs a pending step first. */
+    pendingFirst?: 'mfa_verify' | 'mfa_enrol'
+    before?: (auth: Auth) => Promise<unknown>
+    run: (auth: Auth) => Promise<unknown>
+}
+
+const s2 = () => json(answer('A', 's2'))
+const RETURN_TO = 'http://localhost/oauth'
+
+const SIGN_IN_PATHS: SignInPath[] = [
+    { name: 'acceptInvite', path: '/api/auth/invite/accept', routes: { '/api/auth/invite/accept': s2 }, run: (auth) => auth.acceptInvite('t', 'A', 'pw') },
+    {
+        name: 'setup',
+        path: '/api/auth/setup',
+        routes: { '/api/auth/setup': s2 },
+        run: (auth) => auth.setup({ token: 't', id: 'A', email: 'a@example.test', name: 'A', password: 'pw' }),
+    },
+    { name: 'verifyMfa', path: '/api/auth/mfa/verify', routes: { '/api/auth/mfa/verify': s2 }, pendingFirst: 'mfa_verify', run: (auth) => auth.verifyMfa({ code: '000000' }) },
+    {
+        name: 'confirmMfaEnrol',
+        path: '/api/auth/mfa/enrol/confirm',
+        routes: { '/api/auth/mfa/enrol/confirm': () => json({ ...answer('A', 's2'), recoveryCodes: ['r1'] }) },
+        pendingFirst: 'mfa_enrol',
+        run: (auth) => auth.confirmMfaEnrol('000000'),
+    },
+    { name: 'verifyOtp', path: '/api/auth/otp/verify', routes: { '/api/auth/otp/verify': s2 }, run: (auth) => auth.verifyOtp('o', '000000') },
+    {
+        name: 'finishProvider',
+        path: '/api/auth/oauth/exchange',
+        routes: { '/api/auth/oauth/start': () => json({ url: 'https://idp.test/go', returnTo: RETURN_TO }), '/api/auth/oauth/exchange': s2 },
+        before: (auth) => auth.startProvider('idp', 'sign_in', { open: async () => {} }),
+        run: (auth) => auth.finishProvider(`${RETURN_TO}#code=c1`),
+    },
+    { name: 'adoptSession', path: null, routes: {}, run: (auth) => auth.adoptSession(answer('A', 's2')) },
+]
+
+describe('web: every sign-in path gives way (G175)', () => {
+    beforeEach(() => {
+        vi.stubGlobal('document', {})
+    })
+
+    afterEach(() => {
+        vi.unstubAllGlobals()
+    })
+
+    const signedInRoutes = { [SIGN_IN]: () => json(answer('A', 's1')), [REFRESH]: () => json(answer('A', 's1')), [SIGN_OUT_ALL]: (): 'held' => 'held' }
+    const held = [`sent ${REFRESH}`, `sent ${SIGN_OUT_ALL}`, `aborted ${SIGN_OUT_ALL}`]
+
+    // A path with a pending step: the held sign-out-all is of another tab, as a sign-out of the same Auth ends its step.
+    it.each(SIGN_IN_PATHS)('every sign-in path gives way the same: $name', async (path) => {
+        const log: string[] = []
+        const plainStorage = memoryStorage()
+        const pending = path.pendingFirst
+        const signer = tab(
+            { ...signedInRoutes, ...(pending === undefined ? {} : { [SIGN_IN]: () => json({ pending: { token: 'p', purpose: pending, expiresAt: Date.now() + HOUR } }) }), ...path.routes },
+            plainStorage,
+            log
+        )
+        const holder = pending === undefined ? signer : tab(signedInRoutes, plainStorage, log)
+        if (holder !== signer) await signedIn(holder.auth)
+        await signedIn(signer.auth)
+        await path.before?.(signer.auth)
+        log.length = 0
+        const left = await holder.auth.signOutAll()
+        await holder.fake.until(`sent ${SIGN_OUT_ALL}`)
+        await path.run(signer.auth)
+        expect(log).toEqual([...held, ...(path.path === null ? [] : [`sent ${path.path}`])])
+        expect(signer.auth.state).toBe('signedIn')
+        expect(signer.auth.session?.id).toBe('s2')
+        expect((await left.server).error?.code).toBe('aborted')
     })
 })

@@ -89,7 +89,7 @@ export type { MfaHelpers } from './mfa.ts'
 export type { NewPushDevice, PushDevice, PushHelpers } from './push.ts'
 export type { FinishProviderOptions, ProviderHelpers, ProviderPurpose, StartProviderOptions } from './provider.ts'
 export type { TokenReason } from './link.ts'
-export { REFRESH_LOCK, YIELD_CHANNEL } from './refresh.ts'
+export { REFRESH_LOCK, SIGN_IN_STEAL_MS, YIELD_CHANNEL } from './refresh.ts'
 export type { AuthState } from './state.ts'
 export { localStorageOf, memoryStorage } from './storage.ts'
 export type { TokenStorage } from './storage.ts'
@@ -285,6 +285,12 @@ export interface Auth extends AccountHelpers, MfaHelpers, ProviderHelpers {
      * keep it.
      */
     readonly lastUserId: string | null
+    /**
+     * True while a sign-in on web waits for the refresh lock (G175): the sign-in aborted the refresh or sign-out of each
+     * tab, and waits until the lock is free, or until it takes the lock after {@link SIGN_IN_STEAL_MS}. Show it on the
+     * sign-in button. Always false in React Native and in Node.
+     */
+    readonly signInWaiting: boolean
     /** Calls `listener` one time for each change of the fields above. The result ends the listening. */
     subscribe(listener: () => void): () => void
     /**
@@ -475,7 +481,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
             signal
         )
     // The requests that change the cookie on web, and the sign-ins that take them over (G175).
-    const cookie = cookieLock()
+    const cookie = cookieLock({ onWaiting: (waiting) => store.update({ signInWaiting: waiting }) })
     const refreshGaveWay = () => new TypeError('A sign-in in this browser came: the refresh gave way')
     const signOutGaveWay = () =>
         new FerrobaseError('aborted', 'A sign-in in this browser came before the server answered: the sign-out request was aborted')
@@ -1103,7 +1109,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
         }
     }
 
-    const context = { route, authed, signedInWith, generation: () => generation }
+    const context = { route, authed, signedInWith, generation: () => generation, signInLock: cookie.signIn }
     const helpers = accountHelpers(context)
     const mfa = mfaHelpers({
         ...context,
@@ -1130,6 +1136,9 @@ export function createAuth(options: CreateAuthOptions): Auth {
         },
         get lastUserId() {
             return store.fields.lastUserId
+        },
+        get signInWaiting() {
+            return store.fields.signInWaiting
         },
         get impersonating() {
             return store.fields.impersonating

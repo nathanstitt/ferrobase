@@ -105,7 +105,7 @@ test('a sign-out and a sign-in of the same user in the same tab shows the app ag
     await expect(page.getByTestId('notes-count')).toBeVisible()
 })
 
-test('sign-out in one tab ends the other tab', async({ browser }) => {
+test('sign-out in one tab ends the other tab', async ({ browser }) => {
     const context = await contexts.newContext(browser)
     const first = await context.newPage()
     await signIn(first, 'alice')
