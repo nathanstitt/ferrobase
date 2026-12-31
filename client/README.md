@@ -94,14 +94,14 @@ A write with no queue is sent again, with its key, after `server_busy` and after
 
 ## The refresh of `createAuth`
 
-The client gets a new access token with `POST /api/auth/refresh`. One refresh runs at a time (on web, across the tabs, with the Web Lock `REFRESH_LOCK`).
+The client gets a new access token with `POST /api/auth/refresh`. One refresh runs at a time (on web, across the tabs, with the Web Lock `REFRESH_LOCK`). On web, the requests of a sign-in and of a sign-out run under the same lock, so a sign-in can wait for a refresh that runs.
 
 - **Timeout.** The client waits at most `REFRESH_TIMEOUT_MS` (25 s) for the answer, or `requestTimeoutMs` when that is shorter.
 - **One retry.** When the answer is lost or late, the client sends the request one time more, after the first one ended.
 - **Backoff.** When both requests fail because of the network, the next request waits 5 s, then 15 s, 45 s, and 60 s for each later failure, each ±20 %. A call in that time sends nothing and rejects with a `TypeError`, as `fetch` does. A successful refresh or a sign-in resets the wait.
 - **`refresh_superseded`.** The server got a token that is behind a newer one. The session lives. With a stored token, the client reads `storage` again and sends a newer token one time. Else the call rejects with a `TypeError`, the state stays `signedIn`, and a later call sends the newer token or cookie.
 - **The grace time.** The server setting `auth.refreshGraceSeconds` (default 60) must be at least 2 × the timeout + 10 s. With a lower value, a slow network can sign the user out.
-- **Lost answers.** The server permits only some uses of one refresh token. How many lost answers in a row recover depends on the channel and on the time between the requests. A body token (native) recovers from 3 to 7. A cookie (web) recovers from 3 to 23. The low number is for requests that are one grace time or more apart. The high number needs each new pair to get all its repeats inside its grace time. One more use ends the session. A request that does not reach the server does not count.
+- **Lost answers.** The server permits only some uses of one refresh token. How many lost answers in a row recover depends on the channel and on the time between the requests. A body token (native) recovers from 3 to 7. A cookie (web) recovers from 3 to 23. The low number is for requests that are one grace time or more apart. The high number needs each new pair to get all its repeats inside its grace time. The use after the last one that can recover ends the session: at the low number the 5th use of the token, at the high number the 9th use of a body token and the 25th of a cookie. A request that does not reach the server does not count.
 - **A sign-out** ends the session with any refresh token of it, also an old one.
 - **A late close of a socket.** A close of an old socket, or of an old session, never signs out the current session. The connection connects again with the current session.
 
