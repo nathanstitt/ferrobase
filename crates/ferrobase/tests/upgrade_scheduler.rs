@@ -246,25 +246,53 @@ async fn an_automatic_upgrade_keeps_the_stored_range() {
     assert_eq!((last[1].as_str(), last[2].as_str()), ("upgrade", "system"), "{rows:?}");
 }
 
-/// U3: a package from git whose stored ref is `semver:^1` moves to the highest tag in its range, and keeps the ref.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_semver_git_package_upgrades_in_its_window() {
+/// A server with `env` on which `crm` is installed from git by `semver:^1` at the tag `v1.0.0`; then the tag `v1.1.0`
+/// is added. The forge is kept alive for the attempt.
+async fn git_crm(env: &[(&'static str, &str)]) -> (OldCrm, ferrobase_packages::npm::git::fake::FakeForge) {
     let (registry, forge) = (registry().await, forge().await);
     forge.set_ref("refs/tags/v1.0.0", CRM);
     let fixture = Arc::new(Fixture::new());
-    let serving = fixture.serve(&env_of(&registry, &forge));
+    let mut all = env_of(&registry, &forge);
+    all.extend(env.iter().map(|(name, value)| (*name, (*value).to_string())));
+    let serving = fixture.serve(&all);
     let data = fixture.data().to_path_buf();
     let token = ferrobase_log::spawn_blocking(move || token_for(&data, "ann")).await.unwrap();
     fixture.op_async(&["install", &crm_spec(&forge, "semver:^1")]).await.done();
     forge.set_ref("refs/tags/v1.1.0", NEXT);
-    let crm = OldCrm { registry, fixture, serving, token };
+    (OldCrm { registry, fixture, serving, token }, forge)
+}
 
+/// The version of `crm`, and the `ref` and the `sha` of its source.
+fn git_stored(crm: &OldCrm) -> (String, Value, Value) {
+    let rows = strings(&database(crm.fixture.data()), "SELECT version, source FROM _packages WHERE name = 'crm'", []);
+    let source: Value = serde_json::from_str(&rows[0][1]).unwrap();
+    (rows[0][0].clone(), source["ref"].clone(), source["sha"].clone())
+}
+
+/// U3: a package from git whose stored ref is `semver:^1` moves to the highest tag in its range, and keeps the ref.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_semver_git_package_upgrades_in_its_window() {
+    let (crm, _forge) = git_crm(&[]).await;
     let (_, run) = auto_upgrade(&crm, window_now(60)).await;
     assert_eq!((run.state.as_str(), run.error.as_str()), ("done", ""), "{}", run.result);
     assert_eq!(run.result["packages"], moved(), "{}", run.result);
-    let rows = strings(&database(crm.fixture.data()), "SELECT version, source FROM _packages WHERE name = 'crm'", []);
-    let source: Value = serde_json::from_str(&rows[0][1]).unwrap();
-    assert_eq!((rows[0][0].as_str(), &source["ref"], &source["sha"]), ("1.1.0", &json!("semver:^1"), &json!(NEXT)), "{source}");
+    assert_eq!(git_stored(&crm), ("1.1.0".to_string(), json!("semver:^1"), json!(NEXT)));
+}
+
+/// The way back of a git set that cannot serve is a downgrade to the installed commit: the old commit serves again, and
+/// the stored `semver:` ref stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swap_failure_of_a_git_set_goes_back_to_the_old_commit() {
+    let (crm, _forge) = git_crm(&[("FERROBASE_TEST_OP_FAULT", "swap-panic-early-upgrade")]).await;
+    let (_, run) = auto_upgrade(&crm, window_now(60)).await;
+    assert_eq!((run.state.as_str(), run.error.as_str()), ("done_with_errors", "swap_failed"), "{}", run.result);
+    assert_eq!(run.result["wayBack"]["kind"], "downgraded", "{}", run.result);
+    assert_eq!(git_stored(&crm), ("1.0.0".to_string(), json!("semver:^1"), json!(CRM)));
+    assert_eq!(get(&crm.serving.url("/api/crm/hello")), (200, "crm 1.0.0 debug-4.0.0+ms-2.1.0".to_string()));
+    assert_eq!(set_state(&crm, "crm@1.1.0"), [["failed"]]);
+    let rows = crm.op_rows();
+    let kinds: Vec<&str> = rows.iter().map(|row| row[1].as_str()).collect();
+    assert_eq!(kinds, ["install", "upgrade", "downgrade"], "{rows:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

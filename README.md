@@ -2337,14 +2337,14 @@ These forms are accepted:
 
 - **The committish** is one or more attributes, split by `::`, in the syntax of npm. An attribute is a ref (a branch, a tag, or a full `refs/...` name), a commit SHA of 40 lower-case hex digits, `semver:<npm range>`, or `path:<subdir>`. Give at most one of a ref, a SHA and `semver:`. With none, the server uses the default branch of the repo.
 - **A ref** has the characters `A-Z`, `a-z`, `0-9`, `.`, `_`, `/` and `-`, and has 1 to 255 bytes. It cannot have `..` or `//`, start with `/` or `-`, or end with `.lock`. A branch and a tag of one name is `git_ref_ambiguous`: write `refs/heads/<name>` or `refs/tags/<name>`. `refs/pull/`, `refs/pull-requests/`, `refs/merge-requests/` and `refs/remotes/` are `git_spec_unsupported`, because they hold commits of other people.
-- **A short SHA** is `git_spec`. A repo with SHA-256 commits is not supported. A SHA that is not the tip of an advertised ref gets the warning `git_sha_unadvertised` (a forge can serve a commit of a fork under the URL of its parent).
-- **Owner, repo and group** parts have the characters `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`, and have 1 to 100 bytes. A part cannot be `.` or `..`. A GitLab path has at most 20 group parts. A percent escape in a `git+https` path is `git_spec`.
+- **A short SHA** is `git_spec`. A repo with SHA-256 commits is not supported. A SHA that is the tip of no branch or tag gets the warning `git_sha_unadvertised`, because a forge can serve a commit of a fork under the URL of its parent. The tips of the refs of other people (`refs/pull/`, `refs/pull-requests/`, `refs/merge-requests/` and `refs/remotes/`) do not count.
+- **Owner, repo and group** parts have the characters `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`, and have 1 to 100 bytes. A part cannot be `.` or `..`. A GitLab path has at most 20 group parts. A `git+https` path must have an owner and a repo: a path of one part is `git_spec`. A percent escape in a `git+https` path is `git_spec`.
 - **A `git+https` URL** with a user name or a password is `git_url_credentials`. A token in a spec would go into the source, the plan and the backups. A URL with a query is `git_spec`.
-- **Forms that are refused** with `git_spec_unsupported`: `git+ssh://`, `ssh://`, `git@<host>:`, `git://`, `git+file:`, `gist:`, `git+http://` to a host that is not a loopback host of `packages.gitHosts`, and a `::` attribute that is not `semver:` or `path:`. A plain `https://` URL is a tarball URL, and stays `npm_spec_unsupported`.
+- **Forms that are refused** with `git_spec_unsupported`: `git+ssh://`, `ssh://`, `git@<host>:`, `git://`, `git+file:`, `gist:`, `git+http://` to a host that is not a loopback host of `packages.gitHosts`, and a `::` attribute that is not `semver:` or `path:`. In a `package.json`, a plain `https://` URL is a tarball URL, and stays `npm_spec_unsupported`. On the command line, a text with `/` is a local path.
 
 **The command line needs a prefix.** On the command line, `acme/crm` is a local directory, not a GitHub repo. Write `github:acme/crm`. This rule prevents a typo of a local path from becoming a fetch of the repo of a stranger. In a `package.json`, there are no local paths, so `acme/crm` there is GitHub, as in npm.
 
-**The order of the parse** of a spec on the command line is: `npm:`, then the git prefixes (`github:`, `gitlab:`, `bitbucket:`, `git+`, and the refused `git:`, `ssh:` and `git@`), then `@`, then a path, then a name. A local directory whose name starts with `github:` is written `./github:...`.
+**The order of the parse** of a spec on the command line is: `npm:`, then the git prefixes (`github:`, `gitlab:`, `bitbucket:`, `git+`, and the refused `git:`, `ssh://`, `gist:` and `git@<host>:`), then `@`, then a path, then a name. A local directory whose name starts with `github:` is written `./github:...`.
 
 ### Hosts and kinds
 
@@ -2429,7 +2429,7 @@ printf '%s\n' 'git.acme.example=s3cret-token' | ferrobase config secret set pack
 ferrobase config secret remove packages.gitTokens git.acme.example --data /var/lib/ferrobase
 ```
 
-These commands work as for `packages.npmTokens`. The operator settings route cannot write `packages.gitTokens` or `packages.gitHosts`, as for `packages.npm*`. A token is never in a log line, a plan, an error, `GET packages` or a backup set: a backup holds the tokens as it holds `packages.npmTokens`.
+These commands work as for `packages.npmTokens`. The operator settings route cannot write `packages.gitTokens` or `packages.gitHosts`, as for `packages.npm*`. A token is never in a log line, a plan, an error or `GET packages`. A backup set holds the `_secrets` table only in its sealed form, as for `packages.npmTokens`. The set holds no `secret.key`, so the set alone cannot open a token.
 
 ### What the server protects
 
@@ -2467,7 +2467,7 @@ A package from git needs its commit on the forge after the install. A start afte
 
 | Code | Meaning |
 |---|---|
-| `git_spec` | A git spec that does not parse: a short SHA, a bad ref, a bad part, a percent escape, a query, two selectors |
+| `git_spec` | A git spec that does not parse: a short SHA, a bad ref, a bad part, a repo path of one part, a percent escape, a query, two selectors |
 | `git_spec_unsupported` | A form that is refused (SSH, `git://`, `gist:`, `git+file:`, `git+http` to a host that is not a loopback host of `packages.gitHosts`, a ref of other people, another `::` attribute), or a git spec in `peerDependencies` |
 | `git_url_credentials` | A `git+https` URL, or a redirect, with a user name or a password |
 | `git_host_unknown` | A host that is not built in and has no item of `packages.gitHosts`, a port on a built-in host, or a host of `packages.gitHosts` for an untrusted fetch |
