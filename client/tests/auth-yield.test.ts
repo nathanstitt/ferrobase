@@ -256,6 +256,36 @@ describe('web: a sign-in gives way to no held request (G175)', () => {
         expect(c.auth.state).toBe('signedIn')
     })
 
+    it('a yield whose time is after the clock of the tab that gets it aborts no request that started after that clock', async () => {
+        const plainStorage = memoryStorage()
+        const release = deferred<void>()
+        const b = tab(
+            {
+                [SIGN_IN]: () => json(answer('A', 's1')),
+                [REFRESH]: () => json(answer('A', 's1')),
+                [SIGN_OUT]: () => release.promise.then(() => new Response(null, { status: 204 })),
+            },
+            plainStorage
+        )
+        await signedIn(b.auth)
+        b.fake.events.length = 0
+        // The sign-out starts 1 min ahead of the clock that B reads when the yield comes (the clock of B stepped back).
+        const now = Date.now()
+        const ahead = vi.spyOn(Date, 'now').mockReturnValue(now + 60_000)
+        const left = await b.auth.signOut()
+        ahead.mockRestore()
+        await b.fake.until(`sent ${SIGN_OUT}`)
+        // The probe is made after B: Node gives it the message after B.
+        const seenByB = nextYield()
+        const sender = new BroadcastChannel(YIELD_CHANNEL)
+        sender.postMessage({ t: 'yield', at: now + HOUR })
+        await seenByB
+        sender.close()
+        release.resolve()
+        expect(await left.server).toEqual({ serverEnded: true, error: null })
+        expect(b.fake.events).not.toContain(`aborted ${SIGN_OUT}`)
+    })
+
     it("a sign-out does not abort a sign-out: one behind another tab's held sign-out is sent and confirmed", async () => {
         const plainStorage = memoryStorage()
         const release = deferred<Response>()

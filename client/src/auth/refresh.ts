@@ -102,9 +102,11 @@ export function cookieLock(options: { onWaiting: (waiting: boolean) => void }): 
     }
     const channel = onWeb() && typeof BroadcastChannel === 'function' ? new BroadcastChannel(YIELD_CHANNEL) : null
     if (channel !== null) {
+        // A post time after the clock of this tab counts as now: a clock skew between tabs, or a sender of the origin that
+        // gives a time in the future, then aborts no request that started after this moment.
         channel.onmessage = (event: MessageEvent) => {
             const at = yieldTime(event.data)
-            if (at !== null) giveWayUpTo(at)
+            if (at !== null) giveWayUpTo(Math.min(at, Date.now()))
         }
         // Node: the channel must not keep the process alive. A browser has no `unref`.
         ;(channel as { unref?: () => void }).unref?.()
