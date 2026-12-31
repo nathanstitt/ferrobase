@@ -97,9 +97,11 @@ fn pick_ref(adv: &Advertisement, asked: &str) -> Result<Picked, NpmError> {
 /// A commit that no ref names is taken, with a warning: a forge can serve a commit of a fork under the URL of the repo.
 fn pick_sha(adv: &Advertisement, sha: &Sha40) -> Picked {
     let mut picked = Picked::new(sha, PickedKind::Sha);
-    // The tips of the refs that hold the commits of other people do not count.
-    let is_own = |name: &str| !STRANGER_REFS.iter().any(|prefix| name.starts_with(prefix));
-    if !adv.refs.iter().chain(&adv.peeled).any(|(name, tip)| tip == sha && is_own(name)) {
+    // Only the commit of a branch or a tag counts: not a tag object (its peeled commit counts), not the tip of `HEAD`
+    // alone, of a note ref or of the refs that hold the commits of other people.
+    let commit_of = |name: &String| (name.starts_with(HEADS) || name.starts_with(TAGS)) && !adv.peeled.contains_key(name);
+    let mut tips = adv.refs.iter().filter(|(name, _)| commit_of(name)).map(|(_, tip)| tip).chain(adv.peeled.values());
+    if !tips.any(|tip| tip == sha) {
         picked.warnings.push(format!(
             "git_sha_unadvertised: {} is the tip of no branch or tag; check that the commit is of this repo and not of a fork",
             sha.as_str()

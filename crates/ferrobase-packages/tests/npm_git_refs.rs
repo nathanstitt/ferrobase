@@ -156,6 +156,7 @@ fn the_pick_rules() {
             (&sha('7'), "refs/merge-requests/1/head"),
             (&sha('8'), "refs/remotes/origin/x"),
             (&sha('6'), "refs/pull-requests/1/from"),
+            (&sha('5'), "refs/notes/commits"),
             (&c, "refs/tags/both"),
             (&e, "refs/tags/ann"),
             (&f, "refs/tags/ann^{}"),
@@ -170,13 +171,14 @@ fn the_pick_rules() {
     for missing in ["nope", "HEAD", "refs/heads/nope", "heads/main"] {
         assert_eq!(found(&adv, missing).err(), Some("git_ref_not_found"), "{missing}");
     }
-    for tip in [&a, &b, &e, &f] {
+    for tip in [&a, &b, &c, &f] {
         let got = picked(&adv, tip);
         let seen = got.as_ref().map(|picked| (picked.sha.as_str(), picked.warnings.len(), picked.kind.clone()));
         assert_eq!(seen, Ok((tip.as_str(), 0, PickedKind::Sha)), "{tip}");
     }
-    // A commit of no ref, and the tips of the refs that a forge fills with the commits of other people.
-    for stranger in [&sha('9'), &d, &sha('7'), &sha('8'), &sha('6')] {
+    // A commit of no branch or tag: of no ref, of the refs that a forge fills with the commits of other people, of a
+    // note ref, and the SHA of a tag object (no commit).
+    for stranger in [&sha('9'), &d, &sha('7'), &sha('8'), &sha('6'), &sha('5'), &e] {
         let warnings = picked(&adv, stranger).map_or_default(|picked| picked.warnings);
         assert_eq!(warnings.len(), 1, "{stranger}");
         assert!(warnings.iter().all(|warning| warning.starts_with("git_sha_unadvertised: ")), "{warnings:?}");

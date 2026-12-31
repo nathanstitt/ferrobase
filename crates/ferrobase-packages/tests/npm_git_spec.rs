@@ -30,8 +30,10 @@ fn every_accepted_form_parses() {
     let long = "p".repeat(100);
     let long_text = format!("github:a/{long}.git");
     let long_parts = format!("a/{long}");
-    let table: [(&str, &str, &str, &str, Option<&str>); 22] = [
+    let table: [(&str, &str, &str, &str, Option<&str>); 23] = [
         ("github:Acme/CRM.GIT", "github", "Acme/CRM", "default", None),
+        // An empty committish is the default branch, as for npm.
+        ("github:a/b#", "github", "a/b", "default", None),
         ("git+https://h.example/a/b.Git", "https h.example None", "a/b", "default", None),
         ("github:acme/crm", "github", "acme/crm", "default", None),
         ("GitHub:Acme/CRM.git", "github", "Acme/CRM", "default", None),
@@ -76,6 +78,7 @@ fn a_committish_has_one_stored_text() {
     }
     let none = GitSpec::parse_top("github:a/b").ok().flatten().map(|spec| spec.committish.text());
     assert_eq!(none, Some(None), "the default branch with no path has no text");
+    assert_eq!(Committish::parse("").ok().map(|parsed| parsed.text()), Some(None), "an empty committish has no text");
 }
 
 #[test]
@@ -146,7 +149,6 @@ fn every_refused_form_has_its_code() {
         ("github:a/.git", "git_spec"),
         ("github:a/.GIT", "git_spec"),
         (&long_part, "git_spec"),
-        ("github:a/b#", "git_spec"),
         ("github:a/b#main::", "git_spec"),
         ("github:a/b#abc1234", "git_spec"),
         (&short_39, "git_spec"),

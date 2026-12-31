@@ -107,7 +107,8 @@ pub struct Committish {
 }
 
 impl Committish {
-    /// Parses `<attr>("::"<attr>)*`: at most one of a ref, a SHA and `semver:`, and at most one `path:`.
+    /// Parses `<attr>("::"<attr>)*`: at most one of a ref, a SHA and `semver:`, and at most one `path:`. An empty text is
+    /// the default branch.
     ///
     /// # Errors
     /// `git_spec`, or `git_spec_unsupported` for another `::` attribute and for a ref of other people's commits.
@@ -115,7 +116,8 @@ impl Committish {
         let twice = || refused("a committish has at most one of a ref, a commit and semver:, and at most one path:");
         let mut selector = None;
         let mut path = None;
-        for attr in text.split("::") {
+        // `repo#` is the default branch, as for npm.
+        for attr in text.split("::").filter(|_| !text.is_empty()) {
             if let Some(rest) = attr.strip_prefix("path:") {
                 if path.replace(SubPath::parse(rest)?).is_some() {
                     return Err(twice());
