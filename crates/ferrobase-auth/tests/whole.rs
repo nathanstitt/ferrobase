@@ -103,9 +103,9 @@ fn spec_route_ids() -> BTreeSet<String> {
 const LATER_ROUTES: [(&str, &str, &str); 3] =
     [("R54", "POST", "/app-passwords"), ("R55", "GET", "/tokens/current"), ("R56", "DELETE", "/tokens/current")];
 
-/// The events that later specs add to the names of spec 23 (the spec of the DAV package, section 8.1; the G114 refresh
-/// design). They are events of a spec after part 1c, not events that are built later.
-const LATER_EVENTS: [&str; 5] = ["app_password.created", "app_password.revoked", "basic_signin", "session.reissue", "session.late_refresh"];
+/// The events that later specs add to the names of spec 23 (the spec of the DAV package, section 8.1). They are events
+/// of a spec after part 1c, not events that are built later.
+const LATER_EVENTS: [&str; 3] = ["app_password.created", "app_password.revoked", "basic_signin"];
 
 /// The control ops that later specs add to the 22 of spec 26.2 (plan dav-1a, ruling 13; the remote CLI spec, the
 /// command `ferrobase auth api-token`; plan 9-2, ruling 30 and owner answer Q1; the package-sessions plan, Task 5).
