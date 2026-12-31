@@ -43,7 +43,21 @@ export default function Layout() {
     if (OPEN_PATHS.has(pathname) || pathname.startsWith('/p/forms/')) return <Slot />
     if (signingOut) return <SigningOut />
     if (userId === null) return <SignIn />
-    return <SignedIn db={dbFor(userId)} />
+    return <ShownDb />
+}
+
+// The `Db` of the shown user, or null when no user is shown. It reads `auth` at each call, so that a notification after a
+// sign-out opens no `Db`.
+function shownDb(): Db | null {
+    const userId = shownUser()
+    return userId === null ? null : dbFor(userId)
+}
+
+// The `Db` is an external value, not a value of the render: after a sign-out and a sign-in, the same user has a new `Db`,
+// and React Compiler would keep the closed one if a render made it from the user id.
+function ShownDb() {
+    const db = useSyncExternalStore(auth.subscribe, shownDb)
+    return db === null ? null : <SignedIn db={db} />
 }
 
 // The pages of a signed-in user: the shell's pages read the `Db`; the routes and screens of the packages read the

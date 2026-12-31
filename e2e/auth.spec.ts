@@ -1,7 +1,7 @@
 import { expect, type Page, test } from '@playwright/test'
 import { contextList } from './contexts'
 import { startProxy, type Proxy } from './proxy'
-import { signIn, userNamed } from './sign-in'
+import { signIn, signInOnForm, userNamed } from './sign-in'
 
 // The example signs in through `@ferrobase/client/auth` (1c spec 25, plan Task 18): the sign-in page, a session that a
 // reload keeps with no token in the page's storage, a sign-out that reaches the other tabs, and a page of another
@@ -96,7 +96,16 @@ test('a reload keeps the session', async ({ browser }) => {
     expect(errors).toEqual([])
 })
 
-test('sign-out in one tab ends the other tab', async ({ browser }) => {
+test('a sign-out and a sign-in of the same user in the same tab shows the app again', async ({ browser }) => {
+    const page = await (await contexts.newContext(browser)).newPage()
+    await signIn(page, 'alice')
+    await expect(page.getByTestId('notes-count')).toBeVisible()
+    await page.getByTestId('sign-out').click()
+    await signInOnForm(page, 'alice')
+    await expect(page.getByTestId('notes-count')).toBeVisible()
+})
+
+test('sign-out in one tab ends the other tab', async({ browser }) => {
     const context = await contexts.newContext(browser)
     const first = await context.newPage()
     await signIn(first, 'alice')
