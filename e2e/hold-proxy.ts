@@ -3,7 +3,10 @@ import { createConnection, type Socket } from 'node:net'
 
 /** One request that a `HoldProxy` holds. Each promise resolves at most one time. */
 export interface HeldRequest {
-    /** The request is in the proxy. For `delayNext`: the server answered it, and the answer is in the proxy. */
+    /**
+     * The request is in the proxy. For `delayNext`: the server answered it, and the answer is in the proxy. It rejects
+     * when `delayNext` got no answer of the server.
+     */
     arrived: Promise<void>
     /** The browser closed the request before it got the answer. */
     aborted: Promise<void>
@@ -21,6 +24,9 @@ export interface HeldRequest {
 /**
  * An HTTP proxy on 127.0.0.1 between the browser and the server, which holds one request or one answer. Each request
  * goes to the server on its own socket. A WebSocket upgrade goes through with no change.
+ *
+ * The proxy buffers each whole answer of the server before it gives it to the browser, also an answer that no test
+ * holds: an answer that the server streams with no end never reaches the browser.
  */
 export interface HoldProxy {
     port: number
@@ -34,6 +40,8 @@ export interface HoldProxy {
     delayNext(method: string, path: string): HeldRequest
     /** Resolves at the next arrival of a request of `method` and `path`: call it before the action that sends it. */
     seen(method: string, path: string): Promise<void>
+    /** The methods of the requests for `path` that reached the proxy, in order, also those with no answer. */
+    arrivals(path: string): string[]
     /** The statuses that the proxy gave to the browser for `path`, in order. */
     answers(path: string): number[]
     close(): Promise<void>
@@ -52,17 +60,21 @@ interface Hold {
     delayed: boolean
     released: Promise<void>
     arrive(): void
+    /** `delayNext` got no answer of the server. */
+    lose(cause: unknown): void
     abort(): void
     /** The arrival of the request: how to send it to the server, and how to close the socket of the browser. */
     take(send: () => Promise<Answer>, fail: () => void): void
 }
 
-function deferred(): { promise: Promise<void>; resolve: () => void } {
+function deferred(): { promise: Promise<void>; resolve: () => void; reject: (error: Error) => void } {
     let resolve: () => void = () => undefined
-    const promise = new Promise<void>((done) => {
+    let reject: (error: Error) => void = () => undefined
+    const promise = new Promise<void>((done, fail) => {
         resolve = done
+        reject = fail
     })
-    return { promise, resolve }
+    return { promise, resolve, reject }
 }
 
 /** Starts a proxy to the server on 127.0.0.1:`targetPort`, on a free port. */
@@ -71,6 +83,7 @@ export function startHoldProxy(targetPort: number): Promise<HoldProxy> {
     const holds: Hold[] = []
     const waiters: { method: string; path: string; resolve: () => void }[] = []
     const given = new Map<string, number[]>()
+    const reached = new Map<string, string[]>()
 
     function track(socket: Socket) {
         sockets.add(socket)
@@ -114,6 +127,7 @@ export function startHoldProxy(targetPort: number): Promise<HoldProxy> {
         const path = new URL(request.url ?? '/', 'http://proxy').pathname
         const at = holds.findIndex((hold) => hold.method === method && hold.path === path)
         const hold = at === -1 ? undefined : holds.splice(at, 1)[0]
+        reached.set(path, [...(reached.get(path) ?? []), method])
         for (const waiter of [...waiters]) {
             if (waiter.method === method && waiter.path === path) {
                 waiters.splice(waiters.indexOf(waiter), 1)
@@ -133,7 +147,12 @@ export function startHoldProxy(targetPort: number): Promise<HoldProxy> {
             give(response, path, await forward())
             return
         }
-        const answer = hold.delayed ? await forward() : undefined
+        const answer = hold.delayed
+            ? await forward().catch((cause: unknown) => {
+                  hold.lose(cause)
+                  throw cause
+              })
+            : undefined
         hold.take(forward, () => {
             failed = true
             request.socket.destroy()
@@ -147,6 +166,8 @@ export function startHoldProxy(targetPort: number): Promise<HoldProxy> {
         const arrived = deferred()
         const aborted = deferred()
         const released = deferred()
+        // A test that does not wait for `arrived` gets no unhandled rejection; one that waits gets the error.
+        arrived.promise.catch(() => undefined)
         let taken: { send: () => Promise<Answer>; fail: () => void } | undefined
         const inProxy = () => {
             if (taken === undefined) throw new Error(`no ${method} ${path} is in the proxy`)
@@ -158,6 +179,7 @@ export function startHoldProxy(targetPort: number): Promise<HoldProxy> {
             delayed,
             released: released.promise,
             arrive: arrived.resolve,
+            lose: (cause) => arrived.reject(new Error(`delayNext ${method} ${path}: the server gave no answer`, { cause })),
             abort: aborted.resolve,
             take(send, fail) {
                 taken = { send, fail }
@@ -209,6 +231,7 @@ export function startHoldProxy(targetPort: number): Promise<HoldProxy> {
                 holdNext: (method, path) => hold(method, path, false),
                 delayNext: (method, path) => hold(method, path, true),
                 seen: (method, path) => new Promise<void>((done) => waiters.push({ method, path, resolve: done })),
+                arrivals: (path) => [...(reached.get(path) ?? [])],
                 answers: (path) => [...(given.get(path) ?? [])],
                 close() {
                     return new Promise<void>((done, fail) => {

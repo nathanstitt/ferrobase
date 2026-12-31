@@ -1,4 +1,4 @@
-import { type BrowserContext, type Cookie, expect, type Page, test } from '@playwright/test'
+import { type Browser, type BrowserContext, type Cookie, expect, type Page, test } from '@playwright/test'
 import { contextList } from './contexts'
 import { type HeldRequest, type HoldProxy, startHoldProxy } from './hold-proxy'
 import { signIn, signInOnForm } from './sign-in'
@@ -114,9 +114,30 @@ async function start(): Promise<HoldProxy> {
     return proxy
 }
 
+/**
+ * A context whose pages get Playwright's clock, so that `stopClock` can stop their timers. The clock is of the whole
+ * context, and it must be there before the first page loads.
+ */
+async function contextWithClock(browser: Browser): Promise<BrowserContext> {
+    const context = await contexts.newContext(browser)
+    await context.clock.install()
+    return context
+}
+
+/**
+ * Stops the timers of each page of `context`, also of a page that loads later. Call it before the request that the proxy
+ * holds starts: then no time limit of the client ends that request, and no steal takes its lock. Only an abort does.
+ */
+async function stopClock(context: BrowserContext): Promise<void> {
+    // The clock stops at a time that is still to come for it.
+    await context.clock.pauseAt(Date.now() + 1000)
+}
+
 test('same tab: a sign-in during a held sign-out-all leaves at once and the app shows', async ({ browser }) => {
     const proxied = await start()
-    const a = await signedInPage(await contexts.newContext(browser), proxied)
+    const context = await contextWithClock(browser)
+    const a = await signedInPage(context, proxied)
+    await stopClock(context)
     const held = proxied.holdNext('POST', '/api/auth/sign-out-all')
     await a.getByTestId('sign-out-all').click()
     await held.arrived
@@ -129,9 +150,10 @@ test('same tab: a sign-in during a held sign-out-all leaves at once and the app 
 
 test('other tab: a sign-in during a held sign-out-all of another tab leaves at once', async ({ browser }) => {
     const proxied = await start()
-    const context = await contexts.newContext(browser)
+    const context = await contextWithClock(browser)
     const b = await formPage(context, proxied)
     const a = await signedInPage(context, proxied)
+    await stopClock(context)
     const held = proxied.holdNext('POST', '/api/auth/sign-out-all')
     await a.getByTestId('sign-out-all').click()
     await held.arrived
@@ -144,9 +166,10 @@ test('other tab: a sign-in during a held sign-out-all of another tab leaves at o
 
 test('a sign-in during a held refresh and then a sign-out leaves at once', async ({ browser }) => {
     const proxied = await start()
-    const context = await contexts.newContext(browser)
+    const context = await contextWithClock(browser)
     const c = await formPage(context, proxied)
     const b = await signedInPage(context, proxied)
+    await stopClock(context)
     const held = proxied.holdNext('POST', '/api/auth/refresh')
     await openPage(context, proxied)
     await held.arrived
@@ -156,14 +179,15 @@ test('a sign-in during a held refresh and then a sign-out leaves at once', async
     await signInOnForm(c, 'alice')
     await held.aborted
     await expect(c.getByTestId('notes-count')).toBeVisible()
-    expect(proxied.answers('/api/auth/sign-out-all')).toEqual([])
+    expect(proxied.arrivals('/api/auth/sign-out-all')).toEqual([])
 })
 
 test('a late R3 answer of an aborted refresh does not change the new cookie', async ({ browser }) => {
     const proxied = await start()
-    const context = await contexts.newContext(browser)
+    const context = await contextWithClock(browser)
     const b = await formPage(context, proxied)
     await (await signedInPage(context, proxied)).close()
+    await stopClock(context)
     const held = proxied.delayNext('POST', '/api/auth/refresh')
     await openPage(context, proxied)
     await held.arrived
@@ -179,9 +203,10 @@ test('a late R3 answer of an aborted refresh does not change the new cookie', as
 
 test('a late R5 answer of an aborted sign-out-all does not end the new session', async ({ browser }) => {
     const proxied = await start()
-    const context = await contexts.newContext(browser)
+    const context = await contextWithClock(browser)
     const b = await formPage(context, proxied)
     const a = await signedInPage(context, proxied)
+    await stopClock(context)
     // The server runs the sign-out: the old session ends. Its answer waits.
     const held = proxied.delayNext('POST', '/api/auth/sign-out-all')
     await a.getByTestId('sign-out-all').click()
@@ -244,9 +269,10 @@ test('limit A pin: the late answer of a frozen holder after the steal', async ({
 // Limit B: an abort does not reach a request that is already on its way to the server.
 test('limit B pin: an aborted R5 that reaches the server after the sign-in ends the new session', async ({ browser }) => {
     const proxied = await start()
-    const context = await contexts.newContext(browser)
+    const context = await contextWithClock(browser)
     const b = await formPage(context, proxied)
     const a = await signedInPage(context, proxied)
+    await stopClock(context)
     const held = proxied.holdNext('POST', '/api/auth/sign-out-all')
     await a.getByTestId('sign-out-all').click()
     await held.arrived
