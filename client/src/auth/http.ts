@@ -323,26 +323,48 @@ export function isSessionAnswer(body: unknown): body is SessionAnswer {
  * `fetch` does (a `TypeError`), so that the caller can tell it from an answer. A request that has no whole answer after
  * `timeoutMs` is aborted, and rejects as a failure of the network too (review of Task 17: a hung request must not hold
  * a caller for ever).
+ *
+ * An abort of `signal` aborts the request too. The call then rejects at once as a failure of the network, also when the
+ * `fetch` of the app does not stop at the abort: an answer that comes after it is dropped.
  */
-export async function callRoute(fetcher: typeof fetch, base: string, request: RouteRequest, timeoutMs: number): Promise<unknown> {
+export async function callRoute(fetcher: typeof fetch, base: string, request: RouteRequest, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
     const headers: Record<string, string> = {}
     // Each request but a GET needs the JSON type, also with no body (1c spec section 11.1, check 1: the CSRF guard).
     if (request.body !== undefined || request.method !== 'GET') headers['content-type'] = 'application/json'
     if (request.bearer !== undefined) headers.authorization = `Bearer ${request.bearer}`
+    const aborted = () => new TypeError('The request was aborted')
+    if (signal?.aborted) throw aborted()
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
+    let stop: (error: Error) => void = () => {}
+    const stopped = new Promise<never>((_resolve, reject) => {
+        stop = reject
+    })
+    // The abort can come after the call ended: then nothing waits for `stopped`.
+    stopped.catch(() => undefined)
+    const abort = () => {
+        controller.abort()
+        stop(aborted())
+    }
+    signal?.addEventListener('abort', abort, { once: true })
     try {
-        const response = await fetcher(`${base.replace(/\/+$/, '')}/api/${request.api ?? 'auth'}${request.path}`, {
-            method: request.method,
-            headers,
-            // A browser sends and keeps the refresh cookie (1c spec section 7.2); other clients have none.
-            credentials: request.credentials ?? 'include',
-            signal: controller.signal,
-            ...(request.body === undefined ? {} : { body: JSON.stringify(request.body) }),
-        })
-        return await answerOf(response)
+        const answer = (async () => {
+            const response = await fetcher(`${base.replace(/\/+$/, '')}/api/${request.api ?? 'auth'}${request.path}`, {
+                method: request.method,
+                headers,
+                // A browser sends and keeps the refresh cookie (1c spec section 7.2); other clients have none.
+                credentials: request.credentials ?? 'include',
+                signal: controller.signal,
+                ...(request.body === undefined ? {} : { body: JSON.stringify(request.body) }),
+            })
+            return answerOf(response)
+        })()
+        // The answer of a request that `stopped` won is not read by anyone.
+        answer.catch(() => undefined)
+        return await Promise.race([answer, stopped])
     } finally {
         clearTimeout(timer)
+        signal?.removeEventListener('abort', abort)
     }
 }
 

@@ -3,7 +3,7 @@
 // server's access tokens live 60 s (the least), so each `accessToken()` must get a new one: 60 s is never 60 s more.
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { type Auth, type CreateAuthOptions, createAuth, REFRESH_LOCK } from '../src/auth/index.ts'
+import { type Auth, type CreateAuthOptions, createAuth } from '../src/auth/index.ts'
 import { type Connection, connect, FerrobaseError } from '../src/index.ts'
 import { type AuthServer, memoryStorage, PASSWORD, recordingFetch, startAuthServer } from './auth-server.ts'
 import { untilEvent } from './helpers.ts'
@@ -283,8 +283,8 @@ describe('a refresh that loses an answer (G114)', () => {
     })
 
     // A browser applies `Set-Cookie` of each answer that it gets, so a late R3 of the session before could write over the
-    // cookie of the new sign-in. The requests that change the cookie wait for that R3.
-    it('web: a sign-out and a sign-in wait for the R3 of another tab, and the jar keeps the new cookie', async () => {
+    // cookie of the new sign-in. A sign-in aborts that R3 (G175): the browser drops the answer of an aborted request.
+    it('web: a sign-in aborts the R3 of another tab, and the jar keeps the new cookie', async () => {
         vi.stubGlobal('document', {})
         const proxy = newProxy({ browser: server.url })
         const { auth: oldTab, plainStorage } = await client({}, proxy)
@@ -294,31 +294,22 @@ describe('a refresh that loses an answer (G114)', () => {
         const late = proxy.delayNext(REFRESH)
         const call = outcomeOf(oldTab.accessToken())
         await late.held
-        const request = navigator.locks.request.bind(navigator.locks)
-        let asked = 0
-        let bothWait = () => {}
-        const waiting = new Promise<void>((resolve) => {
-            bothWait = resolve
-        })
-        vi.spyOn(navigator.locks, 'request').mockImplementation(((name: string, work: LockGrantedCallback<unknown>) => {
-            if (name === REFRESH_LOCK) asked += 1
-            if (asked === 2) bothWait()
-            return request(name, work)
-        }) as LockManager['request'])
-        const left = await tab.signOut()
-        const entering = tab.signIn('alice@example.test', PASSWORD)
-        // Without the lock the sign-in ends here, while the R3 has no answer.
-        await Promise.race([waiting, entering])
+        const entered = await tab.signIn('alice@example.test', PASSWORD)
+        if (!('session' in entered)) throw new Error('the sign-in gave a pending step')
+        const error = await call
+        expect(error).toBeInstanceOf(TypeError)
+        expect(error).not.toBeInstanceOf(FerrobaseError)
+        expect(proxy.r3.at(-1)?.status).toBe('lost')
+        const cookie = proxy.cookie()
         late.release()
-        await entering
-        await call
-        expect(await left.server).toEqual({ serverEnded: true, error: null })
+        expect(proxy.cookie()).toBe(cookie)
         const response = await realFetch(`${server.url}${REFRESH}`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json', origin: server.url, cookie: proxy.cookie() ?? '' },
+            headers: { 'content-type': 'application/json', origin: server.url, cookie: cookie ?? '' },
             body: '{}',
         })
         expect(response.status).toBe(200)
+        expect(((await response.json()) as { session: { id: string } }).session.id).toBe(entered.session.session.id)
     })
 
     it('stays signed in after four cycles with no network, and the next call works', async () => {

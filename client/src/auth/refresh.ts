@@ -1,21 +1,34 @@
 // One refresh at a time (1c spec section 25): in a process, the callers share the one that runs; on web, a refresh
 // runs under the lock `ferrobase-refresh` of `navigator.locks` where the browser has it (fact B15), so that two tabs do
 // not rotate the same cookie at once. The grace time of the server covers a browser with no locks. On web, the requests
-// of a sign-in and of a sign-out run under the same lock (`underCookieLock`), as they change the cookie.
+// of a sign-in and of a sign-out run under the same lock (`cookieLock`), as they change the cookie.
+
+import { FerrobaseError } from '../protocol.ts'
 
 /** The name of the Web Lock of a refresh. */
 export const REFRESH_LOCK = 'ferrobase-refresh'
 
-/** Runs `work` under the Web Lock `name` (the refresh lock by default) when `navigator.locks` exists, else at once. */
-export async function underRefreshLock<T>(work: () => Promise<T>, name: string = REFRESH_LOCK): Promise<T> {
-    const locks = (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks
+/**
+ * The name of the BroadcastChannel on which a sign-in asks each other `Auth` of the origin to give way (G175). The
+ * message is `{ t: 'yield' }`. It carries no token and no user id.
+ */
+export const YIELD_CHANNEL = 'ferrobase-refresh-yield'
+
+const locksOf = () => (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks
+
+/** True on web: where a `document` exists, the refresh token is a cookie that each tab of the origin shares. */
+export const onWeb = () => (globalThis as { document?: unknown }).document !== undefined
+
+/** Runs `work` under the Web Lock `name` with `options` when `navigator.locks` exists, else at once. */
+async function underLock<T>(name: string, options: LockOptions, work: () => Promise<T>): Promise<T> {
+    const locks = locksOf()
     if (locks === undefined) {
         return work()
     }
     // The result goes through a list: the DOM libraries of TypeScript do not agree on the type of `request` for a
     // callback that gives a promise (`Promise<T>` in one, `Promise<Promise<T>>` in another).
     const results: T[] = []
-    await locks.request(name, async () => {
+    await locks.request(name, options, async () => {
         results.push(await work())
     })
     for (const value of results) {
@@ -24,13 +37,87 @@ export async function underRefreshLock<T>(work: () => Promise<T>, name: string =
     throw new Error('the refresh lock ended with no result')
 }
 
+/** Runs `work` under the Web Lock `name` (the refresh lock by default) when `navigator.locks` exists, else at once. */
+export function underRefreshLock<T>(work: () => Promise<T>, name: string = REFRESH_LOCK): Promise<T> {
+    return underLock(name, {}, work)
+}
+
+/** The requests that change the refresh cookie, and the sign-ins that take them over (G175). */
+export interface CookieLock {
+    /**
+     * A refresh or a sign-out request on web: under REFRESH_LOCK; gives way (its signal aborts) when a sign-in of this
+     * browser comes. Then it rejects with `gaveWay()`; a request that still waited for the lock sends nothing. Elsewhere:
+     * `work` at once, with a signal that never aborts (the refresh keeps `underRefreshLock`).
+     */
+    yielding<T>(work: (signal: AbortSignal) => Promise<T>, gaveWay: () => Error): Promise<T>
+    /** Aborts each yielding request of this Auth (held or queued). */
+    giveWay(): void
+    /**
+     * A request of a sign-in. On web it aborts each yielding request of this Auth, asks each other Auth of the origin to
+     * give way, and runs `work` under REFRESH_LOCK. Elsewhere `work` runs at once.
+     */
+    signIn<T>(work: () => Promise<T>): Promise<T>
+}
+
+const isYield = (data: unknown) => typeof data === 'object' && data !== null && (data as { t?: unknown }).t === 'yield'
+
 /**
- * {@link underRefreshLock} for a request of a sign-in or of a sign-out, on web only (where a `document` exists): there
- * the refresh token is a cookie that the answer of an R3 in flight, of this tab or another, can write over. Elsewhere
- * the token is in the client's own store, so `work` runs at once.
+ * The cookie lock of one `Auth`. On web it opens one BroadcastChannel of {@link YIELD_CHANNEL} for the life of the page
+ * (as the `storage` listener: `Auth` has no dispose), when the platform has `BroadcastChannel`.
+ */
+export function cookieLock(): CookieLock {
+    // The controllers of the yielding requests in flight of this Auth. Each request removes its own at its end.
+    const yielders = new Set<AbortController>()
+    const giveWay = () => {
+        for (const controller of [...yielders]) controller.abort()
+    }
+    const channel = onWeb() && typeof BroadcastChannel === 'function' ? new BroadcastChannel(YIELD_CHANNEL) : null
+    if (channel !== null) {
+        channel.onmessage = (event: MessageEvent) => {
+            if (isYield(event.data)) giveWay()
+        }
+        // Node: the channel must not keep the process alive. A browser has no `unref`.
+        ;(channel as { unref?: () => void }).unref?.()
+    }
+    return {
+        giveWay,
+        async yielding(work, gaveWay) {
+            const controller = new AbortController()
+            if (!onWeb()) return work(controller.signal)
+            yielders.add(controller)
+            try {
+                // The lock request gets no `signal`: Node's lock manager calls `throwIfAborted` on it, which an
+                // AbortSignal of React Native's polyfill does not have. A request that gave way while it waited leaves
+                // the queue at its grant instead, and sends nothing.
+                return await underLock(REFRESH_LOCK, {}, async () => {
+                    if (controller.signal.aborted) throw gaveWay()
+                    return work(controller.signal)
+                })
+            } catch (error) {
+                // The abort of the request on the network. An error answer of the server (a FerrobaseError) that came
+                // before the abort stays as it is.
+                if (controller.signal.aborted && !(error instanceof FerrobaseError)) throw gaveWay()
+                throw error
+            } finally {
+                yielders.delete(controller)
+            }
+        },
+        async signIn(work) {
+            if (!onWeb()) return work()
+            giveWay()
+            channel?.postMessage({ t: 'yield' })
+            return underRefreshLock(work)
+        },
+    }
+}
+
+/**
+ * {@link underRefreshLock} for a request of a sign-in, on web only (where a `document` exists): there the refresh token
+ * is a cookie that the answer of an R3 in flight, of this tab or another, can write over. Elsewhere the token is in the
+ * client's own store, so `work` runs at once.
  */
 export function underCookieLock<T>(work: () => Promise<T>): Promise<T> {
-    return (globalThis as { document?: unknown }).document === undefined ? work() : underRefreshLock(work)
+    return onWeb() ? underRefreshLock(work) : work()
 }
 
 /** A function whose calls share the run in flight: a call while one runs gets its result; a call after it starts a new one. */
