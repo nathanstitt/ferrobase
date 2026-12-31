@@ -302,9 +302,7 @@ fn operator_row(manifest: &CompiledManifest, source: String, old: Option<&Packag
 fn files_gone(row: &PackageRow, rust: &RustPackages, data: &Path) -> bool {
     match row.kind.as_str() {
         "rust" => rust.find(&row.name).is_none(),
-        _ if npm::npm_of(row).is_some() => {
-            !data.join("packages").join("sources").join(&row.name).join(&row.version).join("manifest.ts").is_file()
-        }
+        _ if npm::uses_lock(row) => !data.join("packages").join("sources").join(&row.name).join(&row.version).join("manifest.ts").is_file(),
         _ => stored_dir(row).is_none_or(|dir| !dir.join("manifest.ts").is_file()),
     }
 }
@@ -316,9 +314,9 @@ async fn asked(app_dir: &Path, data: &Path, request: &OpRequest, rows: &[Package
         let installed = |name: &str| rows.iter().find(|row| row.name == name);
         match (request.kind, spec) {
             // The npm plan gives the changes of an npm install, and of an upgrade or a downgrade of an npm package.
-            (_, Spec::Npm(_)) => {}
+            (_, Spec::Npm(_) | Spec::Git(_)) => {}
             (OpKind::Upgrade | OpKind::Downgrade, Spec::Name(name) | Spec::NameAt(name, _))
-                if installed(name).is_some_and(|row| npm::npm_of(row).is_some()) => {}
+                if installed(name).is_some_and(npm::uses_lock) => {}
             (OpKind::Uninstall, Spec::Name(name)) => {
                 let package = PackageName::parse(name).map_err(|error| OpRefused::new("invalid_spec", error.to_string()))?;
                 if let Some(row) = installed(name)
@@ -365,7 +363,7 @@ async fn asked(app_dir: &Path, data: &Path, request: &OpRequest, rows: &[Package
             }
             (kind, spec) => {
                 let (path, version) = match spec {
-                    Spec::Npm(_) => continue,
+                    Spec::Npm(_) | Spec::Git(_) => continue,
                     Spec::Local(path) => (path.clone(), None),
                     Spec::Name(name) | Spec::NameAt(name, _) => {
                         let row =

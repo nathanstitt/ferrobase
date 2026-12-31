@@ -436,7 +436,7 @@ async fn a_dry_run_plans_and_leaves_nothing() {
     assert!(integrity.starts_with("sha512-"), "{value}");
     assert_eq!(
         npm["packages"],
-        json!([{"package": "crm", "npm": "@acme/crm", "version": "1.1.0", "integrity": integrity, "range": "^1", "reason": "asked"}]),
+        json!([{"package": "crm", "npm": "@acme/crm", "version": "1.1.0", "integrity": integrity, "range": "^1", "reason": "asked", "git": null}]),
         "{value}"
     );
     assert_eq!(npm["added"], json!([["@acme/crm", "1.1.0"], ["debug", "4.0.0"], ["ms", "2.1.0"], ["nanoid", "5.0.0"]]), "{value}");

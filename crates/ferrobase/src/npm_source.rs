@@ -14,7 +14,7 @@ use std::{
 
 use anyhow::Context;
 use ferrobase_config::{Layers, Registry as SettingsRegistry};
-use ferrobase_data::{GitIdentity, PackageName, PackageRow, package_lock::LockRow};
+use ferrobase_data::{GitIdentity, PackageName, package_lock::LockRow};
 use ferrobase_packages::{
     manifest::{CompiledManifest, ManifestError},
     npm::{
@@ -52,12 +52,18 @@ pub struct NpmPlan {
     pub json: serde_json::Value,
     /// The warnings of the solve and of the resolve.
     pub warnings: Vec<String>,
+    /// The source JSON of each package from git of `chosen`, by package name (section 8).
+    pub git_sources: BTreeMap<String, serde_json::Value>,
 }
 
 impl NpmPlan {
-    /// The JSON text of the `source` column of the row of `package` (ruling 21): `{"npm", "integrity", "range"}`.
+    /// The JSON text of the `source` column of the row of `package` (ruling 21): `{"npm", "integrity", "range"}`, or for a
+    /// package from git `{"git", "ref", "path", "sha", "integrity"}`.
     #[must_use]
     pub fn source_json(&self, package: &str) -> Option<String> {
+        if let Some(git) = self.git_sources.get(package) {
+            return Some(git.to_string());
+        }
         let found = self.json["packages"].as_array()?.iter().find(|entry| entry["package"] == package)?;
         Some(serde_json::json!({ "npm": found["npm"], "integrity": found["integrity"], "range": found["range"] }).to_string())
     }
@@ -546,13 +552,6 @@ fn coded(error: &anyhow::Error, code: &str) -> anyhow::Error {
 /// lock row (`None` for a package from the registry).
 type NpmOperator = (PackageName, NpmName, NpmVersion, Option<GitIdentity>);
 
-/// True when `row` is an operator package from git: its source JSON has a `git` text.
-fn is_operator_git(row: &PackageRow) -> bool {
-    row.origin == crate::app::Origin::Operator.as_str()
-        && ferrobase_json::from_str::<serde_json::Value>(&row.source)
-            .is_ok_and(|source| source.get("git").is_some_and(serde_json::Value::is_string))
-}
-
 /// The rows of `_package_lock` and the operator rows of `_packages` from npm and from git, on a read-only open. The npm
 /// name of an operator package from git is the name of its root lock row (RL6). Blocks.
 fn installed_npm(data: &Path) -> anyhow::Result<(Vec<LockRow>, Vec<NpmOperator>)> {
@@ -569,7 +568,7 @@ fn installed_npm(data: &Path) -> anyhow::Result<(Vec<LockRow>, Vec<NpmOperator>)
         };
         operator.push((package, npm, version, None));
     }
-    for row in rows.iter().filter(|row| is_operator_git(row)) {
+    for row in rows.iter().filter(|row| crate::operation::npm::is_operator_git(row)) {
         let root = lock.iter().find(|lock_row| lock_row.package.as_deref() == Some(row.name.as_str()) && lock_row.git.is_some());
         let Some(root) = root.filter(|root| root.version == row.version) else {
             anyhow::bail!(

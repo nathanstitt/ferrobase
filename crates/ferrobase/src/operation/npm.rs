@@ -5,12 +5,17 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use ferrobase_data::{PackageName, PackageRow, package_lock::LockRow};
 use ferrobase_packages::{
     manifest::CompiledManifest,
-    npm::{DepsInput, DepsRoot, Integrity, Modules, NpmName, NpmRange, NpmVersion, Platform, Request, RowIntegrity, Store, resolve_deps},
+    npm::{
+        DepsInput, DepsRoot, Integrity, Modules, NpmName, NpmRange, NpmVersion, Platform, Request, Resolved, RowIntegrity, Store,
+        git::{GitSpec, GitTree, SubPath, Trust, git_trust},
+        resolve_deps, row_id,
+    },
     plan::PlanRefusal,
     rust_package::RustPackages,
     solve::{Asked, AvailableRust, Chosen, ChosenReason, Fixed, Solution, SolveInput, solve},
@@ -41,12 +46,67 @@ pub(crate) fn is_operator_npm(row: &PackageRow) -> bool {
     row.origin == Origin::Operator.as_str() && npm_of(row).is_some()
 }
 
+/// The source of an installed package from git, as `_packages.source` stores it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GitSource {
+    /// The spec with no committish.
+    pub spec: String,
+    /// The committish that the install asked (`ref`), or `None` for the default branch.
+    pub committish: Option<String>,
+    /// The subdirectory of `path:`, or `None` for the root of the repo.
+    pub path: Option<String>,
+    /// The commit.
+    pub sha: String,
+    /// The tree value.
+    pub integrity: String,
+}
+
+/// The source of an installed row that comes from git, or `None` for another source.
+pub(crate) fn git_of(row: &PackageRow) -> Option<GitSource> {
+    let source: Value = ferrobase_json::from_str(&row.source).ok()?;
+    let text = |key: &str| source.get(key).and_then(Value::as_str).map(str::to_string);
+    Some(GitSource { spec: text("git")?, committish: text("ref"), path: text("path"), sha: text("sha")?, integrity: text("integrity")? })
+}
+
+/// The source JSON of a package from git (section 8): the spec with no committish, the asked committish, the subdirectory,
+/// the commit and the tree value. It holds no `resolved` text and no token.
+pub(crate) fn git_source_json(tree: &GitTree) -> Value {
+    json!({
+        "git": tree.spec.without_committish(),
+        "ref": tree.spec.committish.text(),
+        "path": tree.spec.committish.path.as_ref().map(SubPath::as_text),
+        "sha": tree.identity.sha(),
+        "integrity": tree.integrity.to_text(),
+    })
+}
+
+/// True when the row is an operator package from git.
+pub(crate) fn is_operator_git(row: &PackageRow) -> bool {
+    row.origin == Origin::Operator.as_str() && git_of(row).is_some()
+}
+
+/// True when the row has lock rows: a package from npm or from git.
+pub(crate) fn uses_lock(row: &PackageRow) -> bool {
+    npm_of(row).is_some() || git_of(row).is_some()
+}
+
+/// The npm name of an installed row: the `npm` of its source, or for a package from git the name of its git root lock row
+/// in `locked` (RL6).
+fn npm_name_of(row: &PackageRow, locked: &[LockRow]) -> Option<String> {
+    if let Some(npm) = npm_of(row) {
+        return Some(npm);
+    }
+    git_of(row)?;
+    let root = locked.iter().find(|lock| lock.package.as_deref() == Some(row.name.as_str()) && lock.git.is_some())?;
+    Some(root.name.clone())
+}
+
 /// True when the request needs the registry, the store or the lock: an npm spec, or an upgrade, a downgrade or an uninstall
 /// of an installed package that comes from npm.
 pub(crate) fn involves_npm(request: &OpRequest, rows: &[PackageRow]) -> bool {
     request.specs.iter().any(|spec| match spec {
-        Spec::Npm(_) => true,
-        Spec::Name(name) | Spec::NameAt(name, _) => rows.iter().any(|row| row.name == *name && npm_of(row).is_some()),
+        Spec::Npm(_) | Spec::Git(_) => true,
+        Spec::Name(name) | Spec::NameAt(name, _) => rows.iter().any(|row| row.name == *name && uses_lock(row)),
         Spec::Local(_) => false,
     })
 }
@@ -69,6 +129,8 @@ struct Work {
     /// The package names that the operation changes or removes.
     named: BTreeSet<String>,
     removed: Vec<PackageName>,
+    /// The tree of each git spec of the command, by its npm name.
+    git_trees: BTreeMap<String, Arc<GitTree>>,
 }
 
 /// The refusal of a downgrade that does not name an exact version.
@@ -89,32 +151,54 @@ fn exact_request(text: &str) -> Result<Request, PlanRefusal> {
     Ok(Request::Range(range))
 }
 
-fn classify(request: &OpRequest, installed: &[PackageRow]) -> Result<Work, PlanRefusal> {
-    let mut work = Work { asked: Vec::new(), kept_ranges: BTreeMap::new(), named: BTreeSet::new(), removed: Vec::new() };
+/// `package_installed` when a row of `installed` has the npm name `npm` (from npm, or from git by its lock root row),
+/// naming the way to change it.
+fn refuse_installed(npm: &NpmName, installed: &[PackageRow], locked: &[LockRow]) -> Result<(), PlanRefusal> {
+    let Some(row) = installed.iter().find(|row| npm_name_of(row, locked).as_deref() == Some(npm.as_str())) else { return Ok(()) };
+    let change = if row.origin == Origin::App.as_str() {
+        "it comes from the app: change it in the package.json of the app (its dependencies and `ferrobase.packages`), then deploy"
+    } else {
+        "upgrade or downgrade it"
+    };
+    Err(refusal("package_installed", format!("{} is installed as the package {}; {change}", npm.as_str(), row.name)))
+}
+
+/// The loader of the tree of a git spec of the command.
+type LoadGit<'a> = dyn FnMut(&GitSpec) -> Result<Arc<GitTree>, PlanRefusal> + 'a;
+
+/// What the request asks of npm. A git spec of the command is fetched with `load_git` (C2: trusted) and asks the one
+/// version of its tree.
+fn classify(request: &OpRequest, installed: &[PackageRow], locked: &[LockRow], load_git: &mut LoadGit<'_>) -> Result<Work, PlanRefusal> {
+    let mut work =
+        Work { asked: Vec::new(), kept_ranges: BTreeMap::new(), named: BTreeSet::new(), removed: Vec::new(), git_trees: BTreeMap::new() };
     let keep_range = request.keep_range;
     for spec in &request.specs {
         match (request.kind, spec) {
             (_, Spec::Npm(install)) => {
-                if let Some(row) = installed.iter().find(|row| npm_of(row).as_deref() == Some(install.name.as_str())) {
-                    let change = if row.origin == Origin::App.as_str() {
-                        "it comes from the app: change it in the package.json of the app (its dependencies and `ferrobase.packages`), then deploy"
-                    } else {
-                        "upgrade or downgrade it"
-                    };
-                    return Err(refusal(
-                        "package_installed",
-                        format!("{} is installed as the package {}; {change}", install.name.as_str(), row.name),
-                    ));
-                }
+                refuse_installed(&install.name, installed, locked)?;
                 work.asked.push(Asked { npm: install.name.clone(), request: install.request.clone(), package: None });
             }
+            (_, Spec::Git(git)) => {
+                let tree = load_git(git)?;
+                refuse_installed(&tree.name, installed, locked)?;
+                let version = tree.meta.version.as_str();
+                let range = NpmRange::parse(&format!("={version}")).map_err(|error| refusal(error.code, error.message))?;
+                work.asked.push(Asked { npm: tree.name.clone(), request: Request::Range(range), package: None });
+                work.git_trees.insert(tree.name.as_str().to_string(), tree);
+            }
             (OpKind::Uninstall, Spec::Name(name)) => {
-                if installed.iter().any(|row| row.name == *name && npm_of(row).is_some()) {
+                if installed.iter().any(|row| row.name == *name && uses_lock(row)) {
                     work.removed.push(PackageName::parse(name).map_err(|error| refusal("invalid_spec", error.to_string()))?);
                     work.named.insert(name.clone());
                 }
             }
             (OpKind::Upgrade | OpKind::Downgrade, Spec::Name(name) | Spec::NameAt(name, _)) => {
+                if installed.iter().any(|row| row.name == *name && npm_of(row).is_none() && git_of(row).is_some()) {
+                    return Err(refusal(
+                        "package_source_later",
+                        format!("{name} comes from git, and this version cannot upgrade or downgrade a package from git"),
+                    ));
+                }
                 let Some((row, npm)) = installed.iter().find(|row| row.name == *name).and_then(|row| Some((row, npm_of(row)?))) else {
                     continue;
                 };
@@ -178,8 +262,10 @@ fn keys_json(rows: &BTreeSet<(String, String, String)>) -> Value {
     )
 }
 
-/// The npm part of the plan JSON (ruling 22).
-fn plan_json(solution: &Solution, work: &Work, rows: &[LockRow], locked: &[LockRow], warnings: &[String]) -> Value {
+/// The npm part of the plan JSON (ruling 22). A package from git has `git: {spec, sha}` (the spec with no committish), and
+/// `gitFetches` lists each git row that the resolve fetched (RL9). No entry has a `resolved` text.
+fn plan_json(solution: &Solution, work: &Work, resolved: &Resolved, locked: &[LockRow], warnings: &[String]) -> Value {
+    let rows = &resolved.rows;
     let mut chosen: Vec<&Chosen> = solution.chosen.iter().collect();
     chosen.sort_by(|a, b| a.package.cmp(&b.package));
     let packages: Vec<Value> = chosen
@@ -191,6 +277,10 @@ fn plan_json(solution: &Solution, work: &Work, rows: &[LockRow], locked: &[LockR
                 Some(asked) => work.kept_ranges.get(&each.npm).cloned().unwrap_or_else(|| stored_range(&asked.request, version)),
                 None => peer_range(version),
             };
+            let git = work
+                .git_trees
+                .get(each.npm.as_str())
+                .map(|tree| json!({ "spec": tree.spec.without_committish(), "sha": tree.identity.sha() }));
             json!({
                 "package": each.package.as_str(),
                 "npm": each.npm.as_str(),
@@ -198,8 +288,14 @@ fn plan_json(solution: &Solution, work: &Work, rows: &[LockRow], locked: &[LockR
                 "integrity": integrity,
                 "range": range,
                 "reason": reason_text(&each.reason),
+                "git": git,
             })
         })
+        .collect();
+    let git_fetches: Vec<Value> = resolved
+        .git_fetches
+        .iter()
+        .map(|(name, repo, sha, token)| json!({ "name": name, "repo": repo, "sha": sha, "token": token }))
         .collect();
     let new: BTreeSet<(String, String, String)> = rows.iter().map(key_of).collect();
     let old: BTreeSet<(String, String, String)> = locked.iter().map(key_of).collect();
@@ -207,6 +303,7 @@ fn plan_json(solution: &Solution, work: &Work, rows: &[LockRow], locked: &[LockR
         "packages": packages,
         "added": keys_json(&new.difference(&old).cloned().collect()),
         "removed": keys_json(&old.difference(&new).cloned().collect()),
+        "gitFetches": git_fetches,
         "warnings": warnings,
     })
 }
@@ -259,9 +356,16 @@ fn plan_blocking(
     rust: &RustPackages,
     other: &OtherChanges,
 ) -> Result<Option<NpmPlan>, PlanRefusal> {
-    let work = classify(request, installed)?;
+    let locked = read_lock(source.data()).map_err(|error| refusal("storage", format!("{error:#}")))?;
+    // C2: a spec of the operator is trusted. The tree value is the first fetch's (C5); the apply checks the same value.
+    let mut load_git =
+        |spec: &GitSpec| source.git_tree(spec, Trust::Trusted).map_err(|error| PlanRefusal { code: error.code, details: vec![error.text] });
+    let work = classify(request, installed, &locked, &mut load_git)?;
     if work.asked.is_empty() && work.removed.is_empty() {
         return Ok(None);
+    }
+    for tree in work.git_trees.values() {
+        source.add_git_root(tree.clone());
     }
     let binary = PackageVersion::parse(env!("CARGO_PKG_VERSION")).map_err(|error| refusal("plan_internal_error", error.to_string()))?;
     // The rows that the command changes by another source give way to their new manifests (or go, for an uninstall).
@@ -287,7 +391,13 @@ fn plan_blocking(
     };
 
     let mut roots = Vec::with_capacity(solution.chosen.len());
+    let mut git_sources = BTreeMap::new();
     for each in &solution.chosen {
+        if let Some(tree) = work.git_trees.get(each.npm.as_str()) {
+            git_sources.insert(each.package.as_str().to_string(), git_source_json(tree));
+            roots.push(DepsRoot { package: each.package.clone(), npm: each.npm.clone(), meta: tree.meta.clone(), git: Some(tree.clone()) });
+            continue;
+        }
         let packument = source.read_packument(&each.npm).map_err(|error| refusal(error.code, error.message))?;
         let meta = packument
             .versions
@@ -297,18 +407,17 @@ fn plan_blocking(
     }
     let kept: Vec<PackageName> = staying
         .iter()
-        .filter(|row| is_operator_npm(row))
+        .filter(|row| is_operator_npm(row) || is_operator_git(row))
         .map(|row| PackageName::parse(&row.name).map_err(|error| refusal("plan_internal_error", error.to_string())))
         .collect::<Result<_, _>>()?;
     let mut package_npm_names: BTreeSet<NpmName> =
-        staying.iter().filter_map(|row| npm_of(row)).filter_map(|text| NpmName::parse(&text).ok()).collect();
+        staying.iter().filter_map(|row| npm_name_of(row, &locked)).filter_map(|text| NpmName::parse(&text).ok()).collect();
     package_npm_names.extend(solution.chosen.iter().map(|each| each.npm.clone()));
     let manifests = staying.iter().map(|row| stored_manifest(row)).collect::<Result<Vec<_>, _>>()?;
     for manifest in manifests.iter().chain(&other.manifests).chain(solution.chosen.iter().map(|each| &each.manifest)) {
         package_npm_names.extend(manifest.peer_sources.values().filter_map(|text| NpmName::parse(text).ok()));
     }
     let pins = crate::app::npm_pins(source.app()).map_err(|error| refusal("plan_internal_error", format!("{error:#}")))?;
-    let locked = read_lock(source.data()).map_err(|error| refusal("storage", format!("{error:#}")))?;
     let platform = Platform::current();
     let input =
         DepsInput { roots: &roots, pins: &pins, locked: &locked, kept: &kept, package_npm_names: &package_npm_names, platform: &platform };
@@ -317,8 +426,8 @@ fn plan_blocking(
     let mut warnings = solution.warnings.clone();
     warnings.extend(resolved.warnings.iter().cloned());
     warnings.sort();
-    let json = plan_json(&solution, &work, &resolved.rows, &locked, &warnings);
-    Ok(Some(NpmPlan { chosen: solution.chosen, rust: solution.rust, rows: resolved.rows, locked, json, warnings }))
+    let json = plan_json(&solution, &work, &resolved, &locked, &warnings);
+    Ok(Some(NpmPlan { chosen: solution.chosen, rust: solution.rust, rows: resolved.rows, locked, json, warnings, git_sources }))
 }
 
 /// The npm part of the plan of `request`: `None` when the request has no npm work. Reads the registry and puts the tarball
@@ -408,7 +517,16 @@ fn link_roots(modules: &Modules, plan: &NpmPlan) -> anyhow::Result<Vec<(PackageN
 pub(crate) async fn fetch_npm(source: &NpmSource, plan: &NpmPlan) -> Result<(), OpRefused> {
     let (source, rows) = (source.clone(), plan.rows.clone());
     let fetch = move || -> Result<(), OpRefused> {
+        // RL11: the trust of a git row is the trust that the plan gave it, a function of the lock graph.
+        let trusted = git_trust(&rows);
         for row in &rows {
+            if row.git.is_some() {
+                let trust = if trusted.contains(&row_id(row)) { Trust::Trusted } else { Trust::Untrusted };
+                source
+                    .put_git_row(row, trust)
+                    .map_err(|error| OpRefused::new(error.code, format!("{}@{}: {}", row.name, row.version, error.text)))?;
+                continue;
+            }
             let name = NpmName::parse(&row.name).map_err(|error| OpRefused::new(error.code, error.message))?;
             let integrity = Integrity::parse(&row.integrity).map_err(|error| OpRefused::new(error.code, error.message))?;
             source
@@ -454,7 +572,11 @@ pub(crate) fn trim_npm(data: &Path, app: &Path) -> anyhow::Result<()> {
     let lock =
         if super::record::has_table(&conn, "_package_lock")? { ferrobase_data::package_lock::lock_rows_on(&conn)? } else { Vec::new() };
     let keep_sources: Vec<(String, String)> = if super::record::has_table(&conn, "_packages")? {
-        ferrobase_data::packages::rows_on(&conn)?.into_iter().filter(is_operator_npm).map(|row| (row.name, row.version)).collect()
+        ferrobase_data::packages::rows_on(&conn)?
+            .into_iter()
+            .filter(|row| row.origin == Origin::Operator.as_str() && uses_lock(row))
+            .map(|row| (row.name, row.version))
+            .collect()
     } else {
         Vec::new()
     };
@@ -591,6 +713,7 @@ mod tests {
             locked: Vec::new(),
             json: Value::Null,
             warnings: Vec::new(),
+            git_sources: BTreeMap::new(),
         };
         scratch_npm(&source, &plan).unwrap();
         assert_eq!(std::fs::metadata(&top).unwrap().ino(), top_ino, "the live entry was replaced");
@@ -626,6 +749,7 @@ mod tests {
             locked: Vec::new(),
             json: Value::Null,
             warnings: Vec::new(),
+            git_sources: BTreeMap::new(),
         };
         let error = scratch_npm(&source, &plan).unwrap_err();
         assert!(format!("{error:#}").contains("no lock row for crm-lib@1.0.0"), "{error:#}");
@@ -664,13 +788,18 @@ mod tests {
         }
     }
 
+    /// [`classify`] of a request with no git spec and an empty lock.
+    fn classify_npm(request: &OpRequest, installed: &[PackageRow]) -> Result<Work, PlanRefusal> {
+        classify(request, installed, &[], &mut |_| Err(refusal("git_fetch_failed", "this test reads no git spec")))
+    }
+
     /// With `keep_range`, a row with no stored range refuses: the text `=<version>` of the request would take its place,
     /// and would pin the package.
     #[test]
     fn keep_range_with_no_stored_range_is_refused() {
         let spec = Spec::parse(OpKind::Upgrade, "crm@=1.1.0").unwrap();
         let request = OpRequest { kind: OpKind::Upgrade, specs: vec![spec], keep_range: true, ..install_of("@acme/crm") };
-        let refused = classify(&request, &[installed_row(Origin::Operator)]).map(|work| work.kept_ranges);
+        let refused = classify_npm(&request, &[installed_row(Origin::Operator)]).map(|work| work.kept_ranges);
         assert_eq!(refused.map_err(|error| error.code), Err("npm_range_missing"));
     }
 
@@ -678,10 +807,10 @@ mod tests {
     /// app changes with `ferrobase.packages` of its `package.json` (an upgrade of it is `package_origin_app`).
     #[test]
     fn package_installed_names_the_way_to_change_the_package() {
-        let Err(operator) = classify(&install_of("@acme/crm"), &[installed_row(Origin::Operator)]) else { panic!("refused") };
+        let Err(operator) = classify_npm(&install_of("@acme/crm"), &[installed_row(Origin::Operator)]) else { panic!("refused") };
         assert_eq!(operator.code, "package_installed");
         assert!(operator.details[0].contains("upgrade or downgrade it"), "{:?}", operator.details);
-        let Err(app) = classify(&install_of("@acme/crm"), &[installed_row(Origin::App)]) else { panic!("refused") };
+        let Err(app) = classify_npm(&install_of("@acme/crm"), &[installed_row(Origin::App)]) else { panic!("refused") };
         assert_eq!(app.code, "package_installed");
         let text = &app.details[0];
         assert!(text.contains("ferrobase.packages") && text.contains("package.json"), "{text}");
