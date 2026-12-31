@@ -132,6 +132,7 @@ function recordingConnection() {
         status: () => 'open',
         close: () => {},
         signOut: () => Promise.resolve(),
+        reconnectNow: () => {},
     }
     return { connection, handlers }
 }

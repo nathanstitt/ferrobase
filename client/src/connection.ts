@@ -64,6 +64,7 @@ import { type ChannelHandle, type ChannelHandlers, createChannels } from './chan
 import { createWatches, type WatchHandlers } from './watch.ts'
 import type { Auth } from './auth/index.ts'
 import { type AuthLink, authLinkOf, type TokenReason } from './auth/link.ts'
+import { onPageBack } from './page-events.ts'
 import { sessionOfToken } from './auth/token-claims.ts'
 
 /**
@@ -331,6 +332,13 @@ export interface Connection<R extends UnknownRpc = UnknownRpc> {
      * A failed delete rejects with `queue_storage` (also reported), and a later call tries it again.
      */
     signOut(): Promise<void>
+    /**
+     * Ends the wait of the back-off and connects now, with the reason `now` for the token (an `Auth` then ends its
+     * refresh wait too). No effect while the socket is open or connecting, after `close()`, or after 4005 (stale).
+     * Within {@link RECONNECT_NOW_GAP_MS} of the start of the last attempt it connects at the end of that time. The
+     * attempt count stays.
+     */
+    reconnectNow(): void
     /** The offline write queue; absent when `connect` got no `queue`. */
     readonly queue?: WriteQueue
     /**
@@ -353,8 +361,9 @@ export interface Connection<R extends UnknownRpc = UnknownRpc> {
 }
 
 /**
- * A token source for a script (1c spec section 25): the connection calls it before each `hello`, with `connect`, or
- * with `refused` after the server refused the last token (close 4002). An API token is `() => token`: a token given at
+ * A token source for a script (1c spec section 25): the connection calls it before each `hello`, with `connect`,
+ * with `refused` after the server refused the last token (close 4002), or with `now` for an attempt that
+ * `reconnectNow` started. An API token is `() => token`: a token given at
  * once (not a promise) opens the socket at once. Null means "signed out": a function source has no way to report a
  * change, so the connection then stops (`signed_out`).
  */
@@ -615,6 +624,9 @@ function reconnectDelaysOf(given: readonly number[] | undefined): readonly numbe
 /** The jitter of each back-off: a wait is its value in {@link RECONNECT_DELAYS_MS}, times 0.8 to 1.2. */
 export const RECONNECT_JITTER = 0.2
 
+/** The shortest time from the start of the last attempt to connect to an attempt that `reconnectNow` starts. */
+export const RECONNECT_NOW_GAP_MS = 1_000
+
 /**
  * After a close 4004 (the role or the MFA state changed, 1c spec section 9.3) the client connects again after a random
  * wait of 0 to this many ms, so that the clients of a role change do not all connect at once.
@@ -731,6 +743,10 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     let stopped = false
     let attempt = 0
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+    // When `reconnectTimer` fires, and when the last attempt to connect started: `reconnectNow` keeps its gap by them.
+    let reconnectDue = 0
+    let attemptStartedAt = 0
+    let stopPageWatch: (() => void) | null = null
     const maxWriteWaitMs = options.maxWriteWaitMs ?? MAX_WRITE_WAIT_MS
     const pingAfterMs = options.pingAfterMs ?? PING_AFTER_MS
     const pongTimeoutMs = options.pongTimeoutMs ?? PONG_TIMEOUT_MS
@@ -2278,6 +2294,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     function open(reason: TokenReason = 'connect') {
         state = 'connecting'
         isReady = false
+        attemptStartedAt = now()
         tokenAttempt += 1
         const attempt = tokenAttempt
         const take = (token: string | null) => {
@@ -2646,12 +2663,37 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
             wait = Math.round(base * (1 - RECONNECT_JITTER + 2 * RECONNECT_JITTER * random()))
             attempt += 1
         }
+        armReconnect(wait, 'connect')
+    }
+
+    function armReconnect(wait: number, reason: TokenReason) {
+        reconnectDue = now() + wait
         reconnectTimer = setTimeout(() => {
             reconnectTimer = null
             if (!stopped) {
-                open()
+                open(reason)
             }
         }, wait)
+    }
+
+    // The attempt that the back-off waits for comes now, no sooner than RECONNECT_NOW_GAP_MS after the start of the last
+    // one, so a loop of calls makes no tight loop of sockets. It never comes later than the back-off had it. `attempt`
+    // stays. With no timer there is no wait to end: the socket is open or connecting, the connection waits for a
+    // sign-in, or it stopped.
+    function reconnectNow() {
+        if (stopped || reconnectTimer === null) {
+            return
+        }
+        clearTimeout(reconnectTimer)
+        reconnectTimer = null
+        const time = now()
+        const gapEnd = attemptStartedAt + RECONNECT_NOW_GAP_MS
+        // A clock that went back ends the gap: else the wait would last as long as the step of the clock.
+        if (time < attemptStartedAt || time >= gapEnd) {
+            open('now')
+        } else {
+            armReconnect(Math.max(0, Math.min(gapEnd, reconnectDue) - time), 'now')
+        }
     }
 
     // The session ended (close 4003, or a second 4002 in sequence): no reconnect. Each queued write with no answer
@@ -3078,6 +3120,8 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     // with the error, it is reported once, and the connection stays closed.
     function failPermanently(error: FerrobaseError) {
         permanentFailure = error
+        stopPageWatch?.()
+        stopPageWatch = null
         stopUserWatch?.()
         stopUserWatch = null
         stopKeepalive()
@@ -3351,6 +3395,9 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         })
     }
 
+    // Before the first attempt, which can stop the connection at once: a stop ends the watch.
+    stopPageWatch = onPageBack(entered(reconnectNow))
+
     if (userRead === null) {
         open()
     } else {
@@ -3614,6 +3661,8 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 .catch((error: unknown) => report(new FerrobaseError('queue_storage', `The offline queue could not close its storage: ${error instanceof Error ? error.message : String(error)}`)))
         }),
 
+        reconnectNow: entered(reconnectNow),
+
         signOut() {
             if (signingOut !== null) {
                 return signingOut
@@ -3661,6 +3710,8 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         stopWaiting = null
         stopSignOutHook?.()
         stopSignOutHook = null
+        stopPageWatch?.()
+        stopPageWatch = null
         stopUserWatch?.()
         stopUserWatch = null
         // A subscription or an aggregate that has no answer yet, and every key subscription, can never be answered

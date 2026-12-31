@@ -38,6 +38,7 @@ import { setAuthLink, type TokenReason } from './link.ts'
 import { type MfaHelpers, mfaHelpers } from './mfa.ts'
 import { type ProviderHelpers, providerHelpers } from './provider.ts'
 import { type PushHelpers, pushHelpers } from './push.ts'
+import { onPageBack } from '../page-events.ts'
 import { cookieLock, onWeb, shared, underRefreshLock } from './refresh.ts'
 import { type AuthState, createAuthStore } from './state.ts'
 import { deletedTagsKeyOf, inKeyOrder, type KeyOrder, keyOrdered, keysOf, localStorageOf, memoryStorage, signedOutKeyOf, STORAGE_TIMEOUT_MS, type TokenStorage } from './storage.ts'
@@ -729,14 +730,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
             if (!isNetworkFailure(error)) reportKept(error)
         })
     }
-    const page = globalThis as {
-        addEventListener?: (type: 'online', listener: () => void) => void
-        document?: { visibilityState?: string; addEventListener?: (type: 'visibilitychange', listener: () => void) => void }
-    }
-    page.addEventListener?.('online', cameBack)
-    page.document?.addEventListener?.('visibilitychange', () => {
-        if (page.document?.visibilityState === 'visible') cameBack()
-    })
+    onPageBack(cameBack)
 
     // The user that a refresh which starts now is for, or null when none is known. At a cold start the id comes from the
     // read of `lastUserId`, taken before a sign-out can clear the store.
@@ -866,6 +860,8 @@ export function createAuth(options: CreateAuthOptions): Auth {
     }
 
     function renewNow(): Promise<string | null> {
+        // A connection that waits to retry connects now; its token request waits for the same end.
+        attached?.reconnectNow()
         // With no user there is nothing to renew, and no wait to sit out.
         if (givesNoToken(store.fields.state)) return Promise.resolve(null)
         return endWait().then(accessToken)
@@ -1418,7 +1414,8 @@ export function createAuth(options: CreateAuthOptions): Auth {
             // is): when a sign-in ended while the refresh ran, the refresh gives null (it is of the session before), and
             // the token of the new session goes in its place.
             const began = generation
-            const renewed = reason === 'refused' ? refresh() : accessToken()
+            // `now` is `reconnectNow`: the app wants no wait, also not the one after failed refresh cycles.
+            const renewed = reason === 'refused' ? refresh() : reason === 'now' ? endWait().then(accessToken) : accessToken()
             return renewed.then((token) => {
                 if (began === generation) return token
                 return givesNoToken(store.fields.state) ? null : liveToken()

@@ -196,6 +196,16 @@ stop()
 
 This client speaks protocol 9. A server of protocol 8 refuses it, and a server of protocol 9 refuses a client of protocol 8.
 
+## Connect now: `reconnectNow`
+
+After a close or a failed attempt, the connection waits before the next one (`RECONNECT_DELAYS_MS`: 250 ms up to 10 s, each ±20 %). `connection.reconnectNow()` ends that wait and connects now. Call it from a "Try again" button.
+
+- One call ends both waits: the reconnect wait, and the refresh wait of an `Auth` (see "Renew now" above). `connection.reconnectNow()` does it through its token request, and `auth.renewNow()` calls `reconnectNow()` of the attached connection. A token function gets the reason `now`.
+- It does nothing while the socket is open or connecting, after `close()` or `signOut()`, after a close 4005 (`stale`), and after each other stop for good.
+- Within `RECONNECT_NOW_GAP_MS` (1 s) of the start of the last attempt, it connects at the end of that time, or at the time of the back-off when that is sooner. So a loop of calls makes at most one attempt in each second.
+- The count of failed attempts stays: when this one fails too, the next wait is the longer one.
+- On web, the connection calls it at the `online` event and when the page becomes visible. React Native has neither event: call `connection.reconnectNow()` when `AppState` becomes `active`, and when NetInfo reports a connection.
+
 ## A stale client: `onStale`
 
 The server changes when an operator installs, upgrades, downgrades or uninstalls a package, and at a `SIGHUP` that changes the app. The client sends `schemaVersion`, `build` and `platform` in `hello`. When they are not the current ones, the server closes the socket with 4005. The client then:
