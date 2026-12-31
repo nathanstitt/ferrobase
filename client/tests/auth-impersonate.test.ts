@@ -5,6 +5,8 @@
 
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { type Auth, createAuth } from '../src/auth/index.ts'
+import { authLinkOf } from '../src/auth/link.ts'
+import { sessionOfToken } from '../src/auth/token-claims.ts'
 import { type Connection, connect } from '../src/connection.ts'
 import { FerrobaseError } from '../src/index.ts'
 import { type AuthServer, memoryStorage, PASSWORD, recordingFetch, startAuthServer } from './auth-server.ts'
@@ -95,6 +97,19 @@ describe('impersonation', () => {
         // The positive control: the other routes send it.
         expect(recorded.requests.find((request) => request.path === '/api/auth/sign-in')?.credentials).toBe('include')
         // The own session goes on: a route of the root still answers.
+        expect((await auth.listSessions()).length).toBeGreaterThan(0)
+    })
+
+    // A connection with an offline queue reports a 4003 as the end of the session of its socket.
+    it('the end of the session of the impersonation ends the impersonation only', async () => {
+        const { auth } = await root()
+        await auth.impersonate(targetId)
+        const link = authLinkOf(auth)
+        if (link === undefined) throw new Error('the auth object has no link')
+        const token = await link.tokenFor('connect')
+        await link.sessionEnded(sessionOfToken(token ?? ''))
+        expect(auth.impersonating).toBeNull()
+        expect(auth.state).toBe('signedIn')
         expect((await auth.listSessions()).length).toBeGreaterThan(0)
     })
 

@@ -38,7 +38,7 @@ import { setAuthLink, type TokenReason } from './link.ts'
 import { type MfaHelpers, mfaHelpers } from './mfa.ts'
 import { type ProviderHelpers, providerHelpers } from './provider.ts'
 import { type PushHelpers, pushHelpers } from './push.ts'
-import { shared, underRefreshLock } from './refresh.ts'
+import { shared, underCookieLock, underRefreshLock } from './refresh.ts'
 import { type AuthState, createAuthStore } from './state.ts'
 import { deletedTagsKeyOf, inKeyOrder, type KeyOrder, keyOrdered, keysOf, localStorageOf, memoryStorage, signedOutKeyOf, STORAGE_TIMEOUT_MS, type TokenStorage } from './storage.ts'
 import { clockOffsetOf, sessionOfToken } from './token-claims.ts'
@@ -234,7 +234,7 @@ function timedStorage(store: TokenStorage, timeoutMs: number, order: KeyOrder, r
     return {
         get: (key) => {
             const entry = readsUnsaved ? unsaved.get(key) : undefined
-            return entry === undefined ?limited(store.get(key), 'answer a read') : Promise.resolve(entry.latest.value)
+            return entry === undefined ? limited(store.get(key), 'answer a read') : Promise.resolve(entry.latest.value)
         },
         set: (key, value) => limited(write(key, value), 'answer a write'),
     }
@@ -1012,7 +1012,8 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // R4 or R5 of a sign-out. A browser would send the cookie with it, which another tab may have changed: a refresh
     // tells whose it is first. A bearer of the own session goes with no cookie, as a tab can change the cookie also after
     // that refresh. So R4 ends nothing when the cookie is of another user, and R5, which reads only the bearer, goes with
-    // a live one.
+    // a live one. The caller runs it under `underCookieLock`: its requests read and clear the cookie, so on web no R3 of
+    // another tab is in flight while they run.
     async function sendSignOut(
         request: { path: '/sign-out' | '/sign-out-all'; body: (refreshToken: string | null) => object },
         stored: Promise<string | null>,
@@ -1039,8 +1040,6 @@ export function createAuth(options: CreateAuthOptions): Auth {
             if (!everywhere) return send(refreshToken, live)
             if (refreshToken === null) throw new FerrobaseError('signed_out', 'No user is known: nothing was sent, and no session was ended')
         }
-        // No refresh lock, so that a refresh that hangs does not hold the sign-out: the grace time of the server covers
-        // two rotations of one token.
         let session: SessionAnswer
         try {
             session = await bearerForSignOut(refreshToken, own, foundOther)
@@ -1196,14 +1195,16 @@ export function createAuth(options: CreateAuthOptions): Auth {
         },
         async signIn(name, password) {
             const began = generation
-            return signedInWith(await route({ method: 'POST', path: '/sign-in', body: { name, password } }), began)
+            // As each request that sets the cookie: see `underCookieLock`.
+            return underCookieLock(async () => signedInWith(await route({ method: 'POST', path: '/sign-in', body: { name, password } }), began))
         },
         async adoptSession(answer) {
             const problem = sessionAnswerProblem(answer)
             if (problem !== null) {
                 throw new TypeError(`auth.adoptSession: not a session answer: ${problem} is missing or of the wrong type`)
             }
-            await signedInWith(answer, generation)
+            const began = generation
+            await underCookieLock(() => signedInWith(answer, began))
         },
         ...helpers,
         ...mfa,
@@ -1217,7 +1218,10 @@ export function createAuth(options: CreateAuthOptions): Auth {
             // (review of Task 18). The read starts now, before the sign-out's own writes.
             const token = readRefresh()
             const body = (refreshToken: string | null) => (refreshToken === null ? {} : { refreshToken })
-            return signedOut((user, foundOther) => sendSignOut({ path: '/sign-out', body }, token, bearer, user, foundOther))
+            // The lock is asked for at once: a sign-in that comes after this call waits behind it.
+            return signedOut((user, foundOther) =>
+                underCookieLock(() => sendSignOut({ path: '/sign-out', body }, token, bearer, user, foundOther))
+            )
         },
         async signOutAll(options = {}) {
             // The tokens come first, from memory and the store: the local sign-out waits for no request and no store.
@@ -1226,7 +1230,9 @@ export function createAuth(options: CreateAuthOptions): Auth {
             const live = liveToken() ?? undefined
             const token = readRefresh()
             const body = () => ({ apiTokens: options.apiTokens === true })
-            return signedOut((user, foundOther) => sendSignOut({ path: '/sign-out-all', body }, token, live, user, foundOther))
+            return signedOut((user, foundOther) =>
+                underCookieLock(() => sendSignOut({ path: '/sign-out-all', body }, token, live, user, foundOther))
+            )
         },
         async reauth(proof) {
             return (await authed({ method: 'POST', path: '/reauth', body: proof })) as Proof
@@ -1325,7 +1331,14 @@ export function createAuth(options: CreateAuthOptions): Auth {
             const own = store.fields.session
             return sid === null || own === null || sid === own.id || sid === acting.session()
         },
-        sessionEnded: (sid) => (sid === null || sid === store.fields.session?.id ? ended() : Promise.resolve()),
+        sessionEnded(sid) {
+            // A connection with a queue reports the end of an impersonation session here: that ends the impersonation.
+            if (sid !== null && sid === acting.session()) {
+                acting.drop()
+                return Promise.resolve()
+            }
+            return sid === null || sid === store.fields.session?.id ? ended() : Promise.resolve()
+        },
         onUserChanged(listener) {
             userLostListeners.add(listener)
             return () => {

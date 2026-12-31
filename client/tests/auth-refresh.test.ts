@@ -3,7 +3,7 @@
 // server's access tokens live 60 s (the least), so each `accessToken()` must get a new one: 60 s is never 60 s more.
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { type Auth, type CreateAuthOptions, createAuth } from '../src/auth/index.ts'
+import { type Auth, type CreateAuthOptions, createAuth, REFRESH_LOCK } from '../src/auth/index.ts'
 import { type Connection, connect, FerrobaseError } from '../src/index.ts'
 import { type AuthServer, memoryStorage, PASSWORD, recordingFetch, startAuthServer } from './auth-server.ts'
 import { untilEvent } from './helpers.ts'
@@ -96,6 +96,7 @@ describe('a refresh that loses an answer (G114)', () => {
     afterEach(() => {
         vi.useRealTimers()
         vi.restoreAllMocks()
+        vi.unstubAllGlobals()
     })
 
     async function step(ms: number): Promise<void> {
@@ -256,6 +257,58 @@ describe('a refresh that loses an answer (G114)', () => {
         expect(auth.state).toBe('signedIn')
         expect(await nextToken(auth)).toEqual(expect.any(String))
         expect(proxy.r3).toHaveLength(9)
+    })
+
+    // The other side of that bound: an 8th lost answer makes the next use the 9th, which the server takes as reuse.
+    it('is signed out at the use after 8 lost answers in a row', async () => {
+        const { auth, proxy } = await client()
+        for (const wait of [6000, 18_000, 54_000, 72_000]) {
+            proxy.dropNext(REFRESH, 2)
+            await expectNetworkFailure(auth.accessToken())
+            await step(wait)
+        }
+        expect(await auth.accessToken()).toBeNull()
+        expect(auth.state).toBe('signedOut')
+        expect(proxy.r3.map((each) => each.status)).toEqual([...Array<string>(8).fill('lost'), 401])
+    })
+
+    // A browser applies `Set-Cookie` of each answer that it gets, so a late R3 of the session before could write over the
+    // cookie of the new sign-in. The requests that change the cookie wait for that R3.
+    it('web: a sign-out and a sign-in wait for the R3 of another tab, and the jar keeps the new cookie', async () => {
+        vi.stubGlobal('document', {})
+        const proxy = refreshProxy({ browser: server.url })
+        const { auth: oldTab, plainStorage } = await client({}, proxy)
+        const tab = createAuth({ url: server.url, storage: memoryStorage(), plainStorage, fetch: proxy.fetch })
+        await tab.start()
+        await step(1000)
+        const late = proxy.delayNext(REFRESH)
+        const call = outcomeOf(oldTab.accessToken())
+        await late.held
+        const request = navigator.locks.request.bind(navigator.locks)
+        let asked = 0
+        let bothWait = () => {}
+        const waiting = new Promise<void>((resolve) => {
+            bothWait = resolve
+        })
+        vi.spyOn(navigator.locks, 'request').mockImplementation(((name: string, work: LockGrantedCallback<unknown>) => {
+            if (name === REFRESH_LOCK) asked += 1
+            if (asked === 2) bothWait()
+            return request(name, work)
+        }) as LockManager['request'])
+        const left = await tab.signOut()
+        const entering = tab.signIn('alice@example.test', PASSWORD)
+        // Without the lock the sign-in ends here, while the R3 has no answer.
+        await Promise.race([waiting, entering])
+        late.release()
+        await entering
+        await call
+        expect(await left.server).toEqual({ serverEnded: true, error: null })
+        const response = await realFetch(`${server.url}${REFRESH}`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', origin: server.url, cookie: proxy.cookie() ?? '' },
+            body: '{}',
+        })
+        expect(response.status).toBe(200)
     })
 
     it('stays signed in after four cycles with no network, and the next call works', async () => {

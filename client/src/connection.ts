@@ -851,7 +851,8 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     // The user and the session of the last `ready`.
     let readyUser: ReadyUser | null = null
     let readyAuth: ReadyAuth | null = null
-    // The server refused the last `hello` token (close 4002) and no `ready` came since: one more 4002 stops.
+    // The server refused the token of the last socket (close 4002: its `hello`, or the generation of its token became
+    // dead, G114 R2) and no `ready` came since: one more 4002 stops.
     let refusedOnce = false
     // The session of the token that the current socket sent in its `hello`; null for a token with no `sid`.
     let socketSession: string | null = null
@@ -2393,8 +2394,9 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
 
     // The server's close codes (spec section 13, 1c spec section 9.3): 4001, the protocol is not served, stops the
     // connection for good (an `unsupported_protocol` error frame comes before it, and has stopped it already). 4002 is a
-    // refused `hello`: the connection gets a new token from its token source (`refused`) and tries one time more, and a
-    // second 4002 in sequence stops as 4003 does. 4003, the session ended,
+    // refused `hello`, or an open socket whose token became dead with its generation (G114 R2): the connection gets a
+    // new token from its token source (`refused`) and tries one time more, and a second 4002 in sequence stops as 4003
+    // does. 4003, the session ended,
     // stops and signs out with no reconnect, and keeps the queue (ruling R-d). 4004, the role or the MFA state changed,
     // connects again after 0 to 1 s. 1009 and the frame that caused it: see `failRefusedFrame`. Every other code, 1013
     // and 4000 too, is a reconnect with the back-off. After `close()` or `signOut()` no code counts. A 4002 or 4003 of

@@ -19,7 +19,8 @@ export interface AuthLink {
     isCurrent(sid: string | null): boolean
     /**
      * The server ended the session `sid` (close 4003, or a second 4002): `signedOut`, with no listener and `lastUserId`
-     * kept. Nothing when `sid` is not null and is not the own session: a later sign-in replaced that session.
+     * kept. When `sid` is that of the live impersonation, only the impersonation ends. Nothing when `sid` is not null and
+     * is neither: a later sign-in replaced that session.
      */
     sessionEnded(sid: string | null): Promise<void>
     /**
