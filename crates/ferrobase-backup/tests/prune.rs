@@ -82,6 +82,19 @@ fn at(n: i64) -> i64 {
 /// `seal` is true. `list` is the text of `blobs.txt` and `count` the count that the manifest names.
 async fn write_set_files(target: &dyn Target, work: &Path, at_ms: i64, owner: &str, list: &[u8], count: u64, seal: bool) -> SetId {
     let set = SetId::new(at_ms, Kind::Manual).unwrap();
+    write_set_as(target, work, set, at_ms, owner, list, count, seal).await
+}
+
+/// The id of a manual set at `at_ms` with the chosen random part, so a test chooses the order of the ids of one second.
+fn id_at(at_ms: i64, random: &str) -> SetId {
+    let made = SetId::new(at_ms, Kind::Manual).unwrap();
+    let (stamp_and_kind, _) = made.as_str().rsplit_once('-').unwrap();
+    SetId::parse(&format!("{stamp_and_kind}-{random}")).unwrap()
+}
+
+/// [`write_set_files`] with a given id.
+#[allow(clippy::too_many_arguments)]
+async fn write_set_as(target: &dyn Target, work: &Path, set: SetId, at_ms: i64, owner: &str, list: &[u8], count: u64, seal: bool) -> SetId {
     let db = b"database bytes";
     let put = |name: &'static str, bytes: Vec<u8>| {
         let path = work.join(format!("{}.{}", set.as_str(), name.replace('/', "_")));
@@ -293,6 +306,51 @@ async fn keep_the_newest(env: &Env) {
     assert_eq!(env.pool().await, env.names(&[b, c, d]));
 }
 both!(keep_the_newest_local, keep_the_newest_s3, keep_the_newest);
+
+/// Three sets of one second, the oldest first, whose ids sort in the opposite order (the random part of an id is not a
+/// time).
+async fn three_in_one_second(env: &Env) -> [SetId; 3] {
+    let mut made = Vec::new();
+    for (ms, random) in [(1, "cccccccc"), (2, "bbbbbbbb"), (3, "aaaaaaaa")] {
+        let (list, count) = list_of(&[env.blob(random.as_bytes()).await]);
+        let id = id_at(AT_MS + ms, random);
+        made.push(write_set_as(&*env.target, &env.work, id, AT_MS + ms, OWN, &list, count, true).await);
+    }
+    made.try_into().unwrap()
+}
+
+/// The newest set is the one with the newest time, not the last id: within one second the ids sort by their random part.
+async fn keep_the_newest_of_one_second(env: &Env) {
+    let [_first, second, third] = three_in_one_second(env).await;
+    let report = env.prune(2, None).await.unwrap();
+    assert_eq!(report.sets_deleted, 1);
+    assert_eq!(env.ids().await, vec![third, second]);
+}
+both!(keep_the_newest_of_one_second_local, keep_the_newest_of_one_second_s3, keep_the_newest_of_one_second);
+
+/// The set of this run is one of the `keep` sets also when its id sorts first, as `backup now` prunes.
+async fn the_current_set_counts_in_one_second(env: &Env) {
+    let [_first, second, third] = three_in_one_second(env).await;
+    let report = env.prune(2, Some(&third)).await.unwrap();
+    assert_eq!(report.sets_deleted, 1);
+    assert_eq!(env.ids().await, vec![third, second]);
+}
+both!(the_current_set_counts_in_one_second_local, the_current_set_counts_in_one_second_s3, the_current_set_counts_in_one_second);
+
+/// A clock that went back gives the set of this run an older time than the sets before it: it stays, and `keep` holds.
+async fn the_current_set_stays_after_a_clock_that_went_back(env: &Env) {
+    let current = env.add(at(1), &[b"blob-a"]).await;
+    let _older = env.add(at(2), &[b"blob-b"]).await;
+    let newest = env.add(at(3), &[b"blob-c"]).await;
+    let report = env.prune(2, Some(&current)).await.unwrap();
+    assert_eq!(report.sets_deleted, 1);
+    assert_eq!(env.ids().await, vec![current, newest]);
+}
+both!(
+    the_current_set_stays_after_a_clock_that_went_back_local,
+    the_current_set_stays_after_a_clock_that_went_back_s3,
+    the_current_set_stays_after_a_clock_that_went_back
+);
 
 /// N2: the twin of N1 with keep 3: a blob of a kept set is never deleted.
 async fn a_blob_of_a_kept_set_stays(env: &Env) {
