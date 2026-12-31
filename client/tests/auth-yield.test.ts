@@ -485,6 +485,167 @@ function nextYield(): Promise<void> {
     })
 }
 
+/**
+ * Resolves when each channel of YIELD_CHANNEL that exists now has each message that was posted before this call. Node
+ * gives the messages in the order of their posts, and the probe is made last.
+ */
+function channelDrained(): Promise<void> {
+    const probe = new BroadcastChannel(YIELD_CHANNEL)
+    const sender = new BroadcastChannel(YIELD_CHANNEL)
+    return new Promise((resolve) => {
+        probe.onmessage = (event: MessageEvent) => {
+            if ((event.data as { t?: unknown }).t !== 'probe') return
+            probe.close()
+            sender.close()
+            resolve()
+        }
+        sender.postMessage({ t: 'probe' })
+    })
+}
+
+describe('web: a sign-out gives way to a sign-out-all (G186)', () => {
+    beforeEach(() => {
+        vi.stubGlobal('document', {})
+    })
+
+    afterEach(() => {
+        vi.unstubAllGlobals()
+        vi.restoreAllMocks()
+    })
+
+    const noContent = () => new Response(null, { status: 204 })
+
+    /** The routes of a tab with the session `session`, and `routes`. */
+    const sessionRoutes = (session: string, routes: Record<string, Route>) => ({
+        [SIGN_IN]: () => json(answer('A', session)),
+        [REFRESH]: () => json(answer('A', session)),
+        ...routes,
+    })
+
+    it('other tab: a sign-out-all aborts the held sign-out of another tab, and then ends each session', async () => {
+        const log: string[] = []
+        const plainStorage = memoryStorage()
+        const a = tab(sessionRoutes('s1', { [SIGN_OUT]: () => 'held' }), plainStorage, log)
+        const b = tab(sessionRoutes('s2', { [SIGN_OUT_ALL]: noContent }), plainStorage, log)
+        await signedIn(a.auth)
+        await signedIn(b.auth)
+        const one = await a.auth.signOut()
+        await a.fake.until(`sent ${SIGN_OUT}`)
+        log.length = 0
+        const all = await b.auth.signOutAll()
+        await channelDrained()
+        expect(a.fake.events).toContain(`aborted ${SIGN_OUT}`)
+        expect(await all.server).toEqual({ serverEnded: true, error: null })
+        expect(log).toEqual([`aborted ${SIGN_OUT}`, `sent ${REFRESH}`, `sent ${SIGN_OUT_ALL}`])
+        expect(await one.server).toEqual({ serverEnded: false, error: expect.objectContaining({ code: 'aborted' }) })
+    })
+
+    it('same tab: a sign-out-all aborts its own held sign-out, and then sends its request', async () => {
+        const a = tab(sessionRoutes('s1', { [SIGN_OUT]: () => 'held', [SIGN_OUT_ALL]: noContent }), memoryStorage())
+        await signedIn(a.auth)
+        const one = await a.auth.signOut()
+        await a.fake.until(`sent ${SIGN_OUT}`)
+        a.fake.events.length = 0
+        const all = await a.auth.signOutAll()
+        expect(a.fake.events).toContain(`aborted ${SIGN_OUT}`)
+        expect(await all.server).toEqual({ serverEnded: true, error: null })
+        expect(a.fake.events).toEqual([`aborted ${SIGN_OUT}`, `sent ${REFRESH}`, `sent ${SIGN_OUT_ALL}`])
+        expect(await one.server).toEqual({ serverEnded: false, error: expect.objectContaining({ code: 'aborted' }) })
+    })
+
+    it('a queued sign-out of a third tab gives way too, and sends nothing', async () => {
+        const plainStorage = memoryStorage()
+        // C is made before A: Node then gives C the message before A releases the lock (see the queued sign-out test).
+        const c = tab(sessionRoutes('s3', { [SIGN_OUT]: noContent }), plainStorage)
+        const a = tab(sessionRoutes('s1', { [SIGN_OUT]: () => 'held' }), plainStorage)
+        const b = tab(sessionRoutes('s2', { [SIGN_OUT_ALL]: noContent }), plainStorage)
+        await signedIn(c.auth)
+        await signedIn(a.auth)
+        await signedIn(b.auth)
+        const first = await a.auth.signOut()
+        await a.fake.until(`sent ${SIGN_OUT}`)
+        c.fake.events.length = 0
+        // Its server call asks for the lock at once, behind the R4 of A.
+        const queued = await c.auth.signOut()
+        const all = await b.auth.signOutAll()
+        await channelDrained()
+        expect(a.fake.events).toContain(`aborted ${SIGN_OUT}`)
+        expect(await all.server).toEqual({ serverEnded: true, error: null })
+        expect((await first.server).error?.code).toBe('aborted')
+        expect((await queued.server).error?.code).toBe('aborted')
+        expect(c.fake.sent()).toEqual([])
+    })
+
+    it.each([
+        ['refresh', REFRESH],
+        ['sign-out-all', SIGN_OUT_ALL],
+    ])('a sign-out-all aborts no held %s of another tab', async (_name, path) => {
+        const plainStorage = memoryStorage()
+        const release = deferred<void>()
+        const held = () => release.promise.then(() => (path === REFRESH ? json(answer('A', 's1')) : noContent()))
+        // The token of A is near its end, so that `accessToken` sends R3.
+        const a = tab({ [SIGN_IN]: () => json(answer('A', 's1', Date.now() + 1000)), [REFRESH]: () => json(answer('A', 's1')), [path]: held }, plainStorage)
+        const b = tab(sessionRoutes('s2', { [SIGN_OUT_ALL]: noContent }), plainStorage)
+        await signedIn(a.auth)
+        await signedIn(b.auth)
+        const running: Promise<unknown> = path === REFRESH ? a.auth.accessToken() : (await a.auth.signOutAll()).server
+        await a.fake.until(`sent ${path}`)
+        const all = await b.auth.signOutAll()
+        await channelDrained()
+        expect(a.fake.events).not.toContain(`aborted ${path}`)
+        release.resolve()
+        await running
+        expect(await all.server).toEqual({ serverEnded: true, error: null })
+        expect(a.fake.events).not.toContain(`aborted ${path}`)
+    })
+
+    it('a message of a sign-out-all that comes late aborts no sign-out that started after its post', async () => {
+        const plainStorage = memoryStorage()
+        const b = tab(sessionRoutes('s1', { [SIGN_OUT]: noContent }), plainStorage)
+        const c = tab(sessionRoutes('s2', { [SIGN_OUT_ALL]: noContent }), plainStorage)
+        await signedIn(b.auth)
+        await signedIn(c.auth)
+        b.fake.events.length = 0
+        // The message is posted in this call; it comes to B in a later task. The sign-out of B starts before that, 1 ms
+        // after the post.
+        const everywhere = c.auth.signOutAll()
+        const now = Date.now.bind(Date)
+        vi.spyOn(Date, 'now').mockImplementation(() => now() + 1)
+        const left = await b.auth.signOut()
+        await channelDrained()
+        expect(await left.server).toEqual({ serverEnded: true, error: null })
+        expect(await (await everywhere).server).toEqual({ serverEnded: true, error: null })
+        expect(b.fake.events).not.toContain(`aborted ${SIGN_OUT}`)
+    })
+
+    // Limit B: the server can have the aborted R4 already. Its session is then ended, so R3 and R5 of the sign-out-all
+    // fail, and the other sessions stay. The result says so.
+    it('a sign-out-all after a sign-out that the server already ran reports that the sessions did not end', async () => {
+        const plainStorage = memoryStorage()
+        const late = deferred<Response>()
+        const refused = (code: string) => json({ error: { code, message: 'no session' } }, 401)
+        let ran = false
+        const a = tab(sessionRoutes('s1', { [SIGN_OUT]: () => ({ deaf: late.promise }) }), plainStorage)
+        const b = tab(
+            {
+                [SIGN_IN]: () => json(answer('A', 's1')),
+                [REFRESH]: () => (ran ? refused('invalid_refresh') : json(answer('A', 's1'))),
+                [SIGN_OUT_ALL]: () => refused('session_ended'),
+            },
+            plainStorage
+        )
+        await signedIn(a.auth)
+        await signedIn(b.auth)
+        await a.auth.signOut()
+        await a.fake.until(`sent ${SIGN_OUT}`)
+        ran = true
+        const all = await b.auth.signOutAll()
+        await channelDrained()
+        late.resolve(noContent())
+        expect(await all.server).toEqual({ serverEnded: false, error: expect.objectContaining({ code: 'session_ended' }) })
+    })
+})
+
 describe('web: the steal and the wait state (G175)', () => {
     beforeEach(() => {
         vi.stubGlobal('document', {})

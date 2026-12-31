@@ -500,7 +500,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
     const cookie = cookieLock({ onWaiting: (waiting) => store.update({ signInWaiting: waiting }) })
     const refreshGaveWay = () => new TypeError('A sign-in in this browser came: the refresh gave way')
     const signOutGaveWay = () =>
-        new FerrobaseError('aborted', 'A sign-in in this browser came before the server answered: the sign-out request was aborted')
+        new FerrobaseError('aborted', 'A sign-in or a sign-out everywhere in this browser came before the server answered: the sign-out request was aborted')
 
     // The refresh cycles that failed in a row, and the time from the last one until which no R3 is sent: each lost
     // answer can use one reissue of the server, which permits few of them.
@@ -773,7 +773,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // cookie may still be live when R4 failed.
     // On web a sign-in of any tab makes it give way (`cookie.yielding`): it rejects with a `TypeError`, as the network does.
     const refresh = shared(() =>
-        onWeb() ? cookie.yielding(refreshRun, refreshGaveWay) : underRefreshLock(() => refreshRun(new AbortController().signal))
+        onWeb() ? cookie.yielding('refresh', refreshRun, refreshGaveWay) : underRefreshLock(() => refreshRun(new AbortController().signal))
     )
 
     async function refreshRun(signal: AbortSignal): Promise<string | null> {
@@ -1107,8 +1107,9 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // R4 or R5 of a sign-out. A browser would send the cookie with it, which another tab may have changed: a refresh
     // tells whose it is first. A bearer of the own session goes with no cookie, as a tab can change the cookie also after
     // that refresh. So R4 ends nothing when the cookie is of another user, and R5, which reads only the bearer, goes with
-    // a live one. The caller runs it under `cookie.yielding`: its requests read and clear the cookie, so on web no R3 of
-    // another tab is in flight while they run. A sign-in aborts them (`signal`); a sign-out never aborts another one.
+    // a live one. The caller runs it under `cookie.yielding` or `cookie.signOutAll`: its requests read and clear the
+    // cookie, so on web no R3 of another tab is in flight while they run. A sign-in aborts them (`signal`). A sign-out-all
+    // also aborts a plain sign-out, which would end the session that R3 and R5 need. A sign-out aborts no other request.
     async function sendSignOut(
         request: { path: '/sign-out' | '/sign-out-all'; body: (refreshToken: string | null) => object },
         stored: Promise<string | null>,
@@ -1345,9 +1346,9 @@ export function createAuth(options: CreateAuthOptions): Auth {
             const token = readRefresh()
             const own = ownRefresh()
             const body = (refreshToken: string | null) => (refreshToken === null ? {} : { refreshToken })
-            // The lock is asked for at once. A sign-in that comes after this call makes it give way.
+            // The lock is asked for at once. A sign-in or a sign-out-all that comes after this call makes it give way.
             return signedOut((user, foundOther) =>
-                cookie.yielding((signal) => sendSignOut({ path: '/sign-out', body }, token, bearer, own, user, foundOther, signal), signOutGaveWay)
+                cookie.yielding('signOut', (signal) => sendSignOut({ path: '/sign-out', body }, token, bearer, own, user, foundOther, signal), signOutGaveWay)
             )
         },
         async signOutAll(options = {}) {
@@ -1359,7 +1360,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
             const own = ownRefresh()
             const body = () => ({ apiTokens: options.apiTokens === true })
             return signedOut((user, foundOther) =>
-                cookie.yielding((signal) => sendSignOut({ path: '/sign-out-all', body }, token, live, own, user, foundOther, signal), signOutGaveWay)
+                cookie.signOutAll((signal) => sendSignOut({ path: '/sign-out-all', body }, token, live, own, user, foundOther, signal), signOutGaveWay)
             )
         },
         async reauth(proof) {

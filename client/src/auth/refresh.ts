@@ -9,8 +9,9 @@ import { FerrobaseError } from '../protocol.ts'
 export const REFRESH_LOCK = 'ferrobase-refresh'
 
 /**
- * The name of the BroadcastChannel on which a sign-in asks each other `Auth` of the origin to give way (G175). The
- * message is `{ t: 'yield' }`. It carries no token and no user id.
+ * The name of the BroadcastChannel on which an `Auth` asks each other `Auth` of the origin to give way. A sign-in posts
+ * `{ t: 'yield', at }` (G175): each refresh and sign-out gives way. A sign-out-all posts `{ t: 'yield-sign-out', at }`
+ * (G186): only a plain sign-out gives way. `at` is the post time. A message carries no token and no user id.
  */
 export const YIELD_CHANNEL = 'ferrobase-refresh-yield'
 
@@ -42,14 +43,24 @@ export function underRefreshLock<T>(work: () => Promise<T>, name: string = REFRE
     return underLock(name, {}, work)
 }
 
+/** What a yielding request is. It tells which requests give way to it, and to which it gives way. */
+export type YieldKind = 'refresh' | 'signOut' | 'signOutAll'
+
 /** The requests that change the refresh cookie, and the sign-ins that take them over (G175). */
 export interface CookieLock {
     /**
-     * A refresh or a sign-out request on web: under REFRESH_LOCK; gives way (its signal aborts) when a sign-in of this
-     * browser comes. Then it rejects with `gaveWay()`; a request that still waited for the lock sends nothing. Elsewhere:
-     * `work` at once, with a signal that never aborts (the refresh keeps `underRefreshLock`).
+     * A refresh or a plain sign-out request on web: under REFRESH_LOCK; gives way (its signal aborts) when a sign-in of
+     * this browser comes, and a plain sign-out also when a sign-out-all comes. Then it rejects with `gaveWay()`; a request
+     * that still waited for the lock sends nothing. Elsewhere: `work` at once, with a signal that never aborts (the refresh
+     * keeps `underRefreshLock`).
      */
-    yielding<T>(work: (signal: AbortSignal) => Promise<T>, gaveWay: () => Error): Promise<T>
+    yielding<T>(kind: 'refresh' | 'signOut', work: (signal: AbortSignal) => Promise<T>, gaveWay: () => Error): Promise<T>
+    /**
+     * The request of a sign-out-all. A plain sign-out in front of it would end the session that it needs (G186). So on web
+     * it first aborts each plain sign-out of this Auth and asks each other Auth of the origin to do the same. Then it runs
+     * as `yielding`: only a sign-in makes it give way. It never takes the lock from a holder.
+     */
+    signOutAll<T>(work: (signal: AbortSignal) => Promise<T>, gaveWay: () => Error): Promise<T>
     /** Aborts each yielding request of this Auth (held or queued). */
     giveWay(): void
     /**
@@ -63,11 +74,16 @@ export interface CookieLock {
 /** The longest time that a sign-in on web waits for REFRESH_LOCK before it takes the lock from its holder (G175). */
 export const SIGN_IN_STEAL_MS = 2_000
 
-/** The post time of a yield message, or null when `data` is not a yield with a time. */
-function yieldTime(data: unknown): number | null {
-    if (typeof data !== 'object' || data === null || (data as { t?: unknown }).t !== 'yield') return null
-    const at = (data as { at?: unknown }).at
-    return typeof at === 'number' ? at : null
+/**
+ * The post time of a yield message, and the one kind that it aborts (no `only`: each kind). Null when `data` is not a
+ * yield with a time.
+ */
+function yieldMessage(data: unknown): { at: number; only?: YieldKind } | null {
+    if (typeof data !== 'object' || data === null) return null
+    const { t, at } = data as { t?: unknown; at?: unknown }
+    if (typeof at !== 'number') return null
+    if (t === 'yield') return { at }
+    return t === 'yield-sign-out' ? { at, only: 'signOut' } : null
 }
 
 /**
@@ -76,19 +92,21 @@ function yieldTime(data: unknown): number | null {
  * when a sign-in of this Auth found the lock held, and false when no sign-in of it waits any more.
  */
 export function cookieLock(options: { onWaiting: (waiting: boolean) => void }): CookieLock {
-    // The controllers of the yielding requests in flight of this Auth, each with the time at which it started. Each
-    // request removes its own at its end.
+    // The controllers of the yielding requests in flight of this Auth, each with its kind and the time at which it
+    // started. Each request removes its own at its end.
     //
     // The times are of the wall clock (`Date.now()`), which all tabs read the same at one moment. The clock of
     // `performance` is not one clock across tabs: it can stop while the machine sleeps, so a page made before a sleep
     // reads an earlier time than a page made after it. A step of the wall clock between the start of a request and the
     // post of a yield can misorder the two: the request then does not abort. A request that holds the lock stops at the
     // steal. A request that waits for the lock runs after the sign-in: a sign-out then ends the new session.
-    const yielders = new Map<AbortController, number>()
-    // Aborts each yielding request that started at or before `at`; with no `at`, each one. A yield that comes late does
-    // not abort a request that started after its post: that request came after the sign-in.
-    const giveWayUpTo = (at?: number) => {
-        for (const [controller, started] of [...yielders]) {
+    const yielders = new Map<AbortController, { started: number; kind: YieldKind }>()
+    // Aborts each yielding request of the kind `only` (no `only`: each kind) that started at or before `at` (no `at`:
+    // each one). A yield that comes late does not abort a request that started after its post: that request came after the
+    // sign-in or the sign-out-all.
+    const giveWayUpTo = (at?: number, only?: YieldKind) => {
+        for (const [controller, { started, kind }] of [...yielders]) {
+            if (only !== undefined && kind !== only) continue
             if (at === undefined || started <= at) controller.abort()
         }
     }
@@ -105,47 +123,55 @@ export function cookieLock(options: { onWaiting: (waiting: boolean) => void }): 
         // A post time after the clock of this tab counts as now: a clock skew between tabs, or a sender of the origin that
         // gives a time in the future, then aborts no request that started after this moment.
         channel.onmessage = (event: MessageEvent) => {
-            const at = yieldTime(event.data)
-            if (at !== null) giveWayUpTo(Math.min(at, Date.now()))
+            const message = yieldMessage(event.data)
+            if (message !== null) giveWayUpTo(Math.min(message.at, Date.now()), message.only)
         }
         // Node: the channel must not keep the process alive. A browser has no `unref`.
         ;(channel as { unref?: () => void }).unref?.()
     }
+    async function underYield<T>(kind: YieldKind, work: (signal: AbortSignal) => Promise<T>, gaveWay: () => Error): Promise<T> {
+        const controller = new AbortController()
+        if (!onWeb()) return work(controller.signal)
+        yielders.set(controller, { started: Date.now(), kind })
+        // `work` runs, and has not ended: a failure of the lock request then means that a sign-in took the lock.
+        let running = false
+        try {
+            // The lock request gets no `signal`: Node's lock manager calls `throwIfAborted` on it, which an
+            // AbortSignal of React Native's polyfill does not have. A request that gave way while it waited leaves
+            // the queue at its grant instead, and sends nothing.
+            return await underLock(REFRESH_LOCK, {}, async () => {
+                if (controller.signal.aborted) throw gaveWay()
+                running = true
+                try {
+                    return await work(controller.signal)
+                } finally {
+                    running = false
+                }
+            })
+        } catch (error) {
+            // A sign-in took the lock from this request, which never got the yield (a frozen tab): it stops now, so
+            // that it sends nothing more outside the lock, and it gave way.
+            if (running) {
+                controller.abort()
+                throw gaveWay()
+            }
+            // The abort of the request on the network. An error answer of the server (a FerrobaseError) that came
+            // before the abort stays as it is.
+            if (controller.signal.aborted && !(error instanceof FerrobaseError)) throw gaveWay()
+            throw error
+        } finally {
+            yielders.delete(controller)
+        }
+    }
     return {
         giveWay,
-        async yielding(work, gaveWay) {
-            const controller = new AbortController()
-            if (!onWeb()) return work(controller.signal)
-            yielders.set(controller, Date.now())
-            // `work` runs, and has not ended: a failure of the lock request then means that a sign-in took the lock.
-            let running = false
-            try {
-                // The lock request gets no `signal`: Node's lock manager calls `throwIfAborted` on it, which an
-                // AbortSignal of React Native's polyfill does not have. A request that gave way while it waited leaves
-                // the queue at its grant instead, and sends nothing.
-                return await underLock(REFRESH_LOCK, {}, async () => {
-                    if (controller.signal.aborted) throw gaveWay()
-                    running = true
-                    try {
-                        return await work(controller.signal)
-                    } finally {
-                        running = false
-                    }
-                })
-            } catch (error) {
-                // A sign-in took the lock from this request, which never got the yield (a frozen tab): it stops now, so
-                // that it sends nothing more outside the lock, and it gave way.
-                if (running) {
-                    controller.abort()
-                    throw gaveWay()
-                }
-                // The abort of the request on the network. An error answer of the server (a FerrobaseError) that came
-                // before the abort stays as it is.
-                if (controller.signal.aborted && !(error instanceof FerrobaseError)) throw gaveWay()
-                throw error
-            } finally {
-                yielders.delete(controller)
+        yielding: underYield,
+        signOutAll(work, gaveWay) {
+            if (onWeb()) {
+                giveWayUpTo(undefined, 'signOut')
+                channel?.postMessage({ t: 'yield-sign-out', at: Date.now() })
             }
+            return underYield('signOutAll', work, gaveWay)
         },
         async signIn(work) {
             if (!onWeb()) return work()
@@ -188,7 +214,7 @@ export function cookieLock(options: { onWaiting: (waiting: boolean) => void }): 
                 const queue = () => {
                     counted = true
                     changeWaiting(1)
-                    // The request in the queue gets no `signal` (see `yielding`): after a steal it stays in the queue,
+                    // The request in the queue gets no `signal` (see `underYield`): after a steal it stays in the queue,
                     // and ends at its grant. When the steal took the lock from it, the steal runs `work`.
                     locks.request(REFRESH_LOCK, run).catch((error: unknown) => {
                         if (!stealing) failed(error)

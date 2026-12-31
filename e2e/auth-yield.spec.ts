@@ -364,3 +364,21 @@ test("a sign-out behind another tab's held sign-out is sent and confirmed", asyn
     expect(cookieValue(await context.cookies())).toMatch(/^fb_rt_/)
     expect((await refreshIn(b)).status).toBe(401)
 })
+
+// G186: the other order. The sign-out-all must not wait: the sign-out in front of it ends the session that it needs.
+test("a sign-out-all behind another tab's held sign-out ends every session", async ({ browser }) => {
+    const proxied = await start()
+    const context = await contextWithStoppedClock(browser)
+    const a = await signedInPage(context, proxied)
+    const b = await openPage(context, proxied)
+    await expect(b.getByTestId('notes-count')).toBeVisible()
+    // The second device of alice, with a session of its own.
+    const c = await signedInPage(await contexts.newContext(browser), proxied)
+    const held = proxied.holdNext('POST', '/api/auth/sign-out')
+    await a.getByTestId('sign-out').click()
+    await held.arrived
+    await b.getByTestId('sign-out-all').click()
+    await expect.poll(() => proxied.answers('/api/auth/sign-out-all')).toEqual([204])
+    await held.aborted
+    expect((await refreshIn(c)).status).toBe(401)
+})

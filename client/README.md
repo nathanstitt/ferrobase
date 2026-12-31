@@ -114,7 +114,8 @@ The client gets a new access token with `POST /api/auth/refresh`. One refresh ru
 - `auth.signInWaiting` is true while a sign-in waits for the lock, and `subscribe` reports each change. The sign-in first asks for the lock only if it is free (`ifAvailable`). When the lock is free, `signInWaiting` stays false. Show it on the sign-in button.
 - A refresh that gives way rejects with a `TypeError`, as `fetch` does. It starts no wait, and the next call sends a refresh at once.
 - A sign-out that gives way gives `(await result.server).error.code === 'aborted'`, with `serverEnded: false`. The local sign-out already ended. The session can still be live on the server.
-- A sign-out never aborts another sign-out. A sign-out behind the held sign-out of another tab is sent when that one ends.
+- A plain sign-out never aborts another request. A sign-out never aborts a `signOutAll()`: a sign-out behind the held `signOutAll()` of another tab is sent when that one ends.
+- A `signOutAll()` aborts the plain sign-out of each tab of the origin that holds the lock or waits for it: that sign-out would end the session that `signOutAll()` needs. It tells the other tabs with a `yield-sign-out` message on `YIELD_CHANNEL`, with the same time rule as above. Then it sends its own request, which also ends that session, and the plain sign-out gives `aborted`. It aborts no refresh and no other `signOutAll()`, and it takes the lock from no holder. When the server ended the session first (limit B), or a queued sign-out ran before its tab got the message, the request of `signOutAll()` fails and `(await result.server).serverEnded` is false: show it in the app. A new sign-in and a second `signOutAll()` end every session.
 - In React Native and in Node, the refresh token is in the client's own store: a sign-in runs at once, and tells no tab.
 
 **Known limits.**
