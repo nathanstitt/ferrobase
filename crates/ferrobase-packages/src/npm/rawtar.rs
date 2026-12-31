@@ -32,6 +32,9 @@ pub enum RawEntry {
     Fifo(Vec<u8>),
     /// A GNU sparse file (type `S`) with no data and no blocks.
     Sparse(Vec<u8>),
+    /// A pax global header (type `g`, path `pax_global_header`, as `git archive` writes it): its records, each
+    /// `"<len> <key>=<value>\n"`.
+    PaxGlobal(Vec<(String, Vec<u8>)>),
 }
 
 /// The gzip tar of `entries`, in order, with the header bytes as given (no path check).
@@ -47,6 +50,7 @@ pub fn raw_tgz(entries: &[RawEntry]) -> Vec<u8> {
             RawEntry::CharDevice(path) => push_entry(&mut tar, path, b'3', b"", b""),
             RawEntry::Fifo(path) => push_entry(&mut tar, path, b'6', b"", b""),
             RawEntry::Sparse(path) => push_entry(&mut tar, path, b'S', b"", b""),
+            RawEntry::PaxGlobal(records) => push_entry(&mut tar, b"pax_global_header", b'g', &pax_records(records), b""),
         }
     }
     // The end of the archive: two blocks of zero bytes.
@@ -60,6 +64,45 @@ pub fn tgz(files: &[(String, Vec<u8>)]) -> Vec<u8> {
     let entries: Vec<RawEntry> =
         files.iter().map(|(path, data)| RawEntry::File(format!("package/{path}").into_bytes(), data.clone())).collect();
     raw_tgz(&entries)
+}
+
+/// A deterministic gzip tar as `git archive` writes it: a pax global header with `comment=<comment>` (none when
+/// `comment` is `None`), the directory `<top>/`, then each directory and file of `files` below `<top>/`, in order.
+#[must_use]
+pub fn git_archive_tgz(top: &str, files: &[(String, Vec<u8>)], comment: Option<&str>) -> Vec<u8> {
+    let mut entries = Vec::new();
+    if let Some(comment) = comment {
+        entries.push(RawEntry::PaxGlobal(vec![("comment".to_string(), comment.as_bytes().to_vec())]));
+    }
+    entries.push(RawEntry::Dir(format!("{top}/").into_bytes()));
+    let mut dirs = std::collections::BTreeSet::new();
+    for (path, data) in files {
+        for (slash, _) in path.match_indices('/') {
+            let parent = &path[..=slash];
+            if dirs.insert(parent.to_string()) {
+                entries.push(RawEntry::Dir(format!("{top}/{parent}").into_bytes()));
+            }
+        }
+        entries.push(RawEntry::File(format!("{top}/{path}").into_bytes(), data.clone()));
+    }
+    raw_tgz(&entries)
+}
+
+/// The data of a pax header: each record `"<len> <key>=<value>\n"`, where `<len>` counts the whole record, itself too.
+fn pax_records(records: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut data = Vec::new();
+    for (key, value) in records {
+        // The bytes of the record but the length: the space, the key, `=`, the value and the new line.
+        let rest = 1 + key.len() + 1 + value.len() + 1;
+        let mut length = rest + 1;
+        while length != rest + length.to_string().len() {
+            length = rest + length.to_string().len();
+        }
+        data.extend_from_slice(format!("{length} {key}=").as_bytes());
+        data.extend_from_slice(value);
+        data.push(b'\n');
+    }
+    data
 }
 
 /// The gzip stream of `bytes`, with mtime 0 and no file name in its header.

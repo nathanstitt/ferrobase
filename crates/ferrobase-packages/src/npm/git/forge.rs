@@ -5,7 +5,7 @@
 //! or one of `packages.gitHosts`, a part of the repo path passes `is_repo_part`, a commit is a `Sha40`, and a ref name
 //! is in no URL.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "test-support")]
 use std::net::IpAddr;
 
@@ -223,6 +223,12 @@ impl GitSettings {
         self
     }
 
+    /// The host names of `packages.gitHosts`, with no port: the open hosts of the guard of the client of the configured
+    /// origins.
+    pub(crate) fn open_hosts(&self) -> BTreeSet<String> {
+        self.hosts.keys().filter_map(|key| place(key)).map(|place| place.host).collect()
+    }
+
     /// The host names of [`GitSettings::with_test_hosts`]. Feature `test-support`.
     #[cfg(feature = "test-support")]
     #[must_use]
@@ -302,6 +308,12 @@ impl GitRepo {
         let path = path.map(SubPath::as_text);
         GitIdentity::new(&self.host, &self.parts.join("/"), path.as_deref(), sha.as_str())
             .map_err(|reason| NpmError::new("git_spec", reason))
+    }
+
+    /// The forge kind of the host of the repo.
+    #[must_use]
+    pub fn kind(&self) -> ForgeKind {
+        self.kind
     }
 
     /// `<host>/<repo>`: the only text of the repo in an error.
@@ -391,7 +403,6 @@ fn url_at(origin: &Url, path: &str) -> Url {
 ///
 /// # Errors
 /// `git_auth`: a token that a header cannot hold.
-#[cfg_attr(not(test), expect(dead_code, reason = "the fetch of a forge calls it"))]
 pub(crate) fn auth_header(kind: ForgeKind, request: GitRequest, token: &str) -> Result<(HeaderName, HeaderValue), NpmError> {
     let basic = |user: &str| {
         let mut pair = Zeroizing::new(String::with_capacity(user.len() + 1 + token.len()));
