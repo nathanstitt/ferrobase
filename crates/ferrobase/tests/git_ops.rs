@@ -39,7 +39,7 @@ const LIB_MOVED: &str = "8888888888888888888888888888888888888888";
 /// `@acme/crm@0.9.0`.
 const OLDER: &str = "9999999999999999999999999999999999999999";
 /// `@acme/calendar@2.0.0` of the repo `acme/calendar`, tag `v2`.
-const CALENDAR: &str = "abababababababababababababababababababab";
+pub(crate) const CALENDAR: &str = "abababababababababababababababababababab";
 
 /// The files of `@acme/crm@1.0.0` of the npm scene, with `package_json` in place of its `package.json`.
 fn crm_files(package_json: Option<String>) -> Vec<(String, Vec<u8>)> {

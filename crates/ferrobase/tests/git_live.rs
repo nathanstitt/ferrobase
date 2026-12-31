@@ -6,7 +6,9 @@
 //! Test rules: no sleep, no poll, no time bound, no random input, no fixed port, no network. Data and app directories are
 //! `tempdir`s with mode 0700; a test waits on the ready line, the answer of a command or the exit of a process.
 use crate::common;
-use crate::git_ops::{archive_path, calendar_spec, codeload_forge, crm_spec, env_of, forge, private_forge, started, store_git_token};
+use crate::git_ops::{
+    CALENDAR, archive_path, calendar_spec, codeload_forge, crm_spec, env_of, forge, private_forge, started, store_git_token,
+};
 
 use std::{path::Path, sync::Arc};
 
@@ -87,7 +89,7 @@ async fn no_token_leaks_at_trace() {
     let install = fixture.op(&["install", &crm_spec(&forge, "main")], &env);
     install.done();
     found.extend(run_leaks("the install", &install));
-    forge.answer(&archive_path("calendar", "abababababababababababababababababababab"), 404);
+    forge.answer(&archive_path("calendar", CALENDAR), 404);
     let failed = fixture.op(&["install", &calendar_spec(&forge)], &env);
     assert_eq!(failed.refused(), "git_not_found", "{}", failed.stdout);
     found.extend(run_leaks("the failed install", &failed));
