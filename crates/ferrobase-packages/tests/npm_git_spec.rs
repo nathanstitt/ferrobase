@@ -10,10 +10,7 @@ fn seen(spec: &GitSpec) -> (String, String, String, Option<String>) {
         ForgeForm::Github => "github".to_owned(),
         ForgeForm::Gitlab => "gitlab".to_owned(),
         ForgeForm::Bitbucket => "bitbucket".to_owned(),
-        ForgeForm::Url { http, host, port, parts } => {
-            assert_eq!(parts, &spec.parts, "the two copies of the parts are equal");
-            format!("{} {host} {port:?}", if *http { "http" } else { "https" })
-        }
+        ForgeForm::Url { http, host, port } => format!("{} {host} {port:?}", if *http { "http" } else { "https" }),
     };
     let selector = match &spec.committish.selector {
         Selector::Default => "default".to_owned(),
@@ -51,7 +48,8 @@ fn every_accepted_form_parses() {
         (&deep, "gitlab", &deep_parts, "default", None),
         (&long_text, "github", &long_parts, "default", None),
         ("git+https://Example.COM/a/b.git#main", "https example.com None", "a/b", "ref main", None),
-        ("GIT+HTTPS://h.example:443/a/b", "https h.example None", "a/b", "default", None),
+        // A port that is written stays in the form, also the default one: a built-in host refuses it.
+        ("GIT+HTTPS://h.example:443/a/b", "https h.example Some(443)", "a/b", "default", None),
         ("git+https://h.example:8443/g/s/r", "https h.example Some(8443)", "g/s/r", "default", None),
         ("git+http://127.0.0.1:4000/a/b", "http 127.0.0.1 Some(4000)", "a/b", "default", None),
         ("git+http://[::1]:4000/a/b", "http [::1] Some(4000)", "a/b", "default", None),
@@ -131,6 +129,11 @@ fn every_refused_form_has_its_code() {
         ("git+https://h_x/a/b", "git_spec"),
         ("git+https://h:0/a/b", "git_spec"),
         ("git+https://h:99999/a/b", "git_spec"),
+        ("git+https://h:/a/b", "git_spec"),
+        ("git+https://h./a/b", "git_spec"),
+        ("git+https://h.example.:8443/a/b", "git_spec"),
+        ("git+https://h..example/a/b", "git_spec"),
+        ("git+http://localhost./a/b", "git_spec"),
         ("github:a", "git_spec"),
         ("github:a/b/c", "git_spec"),
         ("bitbucket:a/b/c", "git_spec"),

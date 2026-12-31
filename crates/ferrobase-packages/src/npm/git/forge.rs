@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use data_encoding::BASE64;
-use ferrobase_data::package_lock::{GitIdentity, is_repo_part};
+use ferrobase_data::package_lock::{GitIdentity, MAX_REPO_PARTS, is_repo_part};
 use ipnet::IpNet;
 use reqwest::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use url::Url;
@@ -23,8 +23,6 @@ use super::{ForgeForm, GitSpec, Sha40, SubPath};
 /// The hosts that need no item of `packages.gitHosts`. They take no explicit port, and no item can name them.
 const BUILT_IN: [(&str, ForgeKind); 3] =
     [("github.com", ForgeKind::Github), ("gitlab.com", ForgeKind::Gitlab), ("bitbucket.org", ForgeKind::Bitbucket)];
-/// The most parts of a gitlab repo path: 20 groups and the repo. Each other forge has an owner and a repo.
-const MAX_GITLAB_PARTS: usize = 21;
 /// The other origins of `github.com`: the archive of a token request, and the archive with no token.
 const GITHUB_API: &str = "https://api.github.com/";
 const GITHUB_DOWNLOAD: &str = "https://codeload.github.com/";
@@ -298,7 +296,8 @@ impl GitRepo {
             None => *settings.hosts.get(&place.key()).ok_or_else(unknown)?,
         };
         let parts: Vec<&str> = parts.collect();
-        let max = if kind == ForgeKind::Gitlab { MAX_GITLAB_PARTS } else { 2 };
+        // A gitlab repo path has groups (the lock limit); each other forge has an owner and a repo.
+        let max = if kind == ForgeKind::Gitlab { MAX_REPO_PARTS } else { 2 };
         if !(2..=max).contains(&parts.len()) || !parts.iter().all(|part| is_repo_part(part)) {
             return Err(NpmError::new("git_spec", format!("a repo path of {} has 2 to {max} parts", clip(&place.key()))));
         }
@@ -367,7 +366,8 @@ impl GitRepo {
         std::iter::once(&self.origin).chain((self.api != self.origin).then_some(&self.api))
     }
 
-    /// The origins of the forge of the repo, as (scheme, host, port).
+    /// The origins of the forge of the repo, as (scheme, host, port). Feature `test-support`.
+    #[cfg(feature = "test-support")]
     #[must_use]
     pub fn origins(&self) -> Vec<(&'static str, String, u16)> {
         self.token_origins()
@@ -446,6 +446,8 @@ pub(crate) fn auth_header(kind: ForgeKind, request: GitRequest, token: &str) -> 
         (ForgeKind::Bitbucket, _) => basic("x-token-auth"),
         (ForgeKind::Gitea, _) => plain(AUTHORIZATION, "token "),
     };
+    // Accepted (security NOTE 9): `HeaderValue` holds its own copy of the token, which is not zeroed when the request
+    // drops, as the header of `packages.npmTokens`. The copy is sensitive: its `Debug` text shows no token.
     let mut value = HeaderValue::from_str(&value)
         .map_err(|_| NpmError::new("git_auth", "a token of packages.gitTokens has a character that a header cannot hold"))?;
     value.set_sensitive(true);

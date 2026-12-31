@@ -97,7 +97,7 @@ fn the_urls_of_each_kind() {
 #[test]
 fn one_repo_has_one_identity() {
     let identity = |text: &str| repo(text).identity(&sha(), None).unwrap().text();
-    let texts: BTreeSet<String> = ["github:Acme/CRM", "git+https://github.com/acme/crm.git", "git+https://GitHub.com:443/ACME/Crm.GIT"]
+    let texts: BTreeSet<String> = ["github:Acme/CRM", "git+https://github.com/acme/crm.git", "git+https://GitHub.com/ACME/Crm.GIT"]
         .into_iter()
         .map(identity)
         .chain([GitRepo::of_spec(&GitSpec::parse_dep("acme/crm").unwrap().unwrap(), &settings())
@@ -128,6 +128,9 @@ fn the_host_check_runs_first() {
     let code = |text: &str| GitRepo::of_spec(&spec(text), &settings()).err().map(|error| error.code);
     for text in [
         "git+https://github.com:8443/a/b",
+        // The default port too: a built-in host takes no explicit port.
+        "git+https://github.com:443/a/b",
+        "git+https://GitHub.com:443/ACME/Crm.GIT",
         "git+https://gitlab.com:80/a/b",
         "git+https://bitbucket.org:444/a/b",
         // A wrong port is told before a wrong part count.
@@ -268,14 +271,25 @@ fn settings_refuse_bad_items() {
         refused(host("git.example", kind), kind);
     }
     let token_in_url = format!("u:{TOKEN}@git.example");
-    for bad in ["", "a/b", "https://git.example", "git.example:0", "git.example:99999", "a_b.example", "[::ffff:127.0.0.1]", &token_in_url]
-    {
+    for bad in [
+        "",
+        "a/b",
+        "https://git.example",
+        "git.example:0",
+        "git.example:99999",
+        "a_b.example",
+        "[::ffff:127.0.0.1]",
+        &token_in_url,
+        "git.example.",
+        "git.example.:8443",
+        "git..example",
+    ] {
         refused(host(bad, "gitea"), bad);
     }
     refused(host("git.example", "gitea").and_then(|settings| settings.with_host("GIT.example:443", "gitlab")), "a host twice");
 
     let token = || Zeroizing::new(TOKEN.to_owned());
-    for bad in ["", "a/b", "git.example:0", &token_in_url] {
+    for bad in ["", "a/b", "git.example:0", &token_in_url, "git.example."] {
         refused(GitSettings::new(1).with_token(bad, token()), bad);
     }
     refused(

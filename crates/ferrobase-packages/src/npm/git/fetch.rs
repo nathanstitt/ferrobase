@@ -5,8 +5,11 @@
 //! that `packages.gitHosts` names (else `git_not_tls`), and no user. A trusted hop to an origin of `packages.gitHosts`
 //! goes through the client whose guard opens those hosts; every other hop goes through the client whose guard opens no
 //! host, so an address that is not public is refused. An untrusted fetch (a git edge below a registry package, R6)
-//! never reaches an origin of `packages.gitHosts` (also when `fetch.allowCidr` covers it) and never sends a token: its
-//! refusal of such an origin or of an address that is not public is `git_host_unknown`. The token of each hop is chosen again by the URL of that hop (`GitRepo::token_for_hop`).
+//! never reaches a host of `packages.gitHosts` (on no port) and never sends a token. Its client has a guard with no
+//! `fetch.allowCidr` range: that setting is no consent for a registry package. Its refusal of such a host or of an
+//! address that is not public is `git_host_unknown`. A hop host with an empty label or a `.` at the end is refused
+//! before each origin compare. The token of each hop is chosen again by the URL of that hop
+//! (`GitRepo::token_for_hop`).
 //!
 //! No error and no log line holds a hop URL, a query or a header value: a redirect URL can hold a signed query.
 
@@ -42,8 +45,12 @@ pub struct HttpForge {
     client: reqwest::Client,
     /// The client of the trusted hops to an origin of `packages.gitHosts`: those hosts are open.
     open_client: reqwest::Client,
+    /// The client of the untrusted hops: no open host and no `fetch.allowCidr` range (R6: that setting is no consent
+    /// for a registry package).
+    untrusted_client: reqwest::Client,
     settings: GitSettings,
     guard: EgressGuard,
+    untrusted_guard: EgressGuard,
     refs_permits: Semaphore,
     archive_permits: Arc<Semaphore>,
 }
@@ -64,14 +71,21 @@ impl HttpForge {
     pub fn new(settings: GitSettings, archive_permits: Arc<Semaphore>) -> Result<HttpForge, NpmError> {
         let guard = EgressGuard::new(settings.allow().to_vec(), std::collections::BTreeSet::new());
         let open_guard = EgressGuard::new(settings.allow().to_vec(), settings.open_hosts());
+        let untrusted_guard = EgressGuard::new(Vec::new(), std::collections::BTreeSet::new());
         #[cfg(feature = "test-support")]
-        let (guard, open_guard) = (guard.with_hosts(settings.test_hosts().to_vec()), open_guard.with_hosts(settings.test_hosts().to_vec()));
+        let (guard, open_guard, untrusted_guard) = (
+            guard.with_hosts(settings.test_hosts().to_vec()),
+            open_guard.with_hosts(settings.test_hosts().to_vec()),
+            untrusted_guard.with_hosts(settings.test_hosts().to_vec()),
+        );
         // No idle connection: no descriptor stays open past a fetch.
         Ok(HttpForge {
             client: http_client("git", guard.clone(), "git_fetch_failed", 0)?,
             open_client: http_client("git", open_guard, "git_fetch_failed", 0)?,
+            untrusted_client: http_client("git", untrusted_guard.clone(), "git_fetch_failed", 0)?,
             settings,
             guard,
+            untrusted_guard,
             refs_permits: Semaphore::new(REFS_PERMITS),
             archive_permits,
         })
@@ -92,6 +106,13 @@ impl HttpForge {
 
     /// The hop rule for a fetch of `repo` to `url`. `Ok(true)`: the hop uses the open client.
     async fn check_hop(&self, repo: &GitRepo, url: &Url, trust: Trust, what: &str) -> Result<bool, FetchError> {
+        // `h.` is the host `h` in DNS, but no origin compare sees that: such a host is refused before each compare.
+        if let Some(Host::Domain(domain)) = url.host()
+            && domain.split('.').any(str::is_empty)
+        {
+            let code = if trust == Trust::Trusted { "git_fetch_failed" } else { "git_host_unknown" };
+            return Err(FetchError::new(code, format!("{what}: a hop host with an empty label or a '.' at the end is refused")));
+        }
         let open = repo.is_open_origin(&self.settings, url);
         let tls = match url.scheme() {
             "https" => true,
@@ -110,16 +131,18 @@ impl HttpForge {
         if !url.username().is_empty() || url.password().is_some() {
             return Err(FetchError::new("git_url_credentials", format!("{what}: a hop with a user or a password is refused")));
         }
-        // R6/D7: an origin of `packages.gitHosts` is never reached by an untrusted fetch, also when `fetch.allowCidr`
-        // covers its address.
+        let host = url.host_str().unwrap_or_default();
+        // R6/D7: a host of `packages.gitHosts` is never reached by an untrusted fetch, on no port and also when
+        // `fetch.allowCidr` covers its address.
+        if trust == Trust::Untrusted && (open || self.settings.open_hosts().contains(host)) {
+            return Err(not_public(trust, what));
+        }
         if open {
-            return match trust {
-                Trust::Trusted => Ok(true),
-                Trust::Untrusted => Err(not_public(trust, what)),
-            };
+            return Ok(true);
         }
         let not_public = || not_public(trust, what);
-        let host = url.host_str().unwrap_or_default();
+        // The guard of the client of the hop: an untrusted hop has no `fetch.allowCidr` range.
+        let guard = if trust == Trust::Trusted { &self.guard } else { &self.untrusted_guard };
         // The resolver does not see an IP literal: it is checked here.
         let literal = match url.host() {
             Some(Host::Ipv4(ip)) => Some(std::net::IpAddr::V4(ip)),
@@ -127,9 +150,9 @@ impl HttpForge {
             Some(Host::Domain(_)) | None => None,
         };
         match literal {
-            Some(ip) if self.guard.allows(host, ip) => Ok(false),
+            Some(ip) if guard.allows(host, ip) => Ok(false),
             Some(_) => Err(not_public()),
-            None => match self.guard.lookup(host).await {
+            None => match guard.lookup(host).await {
                 Ok(_) => Ok(false),
                 Err(EgressLookupError::NotPublic(_)) => Err(not_public()),
                 Err(EgressLookupError::Lookup { .. }) => {
@@ -159,7 +182,11 @@ impl HttpForge {
         let mut redirects = 0;
         loop {
             let open = self.check_hop(repo, &url, trust, &what).await?;
-            let client = if open { &self.open_client } else { &self.client };
+            let client = match (open, trust) {
+                (true, _) => &self.open_client,
+                (false, Trust::Trusted) => &self.client,
+                (false, Trust::Untrusted) => &self.untrusted_client,
+            };
             // No `Git-Protocol` header: the advertisement is of protocol v0.
             let mut builder = client.get(url.clone()).header(USER_AGENT, AGENT);
             if let Some(token) = repo.token_for_hop(&self.settings, &url, trust) {
@@ -271,5 +298,53 @@ mod tests {
         let untrusted = git_transport(Trust::Untrusted, what, &error);
         assert_eq!(untrusted.code, "git_host_unknown");
         assert_eq!(untrusted.message, format!("{what}: a git dependency of a registry package may not reach a private host"));
+    }
+
+    /// R6 on each hop (a redirect hop is checked by this rule, as the first one): an untrusted fetch reaches no host of
+    /// `packages.gitHosts` (spelt with a `.` at the end, or on any port) and no address that only `fetch.allowCidr`
+    /// opens. A host with an empty label is refused for each fetch. No hop of this test sends a request.
+    #[tokio::test]
+    async fn an_untrusted_hop_reaches_no_git_host_and_no_allowed_range() {
+        let private: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+        let other: std::net::IpAddr = "10.0.0.2".parse().unwrap();
+        let hosts = vec![("git.test".to_string(), private), ("git.test.".to_string(), private), ("other.test".to_string(), other)];
+        let settings = GitSettings::new(1)
+            .with_host("git.test:8443", "gitea")
+            .unwrap()
+            .with_allow(vec!["10.0.0.0/8".parse().unwrap()])
+            .with_test_hosts(hosts);
+        let forge = HttpForge::new(settings, Arc::new(Semaphore::new(1))).unwrap();
+        let spec = super::super::GitSpec::parse_top("git+https://git.test:8443/acme/crm").unwrap().unwrap();
+        let repo = GitRepo::of_spec(&spec, forge.settings()).unwrap();
+        let what = "the archive of git.test:8443/acme/crm";
+        let hop = |to: &str, trust: Trust| {
+            let url = Url::parse(to).unwrap();
+            let forge = &forge;
+            let repo = &repo;
+            async move { forge.check_hop(repo, &url, trust, what).await.map_err(|error| (error.code, error.message)) }
+        };
+        let untrusted = Err(("git_host_unknown", format!("{what}: a git dependency of a registry package may not reach a private host")));
+        for to in [
+            "https://git.test:8443/x",
+            "https://GIT.test:8443/x",
+            "https://git.test:9443/x",
+            "https://git.test/x",
+            "https://other.test/x",
+            "https://10.0.0.3/x",
+        ] {
+            assert_eq!(hop(to, Trust::Untrusted).await, untrusted, "{to}");
+        }
+        assert_eq!(hop("https://git.test:8443/x", Trust::Trusted).await, Ok(true));
+        assert_eq!(hop("https://other.test/x", Trust::Trusted).await, Ok(false));
+        assert_eq!(hop("https://10.0.0.3/x", Trust::Trusted).await, Ok(false));
+        let empty_label = |trust| {
+            let code = if trust == Trust::Trusted { "git_fetch_failed" } else { "git_host_unknown" };
+            Err((code, format!("{what}: a hop host with an empty label or a '.' at the end is refused")))
+        };
+        for to in ["https://git.test.:8443/x", "https://GIT.test.:8443/x", "https://git..test/x", "https://other.test./x"] {
+            for trust in [Trust::Trusted, Trust::Untrusted] {
+                assert_eq!(hop(to, trust).await, empty_label(trust), "{to} {trust:?}");
+            }
+        }
     }
 }

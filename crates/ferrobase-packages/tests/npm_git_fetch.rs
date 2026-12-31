@@ -256,6 +256,17 @@ async fn a_redirect_to_http_or_a_private_address_is_refused() {
     let result = forge.archive(&repo, &sha(MAIN), Trust::Trusted).await;
     assert_eq!(code(&result), Some("git_url_credentials"));
     errors.extend(result.err());
+    // A hop host with a `.` at the end (the host of DNS, but another origin text) or an empty label, before each other
+    // rule of the hop. The untrusted twin of this rule is the unit test of `check_hop`: no untrusted fetch can start on
+    // a fake forge, which serves no TLS.
+    for to in [format!("http://localhost.:{}", other.port()), format!("https://git..example.test:{}", other.port())] {
+        fake.redirect_archives(&to, "q=1");
+        let result = forge.archive(&repo, &sha(MAIN), Trust::Trusted).await;
+        assert_eq!(code(&result), Some("git_fetch_failed"), "{to}");
+        let error = result.unwrap_err();
+        assert!(error.message.contains("a hop host with an empty label or a '.' at the end is refused"), "{error}");
+        errors.push(error);
+    }
     assert!(other.requests().is_empty());
     assert_clean(&errors);
 

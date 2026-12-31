@@ -14,14 +14,15 @@ pub const PACKAGE_LOCK_DDL: &str = "CREATE TABLE IF NOT EXISTS _package_lock (na
   optional INTEGER NOT NULL CHECK (optional IN (0, 1)), os TEXT NOT NULL, cpu TEXT NOT NULL, libc TEXT NOT NULL, \
   git TEXT NOT NULL DEFAULT '', PRIMARY KEY (name, version, git)) STRICT";
 
-/// The most parts of the repo path of an identity (a gitlab group path: 20 groups and the repo).
-const MAX_REPO_PARTS: usize = 21;
+/// The most parts of the repo path of an identity (a gitlab group path: 20 groups and the repo). The one copy of these
+/// limits: the spec grammar of the packages crate reads them.
+pub const MAX_REPO_PARTS: usize = 21;
 /// The longest part of a repo path, in bytes.
 const MAX_REPO_PART_BYTES: usize = 100;
 /// The most parts of the subdirectory of an identity.
-const MAX_SUBDIR_PARTS: usize = 64;
+pub const MAX_SUBDIR_PARTS: usize = 64;
 /// The longest subdirectory of an identity, in bytes.
-const MAX_SUBDIR_BYTES: usize = 1024;
+pub const MAX_SUBDIR_BYTES: usize = 1024;
 /// The text between the SHA and the subdirectory of an identity.
 const PATH_MARK: &str = "::path:";
 
@@ -154,6 +155,10 @@ fn check_host(text: &str) -> Result<(), String> {
         };
         if host.is_empty() || !host.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b".-".contains(&byte)) {
             return Err("a host is [a-z0-9.-]+ or [<ipv6>]".to_string());
+        }
+        // `h.` names the host `h` in DNS, but an origin compare sees two hosts: one host has one text.
+        if host.split('.').any(str::is_empty) {
+            return Err("a host has no empty label and no '.' at the end".to_string());
         }
         port
     };

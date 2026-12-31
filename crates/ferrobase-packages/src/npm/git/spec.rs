@@ -1,7 +1,7 @@
 //! The grammar of a git spec. A spec is hostile input, and a token can be in it by mistake, so no error of this file
 //! holds a piece of it. Each part that can go into a URL or into the lock is checked here.
 
-use ferrobase_data::package_lock::{is_repo_part, is_subdir_part};
+use ferrobase_data::package_lock::{MAX_REPO_PARTS, MAX_SUBDIR_BYTES, MAX_SUBDIR_PARTS, is_repo_part, is_subdir_part};
 use url::Url;
 
 use super::super::registry::is_loopback;
@@ -10,11 +10,6 @@ use super::super::{NpmError, NpmRange};
 
 /// The longest ref name, in bytes.
 pub(super) const MAX_REF_BYTES: usize = 255;
-/// The most parts of a repo path: 20 gitlab groups and the repo.
-const MAX_REPO_PARTS: usize = 21;
-/// The longest subdirectory, in bytes, and its most parts.
-const MAX_SUBDIR_BYTES: usize = 1024;
-const MAX_SUBDIR_PARTS: usize = 64;
 /// The fewest hex digits that make an attribute a short SHA.
 const SHORT_SHA_BYTES: usize = 7;
 /// The ref names that a forge fills with the commits of other people.
@@ -197,10 +192,8 @@ pub enum ForgeForm {
         http: bool,
         /// The lower-case host; an IPv6 host in brackets.
         host: String,
-        /// The port, when it is not the default one of the scheme.
+        /// The port as the spec writes it, also the default one of the scheme (a built-in host refuses each port).
         port: Option<u16>,
-        /// The repo path, the same as `GitSpec::parts`.
-        parts: Vec<String>,
     },
 }
 
@@ -328,14 +321,24 @@ fn url_form(text: &str, rest: &str, http: bool) -> Result<GitSpec, NpmError> {
     let url = Url::parse(&format!("{scheme}://{authority}/")).map_err(|_| bad_host())?;
     let host = url.host_str().ok_or_else(bad_host)?.to_owned();
     // The characters of a host of the lock identity.
-    let is_host = host.starts_with('[') || host.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte));
-    if !is_host || url.port() == Some(0) {
+    let is_host = host.starts_with('[')
+        || (host.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte)) && !host.split('.').any(str::is_empty));
+    // The port as written: `url` drops a default port, but a built-in host refuses each explicit port.
+    let port_text = match authority.strip_prefix('[') {
+        Some(inner) => inner.split_once(']').and_then(|(_, rest)| rest.strip_prefix(':')),
+        None => authority.split_once(':').map(|(_, port)| port),
+    };
+    if !is_host || url.port() == Some(0) || port_text == Some("") {
         return Err(bad_host());
     }
+    let port = match port_text {
+        Some(_) => url.port_or_known_default(),
+        None => None,
+    };
     if http && !is_loopback(&url) {
         return Err(unsupported("git+http is supported only for a loopback host; use git+https"));
     }
     let parts = repo_parts(path, MAX_REPO_PARTS)?;
-    let form = ForgeForm::Url { http, host, port: url.port(), parts: parts.clone() };
+    let form = ForgeForm::Url { http, host, port };
     Ok(GitSpec { form, parts, committish, text: text.to_owned() })
 }
