@@ -334,8 +334,8 @@ impl HttpRegistry {
         let (guard, registry_guard) =
             (guard.with_hosts(settings.test_hosts.clone()), registry_guard.with_hosts(settings.test_hosts.clone()));
         // `usize::MAX` is the default of reqwest: the registry client keeps its idle connections.
-        let client = http_client(guard.clone(), "npm_fetch_failed", usize::MAX)?;
-        let registry_client = http_client(registry_guard, "npm_fetch_failed", usize::MAX)?;
+        let client = http_client("npm", guard.clone(), "npm_fetch_failed", usize::MAX)?;
+        let registry_client = http_client("npm", registry_guard, "npm_fetch_failed", usize::MAX)?;
         Ok(HttpRegistry {
             client,
             registry_client,
@@ -469,9 +469,9 @@ fn host_of(url: &Url) -> String {
     }
 }
 
-/// A client with `guard` as its resolver that keeps at most `max_idle` idle connections of a host; `code` is the code
-/// of its error.
-pub(crate) fn http_client(guard: EgressGuard, code: &'static str, max_idle: usize) -> Result<reqwest::Client, NpmError> {
+/// The `npm` or `git` client with `guard` as its resolver that keeps at most `max_idle` idle connections of a host;
+/// `code` is the code of its error.
+pub(crate) fn http_client(name: &str, guard: EgressGuard, code: &'static str, max_idle: usize) -> Result<reqwest::Client, NpmError> {
     let builder = reqwest::Client::builder()
         .no_proxy()
         .pool_max_idle_per_host(max_idle)
@@ -480,7 +480,7 @@ pub(crate) fn http_client(guard: EgressGuard, code: &'static str, max_idle: usiz
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .dns_resolver(std::sync::Arc::new(guard));
-    let failed = |error: &dyn std::fmt::Display| NpmError::new(code, format!("the HTTP client did not start: {error}"));
+    let failed = |error: &dyn std::fmt::Display| NpmError::new(code, format!("the {name} HTTP client did not start: {error}"));
     ferrobase_client_tls::ring_tls(builder, &ferrobase_client_tls::Roots::System, ferrobase_client_tls::Alpn::Http1)
         .map_err(|error| failed(&error))?
         .build()

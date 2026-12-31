@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use ferrobase_js::{EgressGuard, EgressLookupError};
+use ferrobase_js::{EgressGuard, EgressLookupError, EgressRefused};
 use futures_util::future::BoxFuture;
 use reqwest::header::{CONTENT_TYPE, HeaderValue, LOCATION, USER_AGENT};
 use tokio::sync::Semaphore;
@@ -68,8 +68,8 @@ impl HttpForge {
         let (guard, open_guard) = (guard.with_hosts(settings.test_hosts().to_vec()), open_guard.with_hosts(settings.test_hosts().to_vec()));
         // No idle connection: no descriptor stays open past a fetch.
         Ok(HttpForge {
-            client: http_client(guard.clone(), "git_fetch_failed", 0)?,
-            open_client: http_client(open_guard, "git_fetch_failed", 0)?,
+            client: http_client("git", guard.clone(), "git_fetch_failed", 0)?,
+            open_client: http_client("git", open_guard, "git_fetch_failed", 0)?,
             settings,
             guard,
             refs_permits: Semaphore::new(REFS_PERMITS),
@@ -104,18 +104,16 @@ impl HttpForge {
                 format!("{what}: a hop must use https, or http to a loopback host of packages.gitHosts"),
             ));
         }
-        if url.host().is_none() || !url.username().is_empty() || url.password().is_some() {
-            return Err(FetchError::new("git_fetch_failed", format!("{what}: a hop with no host or with a user is refused")));
+        if url.host().is_none() {
+            return Err(FetchError::new("git_fetch_failed", format!("{what}: a hop with no host is refused")));
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(FetchError::new("git_url_credentials", format!("{what}: a hop with a user or a password is refused")));
         }
         if open && trust == Trust::Trusted {
             return Ok(true);
         }
-        let not_public = || match trust {
-            Trust::Untrusted => {
-                FetchError::new("git_host_unknown", format!("{what}: a git dependency of a registry package may not reach a private host"))
-            }
-            Trust::Trusted => FetchError::new("git_fetch_failed", format!("{what}: an address of the fetch is not public")),
-        };
+        let not_public = || not_public(trust, what);
         let host = url.host_str().unwrap_or_default();
         // The resolver does not see an IP literal: it is checked here.
         let literal = match url.host() {
@@ -164,7 +162,7 @@ impl HttpForge {
                     .map_err(|error| FetchError::new(error.code, format!("{what}: {}", error.message)))?;
                 builder = builder.header(name, value);
             }
-            let response = builder.send().await.map_err(|error| transport("git_fetch_failed", &what, &error))?;
+            let response = builder.send().await.map_err(|error| git_transport(trust, &what, &error))?;
             let status = response.status().as_u16();
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 if redirects == MAX_REDIRECTS {
@@ -198,6 +196,30 @@ impl HttpForge {
     }
 }
 
+/// The refusal of an address that is not public. It names no hop host: a hop can be a redirect host. An untrusted fetch
+/// gets the code and the text of R6.
+fn not_public(trust: Trust, what: &str) -> FetchError {
+    match trust {
+        Trust::Untrusted => {
+            FetchError::new("git_host_unknown", format!("{what}: a git dependency of a registry package may not reach a private host"))
+        }
+        Trust::Trusted => FetchError::new("git_fetch_failed", format!("{what}: an address of the fetch is not public")),
+    }
+}
+
+/// The error of a request that did not get an answer. A refusal of the client's resolver (an address that turned
+/// private after `check_hop`) is [`not_public`]; each other error is a reason with no URL and no host.
+fn git_transport(trust: Trust, what: &str, error: &reqwest::Error) -> FetchError {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(cause) = source {
+        if cause.is::<EgressRefused>() {
+            return not_public(trust, what);
+        }
+        source = cause.source();
+    }
+    transport("git_fetch_failed", what, error)
+}
+
 /// The client is closed: its permits are gone.
 fn closed() -> FetchError {
     FetchError::new("git_fetch_failed", "the git client is closed")
@@ -222,5 +244,27 @@ impl Forge for HttpForge {
             let (body, _) = self.fetch(repo, start, GitRequest::Archive, trust, self.settings.max_archive_bytes()).await?;
             Ok(body)
         })
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use super::*;
+
+    /// A refusal of the client's resolver (a host that turned private after `check_hop`, DNS rebinding) names no hop
+    /// host, and an untrusted fetch gets the code and the text of R6. The resolver refuses before any connection.
+    #[tokio::test]
+    async fn a_refusal_of_the_resolver_names_no_hop_host() {
+        let private: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+        let settings = GitSettings::new(1).with_test_hosts(vec![("rebind.example.test".to_string(), private)]);
+        let forge = HttpForge::new(settings, Arc::new(Semaphore::new(1))).unwrap();
+        let error = forge.client.get("https://rebind.example.test/codeload/x").send().await.unwrap_err();
+        let what = "the archive of git.example/acme/crm";
+        let trusted = git_transport(Trust::Trusted, what, &error);
+        assert_eq!(trusted.code, "git_fetch_failed");
+        assert_eq!(trusted.message, format!("{what}: an address of the fetch is not public"));
+        let untrusted = git_transport(Trust::Untrusted, what, &error);
+        assert_eq!(untrusted.code, "git_host_unknown");
+        assert_eq!(untrusted.message, format!("{what}: a git dependency of a registry package may not reach a private host"));
     }
 }

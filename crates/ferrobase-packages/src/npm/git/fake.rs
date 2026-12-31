@@ -229,7 +229,7 @@ impl FakeForge {
         self.state.inner().archives.insert(sha.to_string(), bytes);
     }
 
-    /// Each refs request gets `bytes` with the content type `content_type` from now on.
+    /// Each refs request, of each repo of the fake, gets `bytes` with the content type `content_type` from now on.
     pub fn refs_body(&self, bytes: Vec<u8>, content_type: &str) {
         self.state.inner().refs_body = Some((bytes, content_type.to_string()));
     }
