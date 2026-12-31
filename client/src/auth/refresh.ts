@@ -178,7 +178,8 @@ export function cookieLock(options: { onWaiting: (waiting: boolean) => void }): 
                 const run = (): Promise<void> => {
                     if (ongoing !== null) return ongoing
                     if (!start()) return Promise.resolve()
-                    ongoing = work().then(resolve, reject)
+                    // `work` runs in a promise: a synchronous throw of it must reject the sign-in, not the lock callback.
+                    ongoing = Promise.resolve().then(work).then(resolve, reject)
                     return ongoing
                 }
                 const failed = (error: unknown) => {

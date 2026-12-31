@@ -6,6 +6,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type Auth, createAuth, REFRESH_LOCK, SIGN_IN_STEAL_MS, YIELD_CHANNEL } from '../src/auth/index.ts'
+import { cookieLock } from '../src/auth/refresh.ts'
 import { FerrobaseError } from '../src/index.ts'
 import { memoryStorage } from './auth-server.ts'
 import { tagOf } from './fake-socket.ts'
@@ -150,6 +151,21 @@ describe('web: a sign-in gives way to no held request (G175)', () => {
     afterEach(() => {
         vi.unstubAllGlobals()
         vi.restoreAllMocks()
+    })
+
+    it('a sign-in whose work throws synchronously rejects with that error', async () => {
+        const failure = new Error('the work failed')
+        let settled: unknown = 'pending'
+        void cookieLock({ onWaiting: () => {} })
+            .signIn(() => {
+                throw failure
+            })
+            .catch((error: unknown) => {
+                settled = error
+            })
+        // Not a wait on the lock: Node keeps the lock held when a callback throws synchronously, so that would hang here.
+        await new Promise((done) => setImmediate(done))
+        expect(settled).toBe(failure)
     })
 
     it('same tab: a sign-in aborts the held sign-out-all, and its request goes after the abort', async () => {
