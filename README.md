@@ -339,13 +339,59 @@ Part 1e-1 gives each setting of `serve` that an operator sets for a deployment o
 2. the process environment (`FERROBASE_SERVER_CODE_WRITE_RUNTIMES`);
 3. the file `<data>/.env`, or `--env-file <path>`;
 4. the configuration file;
-5. the key `"ferrobase"` of the `package.json` of the app (the app settings only: `auth`, `http.csp`, `seed`, `pkg`, `operator` and `api`);
-6. for a secret key only: the stored secret (see below);
-7. the default.
+5. the database: a value that an operator wrote (see **Stored values**);
+6. the key `"ferrobase"` of the `package.json` of the app (the app settings only: `auth`, `http.csp`, `seed`, `pkg`, `operator`, `api` and `upgrades`);
+7. for a secret key only: the stored secret (see below);
+8. the default.
 
 The env name of a key is `FERROBASE_` and the parts of the key in capitals, with `_` before each capital of a camel-case part. An env name that starts with the prefix of a section and names no key stops the start. A value changes at a restart. A secret changes at once.
 
+**Stored values.** The database can hold a value for these keys only:
+
+| Keys | Who can write them | A change applies |
+|---|---|---|
+| `api.tokenStepUp` | a superuser in a session only | at once |
+| `upgrades.auto`, `upgrades.window`, `upgrades.timeZone` | `settings:upgrades` and `packages` | at once |
+| `backup.schedule`, `backup.keep` | `settings:backup` | after a restart |
+| `backup.target`, `backup.s3.bucket`, `backup.s3.endpoint`, `backup.s3.region`, `backup.s3.prefix`, `backup.s3.pathStyle`, `backup.s3.accessKeyId` | a superuser, or `settings:backup` and `secrets:backup` | after a restart |
+| `mail.from`, `mail.replyTo` | `settings:mail` | after a restart |
+| `mail.transport`, `mail.smtp.host`, `mail.smtp.port`, `mail.smtp.security`, `mail.smtp.username`, `mail.smtp.pool`, `mail.smtp.timeoutSeconds` | a superuser, or `settings:mail` and `secrets:mail` | after a restart |
+| each setting `pkg.<package>.<key>` that an installed package declares | a superuser, or `settings:pkg.<package>` and `secrets:pkg.<package>` | after a restart |
+
+The secrets `backup.s3.secretAccessKey`, `mail.smtp.password` and each secret of an installed package are on the list too. They are in the stored secrets, not in the stored values.
+
+A stored value wins over `package.json` and over the default. Each other source wins over it. The server, `backup`, `seed`, `config show` and `dev` read the same stored values. An org of a shard reads none.
+
+A stored value never stops the start, except in one case. The env or `.env` sets a secret of a section, the deployment sets a value that makes an endpoint necessary (such as `backup.target=s3` or `mail.transport=smtp`), and only a stored value gives that endpoint (such as `backup.s3.bucket` or `mail.smtp.host`). The stored value is then not in use (see `endpoint_locked` below), and the start stops. In this case, set the endpoint keys in the deployment.
+
+A package operation and a `SIGHUP` reload read the stored values of the new set of packages by the same rules. A live package operation does not get back a stored value that the start did not use. The next start checks that value again, and uses it if it passes.
+
+- A stored value that is not on the list, that names no key, or that is not JSON is not in use. One `error` line says so: `stored_setting_ignored`, with the key and the reason (`off_allowlist`, `unknown_key`, `not_json` or `invalid_value`).
+- When the stored values of a section (`upgrades`, `backup`, `mail` or `pkg.<package>`) do not pass the checks of a start, and the section passes without them, none of them is in use. One `error` line says so: `stored_settings_ignored`, with the section, the keys and the reason `section_check`.
+- While the env or `.env` sets a secret of a section, no stored value of an endpoint key of that section is in use: a role that chose the host before must not get that secret. The endpoint keys are `mail.transport`, `mail.smtp.*`, `backup.target`, `backup.s3.*` and each `pkg.<package>.<key>`. One `error` line says so: `stored_settings_ignored`, with the reason `endpoint_locked`. `DELETE settings/<key>` removes such a row.
+- When the S3 service refuses the bucket of `backup.target` at a start and a stored `backup.*` value is in use, the start drops the stored `backup.*` values (the reason `probe_failed`) and goes on with the target of the deployment. With no stored value in use, the start stops. The line has the field `cause`, a fixed code of the failure.
+- When that S3 target still fails and `backup.s3.secretAccessKey` comes from the database, the start goes on. No backup is scheduled in this run, and `backup now` and `backup list` answer `backup_not_ready`. One `error` line says so: `stored_secret_rejected`, with the key and the cause. Set the secret again and restart. A secret from the env or `.env` stops the start.
+- A stored `api.tokenStepUp` that is not in use gives `required`, also when `package.json` says `off`.
+- When the database cannot be read, no stored value is in use. One `error` line says so: `stored_settings_unread`.
+
+The lines hold no value. The rows stay in the database. `config show` gives the source of a stored value as `the database`. A stored `api.tokenStepUp` of `off` writes the `warn` line `api_token_step_up_off` at the start.
+
 **API settings.** `api.tokenStepUp` is `required` (the default) or `off`. With `required`, an API token must send a step-up grant to make an operator change. With `off`, an API token with the scope `admin` needs no grant. Its user must still hold the operator group of the change. A session is not affected: it always needs a step-up. The key comes from a flag, the environment (`FERROBASE_API_TOKEN_STEP_UP`), `.env`, the configuration file or `package.json` (`"ferrobase": {"api": {"tokenStepUp": "off"}}`). An `off` from `package.json` writes one `warn` line at the start (`api_token_step_up_off`). A plan of the router can set the key or leave it to the org. The supervisor of a shard can do the same. When the plan sets the key, the plan's value wins over the org's own value (`package.json`). When the plan does not set the key, the org's own value applies. Each other value stops the start. Each `FERROBASE_API_*` name that is not a key also stops the start.
+
+**Automatic upgrades.** Four keys set the schedule of the automatic upgrades of packages (for the behaviour, see "Automatic upgrades" in "Packages: operations"):
+
+| Key | Value | Default |
+|---|---|---|
+| `upgrades.auto` | `off` or `on` | `off` |
+| `upgrades.window` | `HH:MM-HH:MM`, the time of each day in which an upgrade can start | `03:00-05:00` |
+| `upgrades.timeZone` | the IANA name of the time zone of the window, such as `Europe/Berlin` | `UTC` |
+| `upgrades.resultJob` | `<package>.<job>`: the job of that package that gets the result | not set |
+
+The job name has the form of each job name (`[a-z][a-z0-9_.:-]*`, at most 64 bytes). The first dot of `upgrades.resultJob` ends the package name, so the job name can hold dots.
+
+The hours of a window are `00` to `23` and the minutes are `00` to `59`. The two times must be different. A window whose end is before its start passes midnight (`22:00-02:00`). On the day of a change to summer time, a start that the zone skips moves to the first minute after the gap. On the day of the change back, a start that occurs two times uses the first one. The window keeps its length on these days.
+
+Each key takes its value from the sources above, also from `package.json` (`"ferrobase": {"upgrades": {"auto": "on"}}`). A wrong value stops the start of `serve` and of `ferrobase dev`, also a member of `ferrobase.upgrades` that is not a key. The message names the key and its source, not the value. An `on` from `package.json` or from a stored value writes one `warn` line at the start (`auto_upgrades_on`).
 
 **The file.** The configuration file is `--config <path>`, else `<data>/ferrobase.toml` when it exists. A `--config` path that does not exist stops the start. The format is TOML (`toml` 1.2.3, which reads TOML 1.1). A table is a section, and a dotted key is a key:
 
@@ -1676,7 +1722,7 @@ The errors have the form `{"error": {"code", "message", "field"?, "reason"?, "re
 |---|---|
 | 400 | `invalid_request`, `invalid_cursor`, `invalid_expression`, `invalid_order`, `invalid_aggregate`, `invalid_code` (a call), `upload_cut` (`POST files`: the body ended before its end) |
 | 401 | `unauthenticated` (no bearer), `invalid_token`, `token_expired`, `session_ended` (a call or a `POST files` whose caller ended while it ran; the upload keeps no file) |
-| 403 | `insufficient_scope`, `insecure_transport`, `rule_denied` (also for a field that the user cannot write), `package_scope`, `sql_not_a_peer`, `not_allowed` (`POST files` from an impersonation session, and each operator route from an impersonation session or a package session), `forbidden` (an operator route: the user lacks the group, or a token of a user who is not a superuser now), `reauth_required` (an operator change with no valid step-up; with `reason` when a grant, or the lack of one, caused it) |
+| 403 | `insufficient_scope`, `insecure_transport`, `rule_denied` (also for a field that the user cannot write), `package_scope`, `sql_not_a_peer`, `not_allowed` (`POST files` from an impersonation session, and each operator route from an impersonation session or a package session), `forbidden` (an operator route: the user lacks the group, or a token of a user who is not a superuser now), `reauth_required` (an operator change with no valid step-up; with `reason` when a grant, or the lack of one, caused it), `shard_level_key` (`PUT operator/mfa` in an org of a shard whose supervisor holds `requireMfa`) |
 | 404 | `not_found` (also an unknown path), `unknown_collection`, `unknown_function`, `package_not_installed` (`GET operator/packages/<name>/grants`) |
 | 405 | `method_not_allowed`, with `Allow` |
 | 408 | `request_timeout`, `upload_idle` (`POST files`) |
@@ -1706,7 +1752,10 @@ An app screen can call operator functions as a signed-in user. A script can call
 | `GET packages/<name>/grants` | `grants` or `packages` | The answer of `ferrobase package grants <name> --json` |
 | `GET backups?from=target\|pre-migration` | `backups` | `{sets: [{id, kind, at, bytes, blobs}]}`; `target` is the default |
 | `GET mfa` | `mfa` | `{requireMfa}` |
-| `GET settings` | a `settings:` or `secrets:` group | `{keys: [{key, value, secret, set, source, writable, appliesAt}]}`, in key order; see "Settings" |
+| `PUT mfa` with `{requireMfa, dryRun?}` | `mfa`; see "Write of `requireMfa`" | `{requireMfa, dryRun}` |
+| `GET settings` | a `settings:` or `secrets:` group | `{keys: [{key, value, secret, set, source, writable, lock, stored, pending, appliesAt}]}`, in key order; see "Settings" |
+| `PUT settings/<key>` with `{value, dryRun?}` | by the key; see "Settings writes" | `{key, value, source, appliesAt, pending, dryRun}` |
+| `DELETE settings/<key>?dryRun=true\|false` | by the key; see "Settings writes" | `{key, removed, source, appliesAt, pending, dryRun}` |
 
 - **Reads.** A read needs no step-up, and no answer holds a secret. `build` is the identity of the build of the server code, and `server.version` is the version of the binary. `before` takes an operation id, and `next` is the `before` of the next page, or `null`. A server that does not have a read answers 503 `unavailable_here`. `dev` does not give the backup reads or the settings read.
 - **Package sources.** A `packages` holder sees the `source` of each package in `GET packages`. For an operator package from a directory, this is the path on the server.
@@ -1716,7 +1765,41 @@ An app screen can call operator functions as a signed-in user. A script can call
   - `value` of a secret is `null`. `set` is true when a source other than the default gives a value.
   - `source` is `flag`, `supervisor`, `env`, `dotenv`, `file`, `packageJson`, `database` or `default`.
   - `supervisor` is a value of the plan of a router or of the supervisor of a shard.
-  - `writable` is `false` for each key. `appliesAt` is `restart`, or `now` for a secret that needs no restart.
+  - `appliesAt` is `now` for `api.tokenStepUp`, `upgrades.auto`, `upgrades.window`, `upgrades.timeZone` and a secret that needs no restart. Else it is `restart`.
+  - A `now` key shows the `value` and the `source` in use. A `restart` key shows those of the start.
+  - `writable` is true when this caller can write the key: the key is writable, the caller has its groups (see "Settings writes"), `lock` is `null`, and the server is not an org of a shard. A screen can still get 400 `invalid_value` for a value, and must do a step-up.
+  - `lock` tells why no caller can write the key. It does not tell why this caller cannot: `writable: false` with `lock: null` means that this caller cannot write the key (a missing group, a token on `api.tokenStepUp`, or an org of a shard). A screen shows these labels:
+    - `deployment`: "set by the deployment". A flag, the environment, `.env` or the configuration file sets the key. An endpoint key also has this lock while the environment or `.env` sets a secret of its section.
+    - `supervisor`: the plan of a router or the supervisor of a shard sets the key.
+    - `notAllowed`: the key is not writable.
+    - `null`: there is no lock.
+  - `stored` is the value in the database now, or `null`: `{value, updatedAt, updatedBy, ignored}`. The `value` of a secret is `null`. A secret that the deployment also sets has `stored: null`. `ignored` is true for a value that the start did not use. A caller with the groups of the key can remove such a value with `DELETE settings/<key>`, also when `writable` is false, as for an endpoint key under a secret of the deployment. `DELETE` stays refused when a flag, the environment, `.env` or the configuration file sets the key itself, and for a stored row of a known key that is not on the allowlist. An org of a shard has no stored settings, but it can have a stored secret.
+  - `pending` is true when a restart is necessary for the stored values: a `restart` key whose value with the stored values of now is not the value of the start, or a secret that needs a restart whose stored value was written or removed after the start. A stored value with `ignored: true` is never `pending`. The answers of `PUT` and `DELETE` use the same rule.
+  - A stored row whose key the server does not have, such as a key of a package that went, is also in the answer for a user who holds `settings:<section>`. It has `value: null`, `writable: false`, `lock: "notAllowed"`, `ignored: true`, and `stored.value` is the value of the row. `stored.value` is `null` when the key also has a stored secret. `DELETE settings/<key>` removes such a row. It needs `settings:<section>` (and `packages` for `upgrades`), a step-up as each write, and makes the event `operator.settings.removed {key}`.
+  - The sensitive keys are `mail.smtp.username`, `mail.smtp.host`, `backup.s3.accessKeyId` and `backup.s3.endpoint`. A caller who does not have the groups to write one gets `null` as its `value` and as its stored `value`.
+- **Settings writes.** `PUT settings/<key>` stores a value in the database, and `DELETE settings/<key>` removes the stored value. A stored value is below a flag, the environment, `.env` and the configuration file, and above `package.json`. A secret has its own rules: see "Secrets" below.
+  - **Keys.** These keys are writable: `api.tokenStepUp`; `upgrades.auto`, `upgrades.window` and `upgrades.timeZone`; `backup.schedule`, `backup.keep`, `backup.target` and `backup.s3.{bucket,endpoint,region,prefix,pathStyle,accessKeyId}`; `mail.from`, `mail.replyTo`, `mail.transport` and `mail.smtp.{host,port,security,username,pool,timeoutSeconds}`; and each declared key `pkg.<name>.<key>` of an installed package that is not a secret.
+  - **Groups.** A key needs `settings:<section>`. An `upgrades.*` key needs `settings:upgrades` and `packages`. An endpoint key can send a secret of its section to another host: `mail.transport`, `mail.smtp.*`, `backup.target`, `backup.s3.*` and each `pkg.<name>.<key>`. It needs a superuser, or `settings:<section>` and `secrets:<section>`. On a single-tenant `serve`, a stored endpoint value (`backup.s3.endpoint`, `mail.smtp.host` or a URL of `pkg.<name>.<key>`) can name a private or loopback host. This is accepted, because only a superuser or a role with both groups can write it. Only a superuser in a session can write `api.tokenStepUp`; an API token gets 403 `reauth_required` with the `reason` `session_only`, also with a grant.
+  - **Order of the refusals.** After the checks of each operator request: in an org of a shard, 409 `settings_supervised`; a key of more than 256 bytes or with a `/`, 400 `invalid_request`; an unknown key, 404 `unknown_setting` (but `DELETE` removes a stored row of such a key; see "Settings"); a key that is not writable, 403 `setting_not_writable`; no group, 403 `forbidden`. The server reads no body before these checks pass. A body with another key, or a query key other than `dryRun` of `DELETE`, is 400 `invalid_request`.
+  - **The check of the value.** A flag, the environment, `.env` or the configuration file that sets the key is 409 `set_by_deployment`, also for `DELETE`. A `PUT` of an endpoint key is also 409 `set_by_deployment` while the environment or `.env` sets a secret of its section; a `DELETE` of it passes, and takes away a row that is not in use. A value that does not pass the checks of a start, or has more than 16 KiB of JSON text, is 400 `invalid_value`. Thus a written value does not stop the next start. The message of a failed check names the written key. When the check can tell it, the message also names the key that it refused, with `not_valid` or `needs_other_key`. It holds no value. A `DELETE` in a section that does not pass its check already is not refused by this check. A stored row of a known key that is not on the allowlist (only a direct database write makes one) is ignored at start and the API cannot remove it. A `_secrets` row of a gone key is removed with the CLI only.
+  - **Dry run.** With `dryRun: true` (`?dryRun=true` for `DELETE`), the server does these checks and then answers. It needs no step-up, writes nothing and writes no event.
+  - **Step-up.** Else the change needs a step-up. A grant for it has the group `settings:<section>`, with no `fn` or with the `fn` `set` for `PUT` and `remove` for `DELETE`.
+  - **The answer.** `appliesAt` is `now` for `api.tokenStepUp` and `upgrades.*`, else `restart`. `pending` has the rule of `GET settings`: it is true for a `restart` key whose value is not the value of the start. `source` is the source in use after the change. `removed` is true when there was a stored value.
+  - **Events.** A write makes `operator.settings.set {key, value, old}` or `operator.settings.removed {key, old}`. A `PUT` of `api.tokenStepUp` makes `operator.settings.api_token_step_up {key, old, new}` in place of `set`. `old` is the value in use before the write. A value of more than 1 KiB is cut, with `truncated: true`. For `mail.smtp.username`, `mail.smtp.host`, `backup.s3.accessKeyId` and `backup.s3.endpoint`, the event has `changed: true` and no value. A `forbidden` makes the event of the write with the outcome `forbidden`, with the same bound as a refused `POST grants`.
+  - **Secrets.** `PUT settings/<key>` and `DELETE settings/<key>` also write a secret: `backup.s3.secretAccessKey`, `mail.smtp.password` and each declared secret of an installed package. A list secret is not writable.
+    - A secret needs `secrets:<section>` only, and a grant for it has that group. The server checks the group before it reads the body.
+    - The `value` of a `PUT` is a text of 1 to 65,536 bytes with no NUL character. A value of another type, also `null`, is 400 `invalid_request`. A text that does not fit is 400 `invalid_value`.
+    - No answer, event or log line holds the value. `GET settings` shows only `set`, `source`, and in `stored` the time and the user of the write.
+    - While the environment or `.env` sets the secret, `PUT` and `DELETE` are 409 `set_by_deployment`. The command `ferrobase config secret set` does not change: it stores the value below the deployment value.
+    - A `DELETE` must not leave a next start that stops. With `backup.target = s3` and a `backup.schedule`, a `DELETE` of `backup.s3.secretAccessKey` is 400 `invalid_value` with `needs_other_key`, and so is a write of the two while the secret is not there. A dry run checks the key, the form of the value, `set_by_deployment` and this rule, and needs no step-up.
+    - The answer of `PUT` is `{key, source: "database", appliesAt, pending, dryRun}`. The answer of `DELETE` is `{key, removed, source: "default", appliesAt, pending, dryRun}`. `appliesAt` is `now`. For a secret that a Rust package requires, it is `restart`, and `pending` is true after a `PUT`. After a `DELETE`, `pending` is true when the start had a stored value.
+    - A write makes `operator.secrets.set {key}` or `operator.secrets.removed {key}`.
+- **Write of `requireMfa`.** `PUT mfa` sets the org setting `requireMfa`. It applies at once.
+  - The server checks the group `mfa` before it reads the body. A body with another key or another type is 400 `invalid_request`.
+  - In an org of a shard, when the supervisor holds `requireMfa`, the answer is 403 `shard_level_key`.
+  - With `dryRun: true`, the server does these checks and then answers. It needs no step-up, writes nothing and writes no event.
+  - Else the change needs a step-up. A grant for it has the group `mfa`, with no `fn` or with the `fn` `set`.
+  - A write makes the auth events `mfa.required_changed` and `operator.mfa.set`. A `forbidden` makes `operator.mfa.set` with the outcome `forbidden`, with the same bound as a refused `POST grants`.
 
 - **Groups.** A route needs an operator group (see "Operator groups" in "Auth"). A superuser holds each group. Each request reads the groups again from the users row, so a change of role applies at once.
 - **The checks.** Each request runs these checks in this order. The server reads no body byte before checks 1 to 6 pass. A route whose body names a group checks that group after the body.
@@ -1738,11 +1821,13 @@ An app screen can call operator functions as a signed-in user. A script can call
 
   A stale session proof is `reauth_required` with no `reason`.
 - **Events.** A new grant, each use and each revoke write the auth events `operator.grant.created`, `operator.grant.used` and `operator.grant.revoked`. They have no secret. A `forbidden` of `POST grants` writes `operator.grant.created` with the outcome `forbidden`. When it comes before the body, the row has no group. Each user has a bound on refused rows, as for failed sign-ins (`auth.throttle.accountFailures`). Past the bound, the newest row counts the rest.
-- **The log line.** The server writes one line at `info` for each operator request. Its target is `ferrobase::operator_api`, and its event is `operator_api`. Its fields are `request_id`, `user`, `credential`, `route`, `group`, `status`, `code` and `ms`. `credential` is `token:<public id>` or `session:<id>`. `route` is a fixed name: `me`, `grants.create`, `grants.list`, `grants.revoke`, `runs.get`, `runs.list`, `packages.list`, `packages.ops`, `packages.grants`, `backups.list`, `mfa.read`, `settings.read`, `unknown` or `method`. `unknown` is an unknown path, and `method` is a method that the path does not take. `group` is the group that the route checked, or empty. The line has no body, header value, grant or key value. An error line of the same target has the event `operator_api_error`.
+- **The log line.** The server writes one line at `info` for each operator request. Its target is `ferrobase::operator_api`, and its event is `operator_api`. Its fields are `request_id`, `user`, `credential`, `route`, `group`, `status`, `code` and `ms`. `credential` is `token:<public id>` or `session:<id>`. `route` is a fixed name: `me`, `grants.create`, `grants.list`, `grants.revoke`, `runs.get`, `runs.list`, `packages.list`, `packages.ops`, `packages.grants`, `backups.list`, `mfa.read`, `mfa.set`, `settings.read`, `settings.set`, `settings.remove`, `unknown` or `method`. `unknown` is an unknown path, and `method` is a method that the path does not take. `group` is the group that the route checked, or empty. The line has no body, header value, grant or key value. An error line of the same target has the event `operator_api_error`.
 
 #### Runs
 
-A run is the record of one long operator function. No function makes a run yet. A function that starts long work will answer `202` with `{run}` first. The id of that run is the handle that a screen keeps.
+A run is the record of one long operator function. An automatic upgrade makes a run (see below). No route makes a run yet. A route that starts long work will answer `202` with `{run}` first. The id of that run is the handle that a screen keeps.
+
+An automatic upgrade (see "Automatic upgrades") is a run with `group` `packages`, `fn` `auto_upgrade` and `actor` `system`. Read it with `GET runs?group=packages`. Its `result` is `{packages: [{name, from, to}], operation, wayBack}`, with `leftOut` and `skipped` when they apply, its `error` is a code, and `links.packageOp` is the id of its package operation.
 
 - **The record.** A run is `{id, group, fn, actor, credential, state, step, rev, progress, result, error, links, createdAt, updatedAt, endedAt}`. `state` is `queued`, `running`, `done`, `done_with_errors`, `failed` or `interrupted`. `links` is `{packageOp, backupSet}`. Times are in milliseconds. `rev` is 1 at the start, and it is one more after each change.
 - **Who reads a run.** A superuser reads each run. Another user reads the runs that the user started, and the runs of a group that the user holds. Else the answer is 404 `not_found`, as for an unknown id. An API token needs the scopes `admin` and `read`.
@@ -1790,6 +1875,17 @@ while (run.state === 'queued' || run.state === 'running') {
 }
 show(run)
 ```
+
+A setup screen asks whether the server upgrades the packages automatically, and at what time. The user holds `settings:upgrades` and `packages`. When the answer is yes:
+
+```ts
+await auth.reauth({ password })
+await operator.setSetting('upgrades.window', '02:00-04:00')
+await operator.setSetting('upgrades.timeZone', Intl.DateTimeFormat().resolvedOptions().timeZone)
+await operator.setSetting('upgrades.auto', 'on')
+```
+
+The three keys apply at once. Before a screen shows the question, it reads `settings()`: an entry with `writable: false` has no control. A `lock` that is not `null` tells why no caller can write the key; with `lock: null`, this caller cannot write it. `setSetting` with `{ dryRun: true }` does the checks with no step-up. `SETTING_ERRORS` has the codes of a refused write of a setting. The `result` of a run with `fn` `auto_upgrade` has the type `AutoUpgradeResult`.
 
 ### Text from the server is data
 
@@ -1924,7 +2020,7 @@ The states are `planned`, `running`, `done`, `done_with_errors`, `failed` and `i
 
 ### Uninstall
 
-An uninstall runs the stored `down` text of each applied file of the package, newest first, in one transaction. It runs no data step. After the downs, a check looks for each table, index or trigger that is still named `<package>_...` or `_<package>_...`. Such an object is `uninstall_left_objects`, and the transaction rolls back. The uninstall then deletes the rows of the package from `_kv`, `_kv_limits` (the counters of `kv.limit`), `_cron`, `_jobs`, `_route_codes`, `_package_builds` (the done-mark of the build hook), `_tombstones`, `_seeded`, `_secrets` and `_packages`, and forgets each file that its collections reference (the blob goes to the trash that the next trim empties). The backup holds those blobs.
+An uninstall runs the stored `down` text of each applied file of the package, newest first, in one transaction. It runs no data step. After the downs, a check looks for each table, index or trigger that is still named `<package>_...` or `_<package>_...`. Such an object is `uninstall_left_objects`, and the transaction rolls back. The uninstall then deletes the rows of the package from `_kv`, `_kv_limits` (the counters of `kv.limit`), `_cron`, `_jobs`, `_route_codes`, `_package_builds` (the done-mark of the build hook), `_tombstones`, `_seeded`, `_secrets`, `_settings` (the stored values of its `pkg.<name>.*` settings) and `_packages`, and forgets each file that its collections reference (the blob goes to the trash that the next trim empties). The backup holds those blobs.
 
 An uninstall needs a `down` section in each applied file (`uninstall_needs_down`). A package that has none cannot be uninstalled: restore a backup, or fix the database by hand outside Ferrobase.
 
@@ -1996,6 +2092,48 @@ An app package (origin `app`) gets each capability that its manifest asks for. I
 - A package that changes a shared global or prototype runs its code in every package's calls, with their grants.
 - A migration of an operator package (an SQL file or a data step) runs raw SQL with no grant. It can read the tables of the core collections and of its peers.
 - A call in flight (a held stream route included) keeps the old grant until it ends. A restart stops it at once.
+
+### Automatic upgrades
+
+`serve` can upgrade the operator packages that come from npm. Set `upgrades.auto` to `on` (see "Configuration" for the four keys). A package of the app and a local package do not change.
+
+**Where it runs.** Only `serve` of an app source runs automatic upgrades. `dev`, `test-server`, `serve --prebuilt` and an org of a shard do not. A server of this kind with `upgrades.auto` `on` at its start writes one `warn` line (`auto_upgrades_not_here`). It accepts a write of an `upgrades.*` value. When `upgrades.auto` is `on` after the write, it writes that line again.
+
+**When it runs.** The server makes one attempt in each window. A server that starts inside a window runs the attempt of that window, if no attempt took it. A change of an `upgrades.*` value by an operator applies at once. To set `upgrades.auto` `off` and `on` again in one window does not repeat the attempt. An attempt that runs goes on when an operator sets `upgrades.auto` `off`.
+
+**The steps.** An attempt has no permission for data loss and gives no grant.
+
+1. For each package, a dry run finds the newest version in the stored npm range. A package is left out when the move changes the major version (for `0.x`, the minor version; for `0.0.x`, the patch), when the new version is a pre-release, or when the dry run of that package refuses. `result.leftOut` names each one with its `reason`.
+2. The set of new versions is compared with the record. A set that failed or was refused is not tried again.
+3. A dry run of the whole set finds a refusal, such as data loss or a missing grant. Then nothing changes. A refusal of the set itself marks the set as refused. Do that upgrade with `ferrobase package upgrade`.
+4. The server records the set, then runs one upgrade operation with the actor `system`. The stored npm range of each package stays.
+
+While another operation or a seed run has the server, the attempt tries again every 5 minutes until the window ends.
+
+**Outcomes.**
+
+| Case | Run `state` and `error` | The set | `result.wayBack` |
+|---|---|---|---|
+| No new version | `done` | not recorded | `null` |
+| The set failed before | `done`, with `result.skipped` `set_failed_before` | no change | `null` |
+| The dry run of the set refuses the set itself (data loss, a grant, a peer, a version, a manifest, a migration file) | `failed`, the code of the refusal | refused | `null` |
+| The dry run or the start of the upgrade fails for another reason, such as too little memory | `failed`, the code | not recorded; the next window tries again | `null` |
+| The npm registry does not answer | `failed` `npm_unreachable` | not recorded; the next window tries again | `null` |
+| The server is busy until the window ends | `failed` `window_closed` | not recorded | `null` |
+| An installed version changed during the attempt | `failed` `set_changed` | not recorded | `null` |
+| The upgrade ends `done` | `done` | done | `null` |
+| The upgrade fails before its commit | `failed`, the code of the operation | failed | `{kind: "notNeeded"}` |
+| The new set cannot serve (`swap_failed`), and the way back ends `done` | `done_with_errors` `swap_failed` | failed | `{kind: "downgraded", operation}` |
+| As above, and the way back is refused or fails | `failed` `swap_failed` | failed | `{kind: "manual", code, preMigrationSet}` |
+| The upgrade ends with another error after its commit | `done_with_errors`, the code | done | `{kind: "notRun", code}` |
+| The end of the upgrade is not known | `failed`, the code | failed | `{kind: "manual", code, preMigrationSet}` |
+| The server stops during the attempt | `interrupted` at the next start | failed, when the server had recorded the set | `{kind: "manual", preMigrationSet}` |
+
+**The way back.** It is one downgrade of the whole set to the old versions, with no permission for data loss. It keeps the stored npm range. The server tries it one time. When `wayBack.kind` is `manual`, look at the server. To restore the data of before the upgrade, stop the server and restore the set `preMigrationSet` (see "Backup and restore of an operation"). `preMigrationSet` is `null` when the operation made no such set.
+
+**The record of sets.** The server keeps one row for each window and for each set of new versions. A set that failed or was refused is not tried again while its row is there. A newer version of one package makes a new set. The server keeps the newest 1,000 rows of windows and of sets that are done, and keeps the other rows for 365 days.
+
+**The result.** Each attempt writes the auth event `operator.packages.auto_upgrade` with `runId`, the `outcome` (`ok` or `failed`) and a `reason` code. When `upgrades.resultJob` is set, the server also enqueues that job with the payload `{runId, state, code, packages, wayBack}` and the job key `auto_upgrade:<runId>`. When that package is not installed, the server writes one `warn` line (`auto_upgrade_job_skipped`). An attempt that the server stop cuts before it records its set gets no event and no job: its run is only `interrupted`.
 
 ## Packages from npm
 

@@ -3,12 +3,13 @@
 //! never holds a value.
 use std::time::Duration;
 
-use anyhow::{Context as _, anyhow};
+use anyhow::Context as _;
 use ferrobase_config::{KeySpec, Layers, Level, Place, Registry, Source};
 use ferrobase_data::files::FileLimits;
 use ferrobase_s3::{S3Config, S3ConfigError};
 
 use crate::serve_settings::{boolean, scalar, whole};
+use crate::stored_settings::{CheckReason, key_fault};
 
 /// The largest `files.maxUploadMb`: 100 GiB.
 const MAX_UPLOAD_MB: u64 = 102_400;
@@ -148,7 +149,7 @@ const S3_PLAIN_KEYS: [&str; 7] = [
 
 /// A refusal with the key, the source and the rule, and no value.
 pub(crate) fn refusal(key: &str, source: &Source, rule: &str) -> anyhow::Error {
-    anyhow!("the setting {key} ({}): {rule}", source.describe(key))
+    key_fault(key, CheckReason::NotValid, format!("the setting {key} ({}): {rule}", source.describe(key)))
 }
 
 /// The store, and whether a `files.s3.*` key is set while the store is local. The secret key is never read here.
@@ -192,8 +193,9 @@ pub fn s3_keys_of(layers: &Layers, registry: &Registry, section: &str, why: &str
     let source = &Source::Default;
     let name = |part: &str| format!("{section}.{part}");
     let text = |key: &str| scalar(layers, registry, key);
-    let required =
-        |key: &str| -> anyhow::Result<(String, Source)> { text(key)?.ok_or_else(|| anyhow!("the setting {key} is required {why}")) };
+    let required = |key: &str| -> anyhow::Result<(String, Source)> {
+        text(key)?.ok_or_else(|| key_fault(key, CheckReason::NeedsOtherKey, format!("the setting {key} is required {why}")))
+    };
     let (endpoint, endpoint_source) = required(&name("endpoint"))?;
     let (bucket, bucket_source) = required(&name("bucket"))?;
     let (access_key_id, access_key_source) = required(&name("accessKeyId"))?;

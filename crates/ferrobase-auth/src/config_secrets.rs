@@ -13,7 +13,8 @@ use std::{
 
 use ferrobase_config::{EnvSource, EnvValues, Registry};
 use ferrobase_data::WriteError;
-use rusqlite::{OptionalExtension as _, params};
+use ferrobase_sync::auth::SessionKind;
+use rusqlite::{OptionalExtension as _, Transaction, params};
 use serde_json::json;
 use tokio::sync::watch;
 use zeroize::{Zeroize as _, Zeroizing};
@@ -22,8 +23,10 @@ use crate::{
     Actor, Auth, AuthError, AuthResult,
     events::Source,
     manage::{Refusal, actor_in},
+    operator::{OperatorEvent, OperatorGroup, record_operator_in},
+    operator_settings::{SecretCheck, WriteNeed, config_rows, refuse_limited_session, require, secret_keys_in},
     ops::note_from,
-    secrets::WrapLabel,
+    secrets::{MasterKey, WrapLabel},
 };
 
 /// The most bytes of a secret value.
@@ -74,6 +77,17 @@ pub struct SecretView {
     /// True when the key is in a `required` list of an installed Rust package: the package reads its secrets at the
     /// start, so a new value takes effect after a restart.
     pub restart_needed: bool,
+}
+
+/// One write of the operator path.
+struct SecretWrite<'a> {
+    actor: &'a Actor,
+    kind: SessionKind,
+    key: &'a str,
+    need: &'a WriteNeed,
+    source: &'a Source,
+    function: &'static str,
+    event: &'static str,
 }
 
 /// The stored configuration secrets, and the env values of the same keys.
@@ -258,18 +272,7 @@ impl Secrets {
             } else {
                 value
             };
-            let sealed = master
-                .wrap_key(WrapLabel::ConfigSecret)
-                .seal(TABLE, name.as_bytes(), to_seal.as_bytes())
-                .map_err(|error| kept.refuse(error))?;
-            master.binding().write(tx).map_err(|error| WriteError::Storage(error.to_string()))?;
-            let by = updated_by(&actor);
-            tx.execute(
-                "INSERT INTO _secrets (key, value, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4) \
-                 ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, \
-                 updated_by = excluded.updated_by",
-                params![name, sealed, now, by],
-            )?;
+            let by = seal_in(tx, &master, &name, &to_seal, &actor, now, &kept)?;
             note_from(tx, "secret.set", None, &actor, now, json!({"key": name}), &Source::default())?;
             Ok(by)
         });
@@ -319,6 +322,180 @@ impl Secrets {
             tracing::info!(key, "a stored configuration secret was removed");
         }
         Ok(gone)
+    }
+
+    /// The set of the operator path (the settings screen of an app): the seal, the row, the check of the held keys and the
+    /// generation of [`Secrets::set`], with `need` in place of the superuser rule and the event `operator.secrets.set`
+    /// (the key only) in place of `secret.set`. A list key is not written here. The caller checks that a screen may write
+    /// the key.
+    ///
+    /// # Errors
+    ///
+    /// - `not_allowed`: an impersonation or package session.
+    /// - `invalid_request`: a key that is not a secret key or holds a list, or a value that [`Secrets::set`] refuses.
+    /// - `forbidden`: the actor does not meet `need`, before the write or in it; with the bounded refusal event.
+    /// - `set_by_deployment`: the env or the `.env` file has a value of the key.
+    /// - `shard_level_key`: an org of a shard, for a key that the service holds ([`Auth::supervise`]).
+    /// - `session_ended`, `invalid_token`, `user_disabled`: the session or the token of the actor ended, or the user is
+    ///   disabled.
+    /// - `storage`, `read_only`.
+    #[allow(clippy::too_many_arguments, reason = "each is one part of one write")]
+    pub fn operator_set(
+        &self,
+        auth: &Auth,
+        actor: &Actor,
+        kind: SessionKind,
+        key: &str,
+        value: Zeroizing<String>,
+        need: &WriteNeed,
+        source: &Source,
+    ) -> AuthResult<SecretView> {
+        refuse_limited_session(kind)?;
+        self.check_key(key)?;
+        check_value(&value)?;
+        self.refuse_list_key(key)?;
+        let write = SecretWrite { actor, kind, key, need, source, function: "set", event: "operator.secrets.set" };
+        let service = auth.arc()?;
+        let name = key.to_string();
+        let row = self.operator_write(auth, write, move |tx, actor, now, kept| {
+            let by = seal_in(tx, &service.master(), &name, &value, actor, now, kept)?;
+            Ok((Some((now, by)), true))
+        })?;
+        self.generation.send_modify(|generation| *generation += 1);
+        tracing::info!(key, "a stored configuration secret was set");
+        Ok(SecretView { source: Some(SecretSource::Database), ..self.view(key, row.as_ref()) })
+    }
+
+    /// The remove of the operator path: [`Secrets::remove`] with the rules of [`Secrets::operator_set`] and the event
+    /// `operator.secrets.removed`. A stale row of a key that the server does not read is not removed here. True when a
+    /// row went; the event and the generation follow only then. `check` runs in the transaction before the row goes, so
+    /// that no other write can come between the check and the remove.
+    ///
+    /// # Errors
+    ///
+    /// As [`Secrets::operator_set`], and the refusal of `check`.
+    #[allow(clippy::too_many_arguments, reason = "each is one part of one write")]
+    pub fn operator_remove(
+        &self,
+        auth: &Auth,
+        actor: &Actor,
+        kind: SessionKind,
+        key: &str,
+        need: &WriteNeed,
+        check: SecretCheck,
+        source: &Source,
+    ) -> AuthResult<bool> {
+        refuse_limited_session(kind)?;
+        self.check_key(key)?;
+        self.refuse_list_key(key)?;
+        let write = SecretWrite { actor, kind, key, need, source, function: "remove", event: "operator.secrets.removed" };
+        let name = key.to_string();
+        let gone = self.operator_write(auth, write, move |tx, _, _, kept| {
+            check(&config_rows(tx)?, &secret_keys_in(tx)?).map_err(|error| kept.refuse(error))?;
+            let gone = tx.execute("DELETE FROM _secrets WHERE key = ?1", [&name])? > 0;
+            Ok((gone, gone))
+        })?;
+        if gone {
+            self.generation.send_modify(|generation| *generation += 1);
+            tracing::info!(key, "a stored configuration secret was removed");
+        }
+        Ok(gone)
+    }
+
+    /// What [`Secrets::operator_set`] and [`Secrets::operator_remove`] check of the key, for a dry run of them: the key,
+    /// and no value of the deployment. It gives the view of the key now. It checks no actor and writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_request` for a key that is not a secret key or holds a list; `set_by_deployment`; `storage`.
+    pub fn operator_check(&self, auth: &Auth, key: &str) -> AuthResult<SecretView> {
+        self.check_key(key)?;
+        self.refuse_list_key(key)?;
+        self.refuse_deployment(key)?;
+        let name = key.to_string();
+        let row: Option<(i64, String)> = auth
+            .db
+            .auth_read(move |conn| {
+                conn.query_row("SELECT updated_at, updated_by FROM _secrets WHERE key = ?1", [name], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .optional()
+            })
+            .map_err(|error| AuthError::storage(format!("the stored secrets cannot be read: {error}")))?;
+        Ok(self.view(key, row.as_ref()))
+    }
+
+    /// The source of the deployment that gives `key`: the env or the `.env` file. A screen cannot change such a key.
+    #[must_use]
+    pub fn deployment_source(&self, key: &str) -> Option<SecretSource> {
+        self.env.get(key).map(|(_, source)| *source)
+    }
+
+    fn refuse_deployment(&self, key: &str) -> AuthResult<()> {
+        let from = match self.deployment_source(key) {
+            None | Some(SecretSource::Database) => return Ok(()),
+            Some(SecretSource::Env) => "env",
+            Some(SecretSource::EnvFile) => ".env",
+        };
+        Err(AuthError::new("set_by_deployment", 409, format!("the deployment sets {key} ({from}): change it there")))
+    }
+
+    fn refuse_list_key(&self, key: &str) -> AuthResult<()> {
+        if self.repeat.contains_key(key) {
+            return Err(invalid("a list secret is not written here".to_string()));
+        }
+        Ok(())
+    }
+
+    /// The one write transaction of the operator path. The need, the deployment and the held keys are checked before it;
+    /// in it the actor is read again and the need and the deployment are checked again. `change` gives its result and
+    /// true when it changed a row: only then the event is written. The need is first, so that a caller who may not write
+    /// learns nothing of the deployment or of the held keys.
+    fn operator_write<T: Send + 'static>(
+        &self,
+        auth: &Auth,
+        write: SecretWrite<'_>,
+        change: impl FnOnce(&Transaction<'_>, &Actor, i64, &Refusal) -> Result<(T, bool), WriteError> + Send + 'static,
+    ) -> AuthResult<T> {
+        let SecretWrite { actor, kind, key, need, source, function, event } = write;
+        let refused = |error: AuthError| {
+            if error.code == "forbidden" {
+                auth.operator_refused(actor, event, need.call_group(), Some(function), source);
+            }
+            error
+        };
+        require(need, actor, kind, &auth.operator_groups(actor)).map_err(refused)?;
+        self.refuse_deployment(key)?;
+        auth.refuse_held_key(key)?;
+        let service = auth.arc()?;
+        let refusal = Refusal::default();
+        let kept = refusal.clone();
+        let (name, acting, need_now, from) = (key.to_string(), actor.clone(), need.clone(), source.clone());
+        let group = need.call_group().map_or_default(OperatorGroup::name);
+        let written = auth.db.system_write_as(actor.audit_kind(), Vec::new(), move |tx| {
+            let now = service.timer.now_ms();
+            let actor = actor_in(tx, &acting, now).map_err(|error| kept.refuse(error))?;
+            require(&need_now, &actor, kind, &service.operator_groups(&actor)).map_err(|error| kept.refuse(error))?;
+            service.secrets().refuse_deployment(&name).map_err(|error| kept.refuse(error))?;
+            let (result, changed) = change(tx, &actor, now, &kept)?;
+            if changed {
+                let entry = OperatorEvent {
+                    at: now,
+                    actor: &actor,
+                    source: &from,
+                    group: &group,
+                    function: Some(function),
+                    outcome: "ok",
+                    extra: json!({"key": name}),
+                };
+                record_operator_in(tx, event, entry)?;
+            }
+            Ok(result)
+        });
+        match written {
+            Ok((_, result)) => Ok(result),
+            Err(error) => {
+                Err(refused(refusal.or(error, |error| AuthError::storage(format!("the secret {key} cannot be written: {error}")))))
+            }
+        }
     }
 
     /// Each secret key of the server with its source, and each stored row of a key that the server does not read (marked
@@ -564,8 +741,31 @@ fn without_host(current: &str, host_key: &str, item_key: ItemKey) -> Option<Zero
     (kept.len() < lines.len()).then(|| Zeroizing::new(kept.join("\n")))
 }
 
+/// Seals `value` for `key` with `master` and writes its row, with the check value of the key. Gives `updated_by`.
+fn seal_in(
+    tx: &Transaction<'_>,
+    master: &MasterKey,
+    key: &str,
+    value: &str,
+    actor: &Actor,
+    now: i64,
+    kept: &Refusal,
+) -> Result<String, WriteError> {
+    let sealed =
+        master.wrap_key(WrapLabel::ConfigSecret).seal(TABLE, key.as_bytes(), value.as_bytes()).map_err(|error| kept.refuse(error))?;
+    master.binding().write(tx).map_err(|error| WriteError::Storage(error.to_string()))?;
+    let by = updated_by(actor);
+    tx.execute(
+        "INSERT INTO _secrets (key, value, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, \
+         updated_by = excluded.updated_by",
+        params![key, sealed, now, by],
+    )?;
+    Ok(by)
+}
+
 /// The opened stored value of `key`, read inside the write that changes it.
-fn stored_in(tx: &rusqlite::Connection, master: &crate::secrets::MasterKey, key: &str) -> AuthResult<Option<Zeroizing<String>>> {
+fn stored_in(tx: &rusqlite::Connection, master: &MasterKey, key: &str) -> AuthResult<Option<Zeroizing<String>>> {
     let sealed: Option<Vec<u8>> = tx
         .query_row("SELECT value FROM _secrets WHERE key = ?1", [key], |row| row.get(0))
         .optional()

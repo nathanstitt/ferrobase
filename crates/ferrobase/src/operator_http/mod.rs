@@ -4,7 +4,8 @@
 //! First, each request runs the checks of `access::checked`. These are the throttle, the rule of plain HTTP, the
 //! bearer and the limit of the credential. Then the scopes of a token, the refusal of an impersonation or package
 //! session, the actor and the group need. Next come the body, the work on a blocking thread, and one log line. The server reads
-//! no body byte before these checks pass. A change also runs `Auth::operator_step_up` after its group check.
+//! no body byte before these checks pass. A change also runs `Auth::operator_step_up` after its group check, on the
+//! change gate (`gate`).
 //!
 //! The run routes (`runs`) give the runs of long operator work: a long-poll on one run and a list. The [`RunBoard`]
 //! wakes the polls.
@@ -12,16 +13,18 @@
 //! The log line has the target `ferrobase::operator_api` and the event `operator_api`. It never holds a body, a header
 //! value, a grant or a key value. An error line of the same target has the event `operator_api_error`.
 mod access;
+mod gate;
 mod grants;
 mod reads;
 mod runs;
 mod settings_read;
+mod settings_write;
 #[cfg(feature = "test-support")]
 mod test_routes;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -30,7 +33,7 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::header::ALLOW;
 use axum::http::{HeaderMap, HeaderValue};
 use axum::response::Response;
-use axum::routing::{any, delete, get};
+use axum::routing::{any, delete, get, put};
 use ferrobase_auth::operator_grants::{GrantReason, OperatorRefusal, STEP_UP_HEADER};
 use ferrobase_auth::{Auth, AuthError};
 use zeroize::Zeroizing;
@@ -38,11 +41,15 @@ use zeroize::Zeroizing;
 use crate::config_view::ConfigSnapshot;
 use crate::data_http::errors::ApiError;
 use crate::data_http::{DataApi, PREFIX, REQUEST_ID, Refusal, error_code, finish_unread};
+use crate::operation::live::Operations;
 use crate::routes_http::refuse;
+#[cfg(feature = "test-support")]
+use crate::upgrades::Runner;
 
 pub(crate) use self::access::OperatorCaller;
 pub use self::runs::{MAX_WAITING_POLLS, POLL_WAIT, RunBoard, mark_at_start};
 use self::runs::{invalid, query_of, query_refusal};
+use self::settings_write::UpgradeWatch;
 
 /// The target of the log line of an operator request.
 const TARGET: &str = "ferrobase::operator_api";
@@ -61,13 +68,74 @@ pub struct OperatorService {
     data: Option<PathBuf>,
     /// What the start read of the settings; `None` in `dev`.
     config: Option<Arc<ConfigSnapshot>>,
+    /// The live values of `upgrades.*`; `None` in `dev`.
+    upgrades: Option<Arc<UpgradeWatch>>,
+    /// Why no scheduler of the automatic upgrades runs; `None` when one runs, and in `dev`, which takes no write.
+    no_scheduler: Option<&'static str>,
+    /// True in an org of a shard, whose supervisor owns the settings.
+    supervised: bool,
+    /// The package operations of `serve`; `None` in `dev` and in the test server.
+    operations: Option<Weak<Operations>>,
+    /// What the test route needs to start an attempt; `None` where no scheduler runs.
+    #[cfg(feature = "test-support")]
+    auto_upgrade: Option<Weak<Runner>>,
 }
 
 impl OperatorService {
     /// The service on the auth source `auth`.
     #[must_use]
     pub fn new(auth: AuthSource) -> OperatorService {
-        OperatorService { auth, board: RunBoard::new(), poll_wait: POLL_WAIT, max_waiting: MAX_WAITING_POLLS, data: None, config: None }
+        OperatorService {
+            auth,
+            board: RunBoard::new(),
+            poll_wait: POLL_WAIT,
+            max_waiting: MAX_WAITING_POLLS,
+            data: None,
+            config: None,
+            upgrades: None,
+            no_scheduler: None,
+            supervised: false,
+            operations: None,
+            #[cfg(feature = "test-support")]
+            auto_upgrade: None,
+        }
+    }
+
+    /// The service with the runner of the automatic upgrades.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub(crate) fn with_auto_upgrade(mut self, runner: Weak<Runner>) -> OperatorService {
+        self.auto_upgrade = Some(runner);
+        self
+    }
+
+    /// The service with the package operations of the server.
+    #[must_use]
+    pub(crate) fn with_operations(mut self, operations: Weak<Operations>) -> OperatorService {
+        self.operations = Some(operations);
+        self
+    }
+
+    /// The service of an org of a shard when `supervised`: it refuses each write of a setting.
+    #[must_use]
+    pub(crate) fn with_supervised(mut self, supervised: bool) -> OperatorService {
+        self.supervised = supervised;
+        self
+    }
+
+    /// The service with the live values of `upgrades.*`, which a write of them sets.
+    #[must_use]
+    pub(crate) fn with_upgrades(mut self, upgrades: Arc<UpgradeWatch>) -> OperatorService {
+        self.upgrades = Some(upgrades);
+        self
+    }
+
+    /// The service of a server on which no scheduler of the automatic upgrades runs, for `reason` when it is `Some`: a
+    /// write that leaves `upgrades.auto` `on` warns.
+    #[must_use]
+    pub(crate) fn with_no_scheduler(mut self, reason: Option<&'static str>) -> OperatorService {
+        self.no_scheduler = reason;
+        self
     }
 
     /// The service with the settings that the start of the server read.
@@ -127,8 +195,9 @@ pub(crate) fn routes() -> Router<Arc<DataApi>> {
         .route(&at("packages/ops"), get(packages_ops).fallback(other_method_get))
         .route(&at("packages/{name}/grants"), get(packages_grants).fallback(other_method_get))
         .route(&at("backups"), get(backups_list).fallback(other_method_get))
-        .route(&at("mfa"), get(mfa_read).fallback(other_method_get))
+        .route(&at("mfa"), get(mfa_read).put(mfa_set).fallback(other_method_mfa))
         .route(&at("settings"), get(settings).fallback(other_method_get))
+        .route(&at("settings/{key}"), put(settings_set).delete(settings_remove).fallback(other_method_setting))
         .route(&at("{*rest}"), any(unknown));
     #[cfg(feature = "test-support")]
     let router = router.merge(test_routes::routes());
@@ -160,14 +229,29 @@ pub(crate) enum OpRoute {
     BackupsList,
     /// `GET mfa`.
     MfaRead,
+    /// `PUT mfa`.
+    MfaSet,
     /// `GET settings`.
     SettingsRead,
+    /// `PUT settings/{key}`.
+    SettingsSet,
+    /// `DELETE settings/{key}`.
+    SettingsRemove,
     /// `POST _test/runs` and `POST _test/runs/{id}` (only with `test-support`).
     #[cfg(feature = "test-support")]
     TestRuns,
     /// `POST _test/change` (only with `test-support`).
     #[cfg(feature = "test-support")]
     TestChange,
+    /// `POST _test/session-change` (only with `test-support`).
+    #[cfg(feature = "test-support")]
+    TestSessionChange,
+    /// `POST _test/system-op` (only with `test-support`).
+    #[cfg(feature = "test-support")]
+    TestSystemOp,
+    /// `POST _test/auto-upgrade` (only with `test-support`).
+    #[cfg(feature = "test-support")]
+    TestAutoUpgrade,
     /// A path that the operator API does not have.
     Unknown,
     /// A path of the operator API with another method; the value is the `Allow` header.
@@ -212,11 +296,20 @@ impl OpRoute {
             OpRoute::PackagesGrants => "packages.grants",
             OpRoute::BackupsList => "backups.list",
             OpRoute::MfaRead => "mfa.read",
+            OpRoute::MfaSet => "mfa.set",
             OpRoute::SettingsRead => "settings.read",
+            OpRoute::SettingsSet => "settings.set",
+            OpRoute::SettingsRemove => "settings.remove",
             #[cfg(feature = "test-support")]
             OpRoute::TestRuns => "test.runs",
             #[cfg(feature = "test-support")]
             OpRoute::TestChange => "test.change",
+            #[cfg(feature = "test-support")]
+            OpRoute::TestSessionChange => "test.session_change",
+            #[cfg(feature = "test-support")]
+            OpRoute::TestSystemOp => "test.system_op",
+            #[cfg(feature = "test-support")]
+            OpRoute::TestAutoUpgrade => "test.auto_upgrade",
             OpRoute::Unknown => "unknown",
             OpRoute::Method(_) => "method",
         }
@@ -228,7 +321,7 @@ impl OpRoute {
         match self {
             OpRoute::Me | OpRoute::GrantsList | OpRoute::RunsList | OpRoute::RunsGet => need(true, GroupNeed::None, None),
             #[cfg(feature = "test-support")]
-            OpRoute::TestRuns => need(false, GroupNeed::None, None),
+            OpRoute::TestRuns | OpRoute::TestSystemOp | OpRoute::TestAutoUpgrade => need(false, GroupNeed::None, None),
             OpRoute::PackagesList | OpRoute::PackagesOps => need(true, GroupNeed::Families(&["packages"]), None),
             OpRoute::PackagesGrants => need(true, GroupNeed::Families(&["grants", "packages"]), None),
             OpRoute::BackupsList => need(true, GroupNeed::Families(&["backups"]), None),
@@ -238,6 +331,11 @@ impl OpRoute {
             OpRoute::GrantsCreate => need(false, GroupNeed::Any, Some("operator.grant.created")),
             #[cfg(feature = "test-support")]
             OpRoute::TestChange => need(false, GroupNeed::Any, None),
+            #[cfg(feature = "test-support")]
+            OpRoute::TestSessionChange => need(false, GroupNeed::Any, None),
+            OpRoute::MfaSet => need(false, GroupNeed::Any, Some("operator.mfa.set")),
+            OpRoute::SettingsSet => need(false, GroupNeed::Any, Some("operator.settings.set")),
+            OpRoute::SettingsRemove => need(false, GroupNeed::Any, Some("operator.settings.removed")),
             OpRoute::Unknown | OpRoute::Method(_) => None,
         }
     }
@@ -296,8 +394,24 @@ async fn mfa_read(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInf
     serve(&api, OpRoute::MfaRead, peer, request).await
 }
 
+async fn mfa_set(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::MfaSet, peer, request).await
+}
+
 async fn settings(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
     serve(&api, OpRoute::SettingsRead, peer, request).await
+}
+
+async fn settings_set(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::SettingsSet, peer, request).await
+}
+
+async fn settings_remove(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::SettingsRemove, peer, request).await
+}
+
+async fn other_method_setting(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::Method("PUT, DELETE"), peer, request).await
 }
 
 async fn unknown(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
@@ -306,6 +420,10 @@ async fn unknown(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo
 
 async fn other_method_get(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
     serve(&api, OpRoute::Method("GET, HEAD"), peer, request).await
+}
+
+async fn other_method_mfa(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::Method("GET, HEAD, PUT"), peer, request).await
 }
 
 async fn other_method_grants(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
@@ -360,11 +478,21 @@ async fn answer(
         OpRoute::PackagesGrants => reads::package_grants(checked, &parts.uri, request_id).await,
         OpRoute::BackupsList => reads::backups(service, checked, &parts.uri, request_id).await,
         OpRoute::MfaRead => reads::mfa(checked, request_id).await,
+        OpRoute::MfaSet => settings_write::mfa_set(api, checked, parts, body, request_id, logged).await,
         OpRoute::SettingsRead => settings_read::settings(service, checked, request_id).await,
+        OpRoute::SettingsSet | OpRoute::SettingsRemove => {
+            settings_write::setting(api, service, checked, route, parts, body, (request_id, logged)).await
+        }
         #[cfg(feature = "test-support")]
         OpRoute::TestRuns => test_routes::runs(api, service, checked, parts, body, request_id).await,
         #[cfg(feature = "test-support")]
         OpRoute::TestChange => test_routes::change(api, checked, parts, body, request_id, logged).await,
+        #[cfg(feature = "test-support")]
+        OpRoute::TestSessionChange => test_routes::session_change(api, checked, parts, body, request_id, logged).await,
+        #[cfg(feature = "test-support")]
+        OpRoute::TestSystemOp => test_routes::system_op(api, service, checked, parts, body, request_id).await,
+        #[cfg(feature = "test-support")]
+        OpRoute::TestAutoUpgrade => test_routes::auto_upgrade(api, service, checked, parts, body).await,
         // `access::checked` refuses each of these before it gives a caller.
         OpRoute::Unknown | OpRoute::Method(_) => Err(no_route(route)),
     }

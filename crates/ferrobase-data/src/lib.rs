@@ -33,6 +33,7 @@ mod kv;
 pub mod names;
 pub mod offboard;
 pub mod operator_runs;
+pub mod operator_upgrades;
 pub mod order;
 pub mod package_lock;
 pub mod package_ops;

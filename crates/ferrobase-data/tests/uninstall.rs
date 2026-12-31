@@ -678,3 +678,43 @@ fn an_uninstall_ends_the_watches_of_the_package() {
     fx.db.write_as(&Authority::Full, vec![retitle("demo/notes", "n1", "two")]).unwrap();
     assert_eq!(departures_of(&fx.db, "demo/notes"), 1, "no departure of an ended watch");
 }
+
+/// Lane D: the stored settings of the package go with its secrets. The other tests use a database with no `_settings`.
+#[test]
+fn an_uninstall_deletes_the_stored_rows_of_the_package() {
+    let fx = full();
+    fx.db
+        .with_writer(|conn| {
+            conn.execute_batch(
+                r#"CREATE TABLE "_settings" ("key" TEXT PRIMARY KEY NOT NULL, "value" TEXT NOT NULL,
+                    "updated_at" INTEGER NOT NULL, "updated_by" TEXT) STRICT;"#,
+            )?;
+            for key in ["pkg.crm.region", "pkg.crmx.region", "backup.keep"] {
+                conn.execute("INSERT INTO _settings (key, value, updated_at) VALUES (?1, '1', 0)", params![key])?;
+            }
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap()
+        .unwrap();
+    let crm = name("crm");
+    let owned = fx.db.read_for_tests(|conn| Ok(owned_on(conn, &name("crm"), &[]))).unwrap().unwrap();
+    let report = fx
+        .db
+        .with_writer(move |conn| {
+            let tx = conn.transaction().unwrap();
+            let report = uninstall_on(&tx, &crm, &[], &[], NOW).unwrap();
+            tx.commit().unwrap();
+            report
+        })
+        .unwrap();
+    let left: Vec<String> = fx
+        .db
+        .with_writer(|conn| {
+            let mut statement = conn.prepare("SELECT key FROM _settings ORDER BY key").unwrap();
+            statement.query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+        })
+        .unwrap();
+    assert_eq!(left, ["backup.keep", "pkg.crmx.region"]);
+    assert_eq!(report.deleted.get("_settings"), Some(&1));
+    assert_eq!(owned.core_rows.get("_settings"), Some(&1), "the plan of the uninstall counts it");
+}

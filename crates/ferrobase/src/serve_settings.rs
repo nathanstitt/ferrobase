@@ -22,6 +22,7 @@ use crate::{
     log_settings::LogSettings,
     mail_settings::MailSettings,
     push_settings::PushSettings,
+    stored_settings::{CheckReason, key_fault},
     tls_settings::TlsSettings,
 };
 
@@ -104,14 +105,21 @@ const SERVE_KEY_GROUPS: &[&[KeySpec]] = &[
     ServerCodeSettings::KEYS,
     crate::shard_settings::KEYS,
     TlsSettings::KEYS,
+    crate::upgrade_settings::KEYS,
     crate::yjs_settings::KEYS,
 ];
 
 /// The groups of [`SERVE_KEY_GROUPS`] that `dev` reads too (plan 4b, ruling 24; plan 3c-2, ruling 4; plan 4d, rulings 13,
 /// 18, 46): `dev` binds the listeners of its active Rust packages and of its bundle, and `dev --seed` and `ferrobase seed`
-/// read the keys `seed.*`. It reads one key of server code, `serverCode.loadedMemoryMaxMb` (G148).
-const DEV_KEY_GROUPS: &[&[KeySpec]] =
-    &[listener_settings::KEYS, listener_settings::LIMIT_KEYS, crate::seed_settings::KEYS, crate::server_code_settings::DEV_KEYS];
+/// read the keys `seed.*`. It reads one key of server code, `serverCode.loadedMemoryMaxMb` (G148). It reads the keys
+/// `upgrades.*` to check them and to warn: it runs no schedule.
+const DEV_KEY_GROUPS: &[&[KeySpec]] = &[
+    listener_settings::KEYS,
+    listener_settings::LIMIT_KEYS,
+    crate::seed_settings::KEYS,
+    crate::server_code_settings::DEV_KEYS,
+    crate::upgrade_settings::KEYS,
+];
 
 /// The flags of the keys of `serve` that a module gives as a table, in the order of the module names.
 const FLAG_GROUPS: &[&[(&str, &str)]] =
@@ -202,7 +210,7 @@ pub struct StartRead {
 /// The one read of the settings of `serve` and `ferrobase-test serve`: the layers of `start`, the checks of
 /// [`check`], and each `resolve` and `fill_from` of the groups of keys (`http`, `sync`, `channels`, `retention`,
 /// `storage`, server code with the limits of the JS listeners, `files`, `mail`, `push`, `log`, `backup`, `audit`,
-/// `tls`). A key that no group reads is refused here, so a binary that calls this never starts with a dropped value.
+/// `tls`, `upgrades`). A key that no group reads is refused here, so a binary that calls this never starts with a dropped value.
 /// `sync` holds the limits that a flag or a test sets (the ping, the idle time, the aggregate interval and the row
 /// limits); the keys of `sync.*` and `http.allowOrigin` are set over it.
 ///
@@ -217,8 +225,11 @@ pub fn read(
     sync: crate::SyncSettings,
 ) -> anyhow::Result<StartRead> {
     let (data, app, prebuilt) = paths;
-    let layers = layers(data, Some(app), prebuilt, &start)?;
+    let mut layers = layers(data, Some(app), prebuilt, &start)?;
     check(&layers, &registry)?;
+    // A stored value that stops a check of the start is dropped. The public host is not known yet, so the start of the
+    // instance checks the SMTP config again.
+    crate::stored_settings::fall_back_core(&mut layers, &registry, data, None);
     let values = resolve(given, &layers, &registry)?;
     let tls = TlsSettings::resolve(&layers, &registry)?;
     tls.check_http_port(values.port)?;
@@ -235,7 +246,10 @@ pub fn read(
     };
     let mut server_code = server_code_of(code, &layers, &registry)?;
     server_code.listeners = crate::listener_settings::ListenerSettings::resolve(&layers, &registry, server_code.places())?;
+    let upgrades = crate::upgrade_settings::UpgradeSettings::resolve(&layers, &registry)?;
+    upgrades.warn_at_start(&layers, &registry);
     let settings = crate::Settings {
+        upgrades,
         convert: values.convert,
         retention: values.retention,
         sync,
@@ -372,9 +386,15 @@ pub struct ServeValues {
 pub(crate) fn one_text(key: &str, raw: &Raw, source: &Source) -> anyhow::Result<String> {
     match raw {
         Raw::Texts(texts) if texts.len() == 1 => Ok(texts[0].clone()),
-        Raw::Texts(_) => bail!("the setting {key} ({}): takes one value, not a list", source.describe(key)),
-        Raw::Json(_) => bail!("the setting {key} ({}): must be a text, a number or true or false", source.describe(key)),
+        Raw::Texts(_) => Err(not_valid(key, format!("the setting {key} ({}): takes one value, not a list", source.describe(key)))),
+        Raw::Json(_) => {
+            Err(not_valid(key, format!("the setting {key} ({}): must be a text, a number or true or false", source.describe(key))))
+        }
     }
+}
+
+fn not_valid(key: &str, message: String) -> anyhow::Error {
+    key_fault(key, CheckReason::NotValid, message)
 }
 
 /// The one text of a key that takes one value, with its source; `None` when no layer has the key. A TOML list in the
@@ -384,7 +404,7 @@ pub(crate) fn scalar(layers: &Layers, registry: &Registry, key: &str) -> anyhow:
     let in_file_list = matches!(&source, Source::File(_))
         && layers.file.as_ref().is_some_and(|file| matches!(file.entries().get(key), Some(ferrobase_config::FileValue::List(_))));
     if in_file_list {
-        bail!("the setting {key} ({}): takes one value, not a list", source.describe(key));
+        return Err(not_valid(key, format!("the setting {key} ({}): takes one value, not a list", source.describe(key))));
     }
     let text = one_text(key, &raw, &source)?;
     Ok(Some((text, source)))
@@ -393,7 +413,7 @@ pub(crate) fn scalar(layers: &Layers, registry: &Registry, key: &str) -> anyhow:
 /// A whole number of `key` from `min` to `max`, from the layers; `None` when no layer has the key.
 pub(crate) fn whole(layers: &Layers, registry: &Registry, key: &str, min: u64, max: u64) -> anyhow::Result<Option<(u64, Source)>> {
     let Some((text, source)) = scalar(layers, registry, key)? else { return Ok(None) };
-    let wrong = || anyhow!("the setting {key} ({}): must be a whole number from {min} to {max}", source.describe(key));
+    let wrong = || not_valid(key, format!("the setting {key} ({}): must be a whole number from {min} to {max}", source.describe(key)));
     let value: u64 = text.trim().parse().map_err(|_| wrong())?;
     if value < min || value > max {
         return Err(wrong());
@@ -406,7 +426,7 @@ pub(crate) fn boolean(layers: &Layers, registry: &Registry, key: &str) -> anyhow
     match text.as_str() {
         "true" => Ok(Some((true, source))),
         "false" => Ok(Some((false, source))),
-        _ => bail!("the setting {key} ({}): must be true or false", source.describe(key)),
+        _ => Err(not_valid(key, format!("the setting {key} ({}): must be true or false", source.describe(key)))),
     }
 }
 
@@ -534,8 +554,8 @@ fn flag_names() -> BTreeMap<String, String> {
     tables.chain(AuthSettings::flag_names()).chain(ServerCodeSettings::flag_names()).collect()
 }
 
-/// The layers of one start: the flags of `start`, the process env, the `.env` file, the configuration file and the
-/// `package.json` of `app`.
+/// The layers of one start: the flags of `start`, the process env, the `.env` file, the configuration file, the stored
+/// values of the database of `data` and the `package.json` of `app`.
 ///
 /// # Errors
 /// A `FERROBASE_` variable that is not UTF-8, an `.env` file or a configuration file that the checks refuse, and a
@@ -559,6 +579,7 @@ pub fn layers(data: &Path, app: Option<&Path>, prebuilt: Option<&Path>, start: &
         None => serde_json::Value::Null,
         Some(app) => package_json(app)?,
     };
+    let (stored, stored_ignored) = crate::stored_settings::layer(data);
     Ok(Layers {
         flags: start.flags.clone(),
         flag_names: flag_names(),
@@ -566,6 +587,8 @@ pub fn layers(data: &Path, app: Option<&Path>, prebuilt: Option<&Path>, start: &
         set_by_supervisor: false,
         env: EnvValues::new(process, file),
         file: if start.no_config { None } else { ConfigFile::find(data, start.config.as_deref()).map_err(anyhow::Error::new)? },
+        stored,
+        stored_ignored,
         package_json,
     })
 }

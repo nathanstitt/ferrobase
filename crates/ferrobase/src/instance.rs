@@ -4,7 +4,7 @@
 //! each request to the router of its instance. `test-server` binds its port itself and opens each instance under it
 //! ([`Embedding::Bound`]).
 
-use std::{future::Future, path::Path, sync::Arc};
+use std::{collections::BTreeSet, future::Future, path::Path, sync::Arc};
 
 use ferrobase_auth::{Auth, http::HttpState};
 use ferrobase_data::Database;
@@ -13,10 +13,13 @@ use ferrobase_sync::server::{CLOSE_SERVICE_RESTART, Hub};
 use tracing::Instrument as _;
 
 use crate::{
-    AuthServe, Settings, StartParts, StartRefusal, Started, backend, backend::StopError, backup_service, data_http, file_settings,
-    files_http, help_values, http, live, log_service, mail_service, operation, push_http, push_service, reload, routes_http, rust_runtime,
-    test_server, tls_http, tls_service,
+    AuthServe, Settings, StartParts, StartRefusal, Started, backend,
+    backend::StopError,
+    backup_service, data_http, file_settings, files_http, help_values, http, live, log_service, mail_service, operation, push_http,
+    push_service, reload, routes_http, rust_runtime, test_server, tls_http, tls_service,
+    upgrades::{attempt::AttemptContext, ops::OperationsOps},
 };
+use live::Live;
 
 /// How an instance meets the world: a standalone `serve` binds its port and TLS; a supervised instance binds nothing.
 pub enum Embedding {
@@ -118,6 +121,8 @@ pub struct Instance {
     audit_trim: crate::audit_trim::AuditTrim,
     /// The auth service: the mail queue of auth closes at the stop.
     mail: Arc<Auth>,
+    /// The automatic upgrades of `serve`; `None` where none run. It ends at the close, before the package operations.
+    scheduler: Option<crate::upgrades::Scheduler>,
     operations: Option<Arc<operation::live::Operations>>,
     backup: Option<backup_service::BackupGuard>,
     control: backend::Control,
@@ -138,6 +143,8 @@ pub struct Instance {
     user_changes: Arc<ferrobase_auth::UserChanges>,
     database: Arc<Database>,
     live: Arc<live::Live>,
+    /// Stops the Yjs writer when the instance ends.
+    writer: crate::backend::WriterStop,
     /// The log delivery. Before `lock`, so that it drops (and stops) before the lock is released.
     log: Option<log_service::LogGuard>,
     /// The `org` span of a supervised instance (plan 9-1, ruling 16); `Span::none()` for `serve`.
@@ -294,12 +301,16 @@ impl Instance {
         };
         let span = org_log.as_ref().map_or_else(tracing::Span::none, |org_log| org_log.span.clone());
         let harness = settings.harness.clone();
+        let (harness_control_on, from_prebuilt) = (harness.is_some(), prebuilt.is_some());
         let route_settings = settings.server_code.routes();
         let file_settings = settings.files.clone();
         // `serve` does not reload its settings: SIGHUP builds the app again and nothing else, so the topic of the start is
         // the current one for the life of the process.
         let apns_topic = settings.push.apns_topic().map(str::to_owned);
         let tls_settings = settings.tls.clone();
+        // The live `upgrades.*`: a write of the operator sets them, with the order of the write.
+        let upgrades = Arc::new(tokio::sync::watch::Sender::new((0, settings.upgrades.clone())));
+        let supervised = matches!(embedding, Embedding::Supervised { .. });
         let AuthServe { timer: auth_timer, api, opened } = auth;
         #[cfg(feature = "test-support")]
         let (kill_writer, hold_job_ends, hold_after_guards) =
@@ -345,6 +356,7 @@ impl Instance {
             calls,
             config,
             user_changes,
+            writer,
         } = crate::start(app_dir, data, listen, source_maps, prebuilt, settings, parts).await?;
         let listener_port = match &embedding {
             Embedding::Standalone { .. } | Embedding::Supervised { .. } => {
@@ -374,11 +386,49 @@ impl Instance {
         // The rule of plain HTTP of each route that reads or gives a session: loopback, a trusted proxy (which ends TLS in
         // front of the server) or TLS. One value for `/api/auth`, the routes, the files and the sync socket.
         let plain_http = http::serve_plain_http(&auth);
+        // The clock of the database: the system clock, or the shifted clock of `ferrobase test-server`.
+        let files_clock: Arc<dyn ferrobase_data::Clock> = match &harness {
+            Some(harness) => harness.clock.clone(),
+            None => Arc::new(ferrobase_data::SystemClock),
+        };
+        // The notifier of the runs is one value of the instance.
+        let run_board = crate::operator_http::RunBoard::new();
+        let attempts = AttemptContext {
+            database: database.clone(),
+            auth: auth.clone(),
+            board: run_board.clone(),
+            clock: files_clock.clone(),
+            result_job: upgrades.borrow().1.result_job.clone(),
+            installed: installed_packages(&live),
+        };
+        // The automatic upgrades that a stop cut end first: the marking of the other runs would else give their run the
+        // end of the package operation, with no report (lane D, ruling 22).
+        let marking = attempts.clone();
+        ferrobase_log::spawn_blocking(move || crate::upgrades::attempt::mark_at_start(&marking)).await??;
         // The runs of operator functions that a stop left active end now, after the start marked the package operations
-        // and before a route serves (plan G16 PR 2, ruling 15). The notifier of the runs is one value of the instance.
+        // and before a route serves (plan G16 PR 2, ruling 15).
         let marking = database.clone();
         ferrobase_log::spawn_blocking(move || crate::operator_http::mark_at_start(&marking)).await??;
-        let run_board = crate::operator_http::RunBoard::new();
+        // Only `serve` of an app source runs automatic upgrades (lane D). A later failure of the open drops the
+        // scheduler, which aborts it.
+        let not_here = match &embedding {
+            Embedding::Supervised { .. } => Some("an org of a shard"),
+            Embedding::Bound { .. } => Some("an instance in the process of its caller"),
+            Embedding::Standalone { .. } if harness_control_on => Some("test-server"),
+            Embedding::Standalone { .. } if from_prebuilt => Some("serve --prebuilt"),
+            Embedding::Standalone { .. } => None,
+        };
+        let (scheduler, no_scheduler) = match (&operations, not_here) {
+            (Some(operations), None) => {
+                let ops = Arc::new(OperationsOps::new(operations.clone(), database.clone()));
+                (Some(crate::upgrades::start(attempts, ops, upgrades.subscribe())), None)
+            }
+            (_, reason) => {
+                let reason = reason.unwrap_or("no package operations");
+                crate::upgrades::warn_not_here(&upgrades.borrow().1, reason);
+                (None, Some(reason))
+            }
+        };
         let mail = auth.clone();
         let auth_http = HttpState::new(auth, hub.clone()).with_plain_http(plain_http.clone());
         let url = listener_port.map(|port| format!("http://127.0.0.1:{port}"));
@@ -484,11 +534,6 @@ impl Instance {
                 tracing::info!(event = "job_ends_released", "the held job runs go on");
             });
         }
-        // The clock of the database: the system clock, or the shifted clock of `ferrobase test-server`.
-        let files_clock: Arc<dyn ferrobase_data::Clock> = match &harness {
-            Some(harness) => harness.clock.clone(),
-            None => Arc::new(ferrobase_data::SystemClock),
-        };
         // The control routes of `ferrobase test-server`, and no other command (ruling 26). The check at the top of the
         // open makes the test server standalone, so it has a port.
         let harness_control = harness.zip(listener_port).map(|(harness, port)| {
@@ -567,7 +612,7 @@ impl Instance {
         // The limits of the v1 data API use the clock of the database too.
         let data_clock = files_clock.clone();
         // Ended at the close, before the database closes; dropped (aborted) at each other end of the instance.
-        let trim = files_http::TrimGuard::new(files_http::start_trim(&files, files_clock));
+        let trim = files_http::TrimGuard::new(files_http::start_trim(&files, files_clock.clone()));
         // Dropped at the close, before the database closes, and at each other end of the instance.
         let audit_trim = crate::audit_trim::start(&database, audit_timer, audit_settings, None)?;
         let help_routes = help_values::router(Arc::new(help_values::HelpRoutes {
@@ -593,15 +638,26 @@ impl Instance {
             let auth = Arc::downgrade(&mail);
             Arc::new(move || auth.upgrade())
         };
+        let operator = crate::operator_http::OperatorService::new(operator_auth)
+            .with_board(run_board)
+            .with_data_dir(data.to_path_buf())
+            .with_config(config)
+            .with_upgrades(upgrades)
+            .with_no_scheduler(no_scheduler)
+            .with_supervised(supervised);
+        let operator = match &operations {
+            Some(operations) => operator.with_operations(Arc::downgrade(operations)),
+            None => operator,
+        };
+        #[cfg(feature = "test-support")]
+        let operator = match &scheduler {
+            Some(scheduler) => operator.with_auto_upgrade(scheduler.runner()),
+            None => operator,
+        };
         let data_routes = data_http::router(Arc::new(
             data_http::DataApi::new(data_backend, Arc::new(routes_http::AuthRouteCaller::of(&mail)), plain_http.clone(), data_clock)
                 .with_files(file_service)
-                .with_operator(Arc::new(
-                    crate::operator_http::OperatorService::new(operator_auth)
-                        .with_board(run_board)
-                        .with_data_dir(data.to_path_buf())
-                        .with_config(config),
-                )),
+                .with_operator(Arc::new(operator)),
         ));
         let routes = routes.merge(file_routes).merge(push_routes).merge(help_routes).merge(data_routes);
         #[cfg(feature = "test-support")]
@@ -653,6 +709,7 @@ impl Instance {
             trim,
             audit_trim,
             mail,
+            scheduler,
             operations,
             backup,
             control,
@@ -673,6 +730,7 @@ impl Instance {
             span,
             org_log,
             lock,
+            writer,
         };
         Ok(Opened { instance, ready })
     }
@@ -886,6 +944,7 @@ impl Instance {
             trim,
             audit_trim,
             mail,
+            scheduler,
             operations,
             backup,
             control,
@@ -902,6 +961,7 @@ impl Instance {
             user_changes,
             database,
             live,
+            writer: _writer,
             log,
         } = self;
         // A local after `_lock`, so that it drops before the lock also at an early return.
@@ -920,7 +980,11 @@ impl Instance {
         // one step, and a set that was cut has no seal.
         // A package operation ends before all of them (ruling 51 of plan 4c): a step before its hold is cancelled, its hold
         // is waited for (never cut), and its drain is cut. Its `package.ops` waiter then gets the row before the socket
-        // stops.
+        // stops. The scheduler of the automatic upgrades ends before the operations, so that it starts no new attempt:
+        // the next start ends one that is cut.
+        if let Some(scheduler) = scheduler {
+            scheduler.end().await;
+        }
         if let Some(operations) = &operations {
             operations.stop().await;
         }
@@ -999,6 +1063,16 @@ impl Instance {
         drop((held, serving, router, reloader));
         Ok(())
     }
+}
+
+/// The names of the packages of the set that serves now, for the result job of an automatic upgrade.
+fn installed_packages(live: &Arc<Live>) -> Arc<dyn Fn() -> BTreeSet<String> + Send + Sync> {
+    let live = Arc::downgrade(live);
+    Arc::new(move || {
+        let Some(live) = live.upgrade() else { return BTreeSet::new() };
+        let current = live.current();
+        current.inputs.app.packages.iter().map(|package| package.name.as_str().to_string()).collect()
+    })
 }
 
 /// The layer of the router of a supervised instance: the request runs in the `org` span of its org, so that its lines,

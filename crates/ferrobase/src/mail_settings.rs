@@ -9,6 +9,7 @@ use ferrobase_mail::message::{parse_address, parse_mailbox};
 use ferrobase_mail::smtp::{Roots, Security, SmtpConfig, host_fault, is_loopback_host};
 
 use crate::serve_settings::{scalar, whole};
+use crate::stored_settings::{CheckReason, key_fault};
 
 const MAX_USERNAME_BYTES: usize = 255;
 const MAX_TIMEOUT_SECONDS: u64 = 300;
@@ -122,7 +123,7 @@ fn text_of(layers: &Layers, registry: &Registry, key: &str) -> anyhow::Result<Op
 
 /// A refusal with the key, the source and the rule, and no value.
 fn refusal(key: &str, source: &Source, rule: &str) -> anyhow::Error {
-    anyhow!("the setting {key} ({}): {rule}", source.describe(key))
+    key_fault(key, CheckReason::NotValid, format!("the setting {key} ({}): {rule}", source.describe(key)))
 }
 
 impl MailSettings {
@@ -239,7 +240,9 @@ impl MailSettings {
                 if present {
                     Ok(())
                 } else {
-                    Err(anyhow!("the setting {key} is required when mail.transport is smtp ({})", source.describe("mail.transport")))
+                    let message =
+                        format!("the setting {key} is required when mail.transport is smtp ({})", source.describe("mail.transport"));
+                    Err(key_fault(key, CheckReason::NeedsOtherKey, message))
                 }
             };
             required("mail.from", from.is_some())?;
@@ -272,7 +275,10 @@ impl MailSettings {
         if self.transport == MailTransport::Capture {
             bail!("the mail transport is capture");
         }
-        let Some(host) = self.host.clone() else { bail!("the setting mail.smtp.host is required when mail.transport is smtp") };
+        let Some(host) = self.host.clone() else {
+            let message = "the setting mail.smtp.host is required when mail.transport is smtp".to_string();
+            return Err(key_fault("mail.smtp.host", CheckReason::NeedsOtherKey, message));
+        };
         let config = SmtpConfig {
             host,
             port: self.port,

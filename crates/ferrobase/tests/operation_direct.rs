@@ -627,3 +627,43 @@ fn an_optional_peer_comes_and_goes_and_a_removed_export_stops_the_build() {
     assert_eq!(package_row(fixture.data(), "calendar")[0][3], "1.0.0");
     assert_eq!(planner_count(&fixture), json!(3), "the server still serves calendar 1.0.0");
 }
+
+/// Declares the setting `size` of the type `kind` in the manifest at `manifest`.
+fn declare_size(manifest: &Path, kind: &str, default: &str) {
+    let text = std::fs::read_to_string(manifest).unwrap();
+    let line = format!("    config: {{ size: {{ type: '{kind}', default: {default}, description: 'A size' }} }},\n    server: ");
+    std::fs::write(manifest, text.replace("    server: ", &line)).unwrap();
+}
+
+/// The lines of stderr that drop the stored values of a package.
+fn dropped(run: &Run) -> Vec<&str> {
+    run.stderr.lines().filter(|line| line.contains("stored_settings_ignored")).collect()
+}
+
+/// A stored value that a start drops does not stop an operation with no server (lane D, Task 3).
+#[test]
+fn a_bad_stored_package_value_does_not_stop_an_operation() {
+    let fixture = Fixture::started();
+    declare_size(&fixture.app().join("packages/demo/manifest.ts"), "string", "'x'");
+    crate::stored_settings::row(fixture.data(), "pkg.demo.size", r#"{"a":1}"#);
+    let run = fixture.op(&["install", &fixture.spec("extra-1.0.0")]);
+    run.done();
+    let lines = dropped(&run);
+    assert_eq!(lines.len(), 1, "{}", run.stderr);
+    assert!(lines[0].contains("pkg.demo.size"), "{lines:?}");
+}
+
+/// A stored value of the old version that the new version refuses is dropped by the plan, as the next start drops it.
+#[test]
+fn an_upgrade_drops_a_stored_value_that_the_new_version_refuses() {
+    let fixture = Fixture::started();
+    declare_size(&fixture.dir("extra-1.0.0").join("manifest.ts"), "string", "'x'");
+    declare_size(&fixture.dir("extra-1.1.0").join("manifest.ts"), "int", "3");
+    fixture.op(&["install", &fixture.spec("extra-1.0.0")]).done();
+    crate::stored_settings::row(fixture.data(), "pkg.extra.size", r#""red""#);
+    let run = fixture.op(&["upgrade", &fixture.spec("extra-1.1.0")]);
+    run.done();
+    let lines = dropped(&run);
+    assert_eq!(lines.len(), 1, "{}", run.stderr);
+    assert!(lines[0].contains("pkg.extra.size"), "{lines:?}");
+}

@@ -1,5 +1,6 @@
 //! The settings of a start with the source of each value, for `GET operator/settings` (plan G16 PR 2, ruling 20). The
 //! values come from the code of `config show`. It reads the layers and the registry that the start used.
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use ferrobase_auth::config_secrets::{SecretSource, SecretView};
@@ -8,7 +9,7 @@ use ferrobase_config::{EnvSource, Layers, Registry, Source};
 use serde_json::Value;
 
 use crate::app::Package;
-use crate::config_command::{Entry, entries_of};
+use crate::config_command::{Entry, entries_in_use};
 
 /// What the start of a server read. A later change of a file or of the environment does not change it, because a value
 /// changes at a restart.
@@ -20,6 +21,10 @@ pub struct ConfigSnapshot {
     pub(crate) auth: AuthSettings,
     /// The installed set of the start: some defaults follow the packages.
     pub(crate) packages: Vec<Package>,
+    /// The time of the start on the clock of auth, in ms.
+    pub(crate) started_at: i64,
+    /// The keys that had a stored secret at the start: `pending` of a secret that the start reads follows from them.
+    pub(crate) stored_secrets: BTreeSet<String>,
 }
 
 /// Where a value comes from.
@@ -45,13 +50,14 @@ pub enum SourceKind {
 }
 
 impl SourceKind {
-    fn of(source: &Source) -> SourceKind {
+    pub(crate) fn of(source: &Source) -> SourceKind {
         match source {
             Source::Flag(_) => SourceKind::Flag,
             Source::Supervisor(_) | Source::Env(_, EnvSource::Supervisor) => SourceKind::Supervisor,
             Source::Env(_, EnvSource::Process) => SourceKind::Env,
             Source::Env(_, EnvSource::File) => SourceKind::Dotenv,
             Source::File(_) => SourceKind::File,
+            Source::Stored => SourceKind::Database,
             Source::Package => SourceKind::PackageJson,
             Source::Default => SourceKind::Default,
         }
@@ -78,8 +84,8 @@ pub struct KeyView {
 /// # Errors
 /// A value of the layers that does not fit its key.
 pub fn key_views(snapshot: &ConfigSnapshot) -> anyhow::Result<Vec<KeyView>> {
-    let ConfigSnapshot { layers, registry, data, auth, packages } = snapshot;
-    let entries = entries_of(layers, registry, data, auth.clone(), packages)?;
+    let ConfigSnapshot { layers, registry, data, auth, packages, started_at: _, stored_secrets: _ } = snapshot;
+    let entries = entries_in_use(layers, registry, data, auth.clone(), packages)?;
     Ok(entries
         .into_iter()
         .filter_map(|entry| match entry {

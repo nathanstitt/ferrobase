@@ -187,6 +187,8 @@ fn skipped(report: &mut PruneReport, code: &'static str) {
 /// What the pool part keeps of a kept set: its id and the entry of its `blobs.txt` (not the manifest).
 struct Kept {
     id: SetId,
+    /// The `at` of the manifest: the age of the set.
+    at: i64,
     owner: String,
     list_bytes: u64,
     list_sha256: String,
@@ -198,6 +200,7 @@ impl Kept {
         let entry = manifest.part("blobs.txt")?;
         Some(Kept {
             id: id.clone(),
+            at: manifest.at,
             owner: manifest.owner.clone(),
             list_bytes: entry.bytes,
             list_sha256: entry.sha256.clone(),
@@ -242,9 +245,13 @@ async fn prune_core(
         }
     }
 
-    let own: Vec<SetId> = readable.iter().filter(|kept| kept.owner == owner).map(|kept| kept.id.clone()).collect();
+    // Oldest first by the time of the manifest: an id holds whole seconds and a random part, so its order is not the order
+    // of the sets. The set of this run is last, also after a clock that went back: it is one of the `keep` sets.
+    let mut own: Vec<(bool, i64, SetId)> =
+        readable.iter().filter(|kept| kept.owner == owner).map(|kept| (current == Some(&kept.id), kept.at, kept.id.clone())).collect();
+    own.sort();
     let old = own.len().saturating_sub(keep);
-    for id in own.iter().take(old).filter(|id| current != Some(*id)) {
+    for (_, _, id) in own.iter().take(old) {
         target.delete_set(id).await?;
         report.sets_deleted += 1;
         remaining.retain(|(other, _)| other != id);

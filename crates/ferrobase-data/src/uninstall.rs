@@ -113,7 +113,13 @@ fn separated_range(stem: &str, separator: char, next: char) -> (String, String) 
     (format!("{stem}{separator}"), format!("{stem}{next}"))
 }
 
-/// The range of the secrets of the package: `pkg.<name>.` up to `pkg.<name>/`. `pkg.<name>s.x` is not in it.
+/// True when the database has the table `_settings`: the auth tables make it, and a database without them has none.
+fn has_settings(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_settings')", [], |row| row.get(0))
+}
+
+/// The range of the secrets and of the stored settings of the package: `pkg.<name>.` up to `pkg.<name>/`.
+/// `pkg.<name>s.x` is not in it.
 fn secret_range(package: &PackageName) -> (String, String) {
     separated_range(&format!("pkg.{package}"), '.', '/')
 }
@@ -175,6 +181,10 @@ pub fn owned_on(conn: &Connection, package: &PackageName, collections: &[Collect
     owned
         .core_rows
         .insert("_secrets".into(), counted(conn, "SELECT count(*) FROM _secrets WHERE key >= ?1 AND key < ?2", params![low, high])?);
+    if has_settings(conn)? {
+        let rows = counted(conn, "SELECT count(*) FROM _settings WHERE key >= ?1 AND key < ?2", params![low, high])?;
+        owned.core_rows.insert("_settings".into(), rows);
+    }
     // A seeded row of this package, and a row of another package in a collection of this one: each row is counted once.
     let mut seeded = counted(conn, "SELECT count(*) FROM _seeded WHERE package = ?1", params![by])?;
     let (mut tombstones, mut refs, mut departures, mut horizons) = (0, 0, 0, 0);
@@ -274,6 +284,10 @@ pub fn uninstall_on(
     report.deleted.insert("_packages".into(), u64::from(crate::packages::remove_on(conn, by)?));
     let (low, high) = secret_range(package);
     report.deleted.insert("_secrets".into(), deleted(conn, "DELETE FROM _secrets WHERE key >= ?1 AND key < ?2", params![low, high])?);
+    // The stored values of the settings of the package have the same key range as its secrets.
+    if has_settings(conn)? {
+        report.deleted.insert("_settings".into(), deleted(conn, "DELETE FROM _settings WHERE key >= ?1 AND key < ?2", params![low, high])?);
+    }
     let mut seeded = deleted(conn, "DELETE FROM _seeded WHERE package = ?1", params![by])?;
     let (mut tombstones, mut departures, mut horizons) = (0, 0, 0);
     for collection in collections {

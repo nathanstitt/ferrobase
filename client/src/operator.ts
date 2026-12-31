@@ -102,15 +102,91 @@ export interface BackupSet {
     readonly blobs: number
 }
 
+/**
+ * Why no caller can write a key: the deployment (a flag, the environment, `.env` or the configuration file) sets it, the
+ * supervisor or the plan of a router sets it, or the key is not writable. `null` when there is no lock: an entry can
+ * then still have `writable: false`, because this caller cannot write the key.
+ */
+export type SettingLock = null | 'deployment' | 'supervisor' | 'notAllowed'
+
+/** The value of a key in the database. */
+export interface StoredSetting {
+    /**
+     * `null` for a secret, for a sensitive key that this caller cannot write, and for a row of a gone key that also has a
+     * stored secret.
+     */
+    readonly value: unknown
+    readonly updatedAt: number
+    readonly updatedBy: string | null
+    /**
+     * True for a value that the start did not use. `removeSetting` of a caller with the groups of the key removes it, also
+     * when `writable` is false (an endpoint key under a secret of the deployment). It stays refused when the deployment
+     * sets the key itself, and for a known key that is not on the allowlist.
+     */
+    readonly ignored: boolean
+}
+
 export interface OperatorSetting {
     readonly key: string
-    /** `null` for a secret. */
+    /** `null` for a secret, for a sensitive key that this caller cannot write, and for a row of a gone key. */
     readonly value: unknown
     readonly secret: boolean
     readonly set: boolean
     readonly source: 'flag' | 'supervisor' | 'env' | 'dotenv' | 'file' | 'packageJson' | 'database' | 'default'
+    /** True when this caller can write the key. */
     readonly writable: boolean
+    readonly lock: SettingLock
+    readonly stored: StoredSetting | null
+    /** True when a restart is necessary for the stored values. */
+    readonly pending: boolean
     readonly appliesAt: 'restart' | 'now'
+}
+
+/** The answer of `setSetting`. */
+export interface SettingWritten {
+    readonly key: string
+    /** Not there for a secret. */
+    readonly value?: unknown
+    /** The source in use after the write. */
+    readonly source: OperatorSetting['source']
+    readonly appliesAt: 'now' | 'restart'
+    readonly pending: boolean
+    readonly dryRun: boolean
+}
+
+/** The answer of `removeSetting`. */
+export interface SettingRemoved extends Omit<SettingWritten, 'value'> {
+    /** True when there was a stored value. */
+    readonly removed: boolean
+}
+
+/** The codes of a refused write of a setting, besides those of each operator call (such as `forbidden`). */
+export const SETTING_ERRORS: ReadonlySet<string> = new Set([
+    'unknown_setting',
+    'setting_not_writable',
+    'set_by_deployment',
+    'settings_supervised',
+    'shard_level_key',
+    'package_ops_supervised',
+    'invalid_value',
+])
+
+/** What the automatic upgrade did to get the old versions back after a failure. */
+export type WayBack =
+    | { readonly kind: 'notNeeded' }
+    | { readonly kind: 'downgraded'; readonly operation: string }
+    | { readonly kind: 'manual'; readonly code?: string; readonly preMigrationSet: string | null }
+    | { readonly kind: 'notRun'; readonly code: string }
+
+/** The `result` of a run with `fn` `auto_upgrade`. */
+export interface AutoUpgradeResult {
+    readonly packages: readonly { readonly name: string; readonly from: string; readonly to: string }[]
+    /** The id of the package operation; `null` when none started. */
+    readonly operation: string | null
+    readonly wayBack: WayBack | null
+    /** The packages that the upgrade did not take, with the reason of each. */
+    readonly leftOut?: readonly { readonly name: string; readonly from: string; readonly to?: string; readonly reason: string }[]
+    readonly skipped?: 'set_failed_before'
 }
 
 /** The answer of `createGrant`. `grant` is the secret text: the server shows it one time. */
@@ -140,6 +216,7 @@ export interface OperatorRun {
     /** 1 at the start, one more after each change. */
     readonly rev: number
     readonly progress: unknown
+    /** `null` until the run has one. For `fn` `auto_upgrade`, an {@link AutoUpgradeResult}. */
     readonly result: unknown
     readonly error: string | null
     readonly links: { readonly packageOp: string | null; readonly backupSet: string | null }
@@ -161,6 +238,15 @@ export interface Operator {
     backups(from?: 'target' | 'pre-migration'): Promise<{ readonly sets: readonly BackupSet[] }>
     settings(): Promise<{ readonly keys: readonly OperatorSetting[] }>
     mfa(): Promise<{ readonly requireMfa: boolean }>
+    /**
+     * Stores the value of `key` in the database. It needs a step-up, but not with `dryRun`, which does the checks and
+     * writes nothing. The value of a secret is a text.
+     */
+    setSetting(key: string, value: unknown, options?: { dryRun?: boolean }): Promise<SettingWritten>
+    /** Removes the stored value of `key`, with the rules of `setSetting`. */
+    removeSetting(key: string, options?: { dryRun?: boolean }): Promise<SettingRemoved>
+    /** Writes the org setting `requireMfa`. It needs a step-up, but not with `dryRun`. */
+    setRequireMfa(on: boolean, options?: { dryRun?: boolean }): Promise<{ readonly requireMfa: boolean; readonly dryRun: boolean }>
     /** A session only, after a step-up (`auth.reauth`). */
     createGrant(args: { group: OperatorGroupName; fn?: string; singleUse?: boolean; minutes?: number }): Promise<CreatedGrant>
     /** The live grants of the user, with no secret. */
@@ -195,6 +281,17 @@ function checked<T>(answer: unknown, what: string, valid: (body: Record<string, 
 
 function isPage(body: Record<string, unknown>, rows: string): boolean {
     return Array.isArray(body[rows]) && (body.next === null || typeof body.next === 'string')
+}
+
+/** The fields of each answer of a write of a setting. */
+function isSettingAnswer(body: Record<string, unknown>): boolean {
+    return (
+        typeof body.key === 'string' &&
+        typeof body.source === 'string' &&
+        typeof body.appliesAt === 'string' &&
+        typeof body.pending === 'boolean' &&
+        typeof body.dryRun === 'boolean'
+    )
 }
 
 /** The body of `response`: `undefined` for a `204`. An error answer throws its FerrobaseError. */
@@ -299,6 +396,25 @@ export function createOperator(options: OperatorOptions): Operator {
         },
         async mfa() {
             return checked<{ requireMfa: boolean }>(await get('mfa'), 'MFA setting', (body) => typeof body.requireMfa === 'boolean')
+        },
+        async setSetting(key, value, { dryRun } = {}) {
+            const answer = await request('PUT', `settings/${encodeURIComponent(key)}`, { value, dryRun })
+            return checked<SettingWritten>(answer, 'setting write', isSettingAnswer)
+        },
+        async removeSetting(key, { dryRun } = {}) {
+            const answer = await request('DELETE', withQuery(`settings/${encodeURIComponent(key)}`, { dryRun: dryRun?.toString() }))
+            return checked<SettingRemoved>(
+                answer,
+                'setting removal',
+                (body) => isSettingAnswer(body) && typeof body.removed === 'boolean'
+            )
+        },
+        async setRequireMfa(on, { dryRun } = {}) {
+            return checked<{ requireMfa: boolean; dryRun: boolean }>(
+                await request('PUT', 'mfa', { requireMfa: on, dryRun }),
+                'MFA write',
+                (body) => typeof body.requireMfa === 'boolean' && typeof body.dryRun === 'boolean'
+            )
         },
         async createGrant(args) {
             return checked<CreatedGrant>(

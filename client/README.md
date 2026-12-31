@@ -17,6 +17,7 @@ The TypeScript client of Ferrobase. The main README (`../README.md`) has the ful
 | `@ferrobase/client/react` | `createFerrobaseContext`, `FerrobaseProvider`, `useFerrobase`, `useFerrobaseCollection`, `useCollectionByName`, `usePackage`: the connection of the shell for the code of packages. React is an optional peer; this path needs it |
 | `@ferrobase/client/server` | The types of the module `ferrobase:server` (`hooks`, `jobs`, `db`, `can`, `authorize`, `reject`, `log`, `newId`, `routes`, `rpc`, `channels`, `kv`, `cron`, `tokens`, `codes`) for server code. `ferrobase types --app <dir>` writes the declaration file that adds the schemas of the app. Server code does not import this path: it imports `ferrobase:server` |
 | `@ferrobase/client/rpc` | The types of server functions: `RpcFunction` (what `rpc.define` returns), `RpcMap` (the map of the functions of a module, which the generated `ferrobase-rpc.ts` uses) and `UnknownRpc` |
+| `@ferrobase/client/operator` | `createOperator`: the operator functions of an app, such as packages, backups and settings (see "Operator functions for an app") |
 
 ## The manifest
 

@@ -817,7 +817,11 @@ async fn plan_inner(
     new_app.set_grants(&plan.new_grants);
     refuse_route_memory_above_maximum(&new_app, &changed, dir.server_code.call_memory_max_mb)?;
     crate::rust_runtime::check_paths(&new_app).map_err(|error| OpRefused::of_text(&format!("{error:#}"), "path_conflict"))?;
-    let package_settings = crate::package_settings::resolve_package_settings(&new_app, &dir.layers, &mut dir.registry)
+    // The stored values as the next start reads them: one that the new set refuses is not in use.
+    let mut layers = dir.layers.clone();
+    crate::stored_settings::settle_packages(&mut layers, &dir.registry, data, &new_app.packages)
+        .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "package_setting_invalid"))?;
+    let package_settings = crate::package_settings::resolve_package_settings(&new_app.packages, &layers, &mut dir.registry)
         .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "package_setting_invalid"))?;
     // The reads of the migration files and of the database (and the `dbstat` counts, which read each page of a table)
     // block: off the async workers.
@@ -1648,6 +1652,8 @@ mod tests {
             new_store_binary: false,
             grants: Vec::new(),
             grant_all: false,
+            keep_range: false,
+            expect_from: std::collections::BTreeMap::new(),
             actor: super::super::request::Actor::Cli,
         };
         let mut plan = Box::pin(plan_step(&app, &data, &request, &mut dir, RustPackages::default(), MemoryCheck::InPlan));

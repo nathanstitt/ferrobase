@@ -15,6 +15,9 @@ pub mod in_process;
 #[allow(dead_code, reason = "a part of the test binaries write the manifest of a package")]
 pub mod manifest;
 
+#[allow(dead_code, reason = "a part of the test binaries run the npm scene")]
+pub mod npm_scene;
+
 pub mod operator_scene;
 
 pub mod raw_http;
