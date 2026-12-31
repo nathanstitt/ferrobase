@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use ferrobase_data::{GitIdentity, LockRow, PackageName};
 
-use super::git::{GitRepo, GitSpec, GitTree, Trust};
+use super::git::{GitRepo, GitSpec, GitTree, Trust, git_trust};
 use super::row_key::{RowId, RowKey, edge_id, row_id, row_label};
 use super::{
     DepSpec, Edge, EdgeTarget, FetchError, NpmError, NpmName, NpmRange, NpmVersion, Packument, Platform, Request, VersionMeta, clip,
@@ -177,6 +177,9 @@ struct Retry {
     /// The git trees asked, by spec text and trust (true for `Trusted`), and the failures: each is fetched once over
     /// all passes, and the name budget counts them with the packuments (C3).
     trees: BTreeMap<(String, bool), Result<Arc<GitTree>, FetchError>>,
+    /// The git rows that a trusted edge reaches: each is fetched trusted in the next passes, whatever edge adds it
+    /// first, so that the trust of a row (and the fetches below it) does not depend on the walk order (RL11).
+    raised: BTreeSet<Key>,
 }
 
 /// The end of one pass.
@@ -286,6 +289,8 @@ struct Resolver<'a, 'm> {
     pins: BTreeMap<NpmName, NpmVersion>,
     lock: BTreeMap<Key, LockedRow>,
     lock_versions: BTreeMap<String, Vec<NpmVersion>>,
+    /// The git rows of the lock that a trusted fetch made (`git_trust`, RL11): an untrusted edge does not reuse one.
+    lock_trusted: BTreeSet<Key>,
     retry: Retry,
     /// A peer name must be picked again: the pass ends with `Again`.
     again: bool,
@@ -318,6 +323,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
             pins,
             lock,
             lock_versions,
+            lock_trusted: git_trust(input.locked),
             retry,
             again: false,
             rows: BTreeMap::new(),
@@ -598,20 +604,29 @@ impl<'a, 'm> Resolver<'a, 'm> {
         }
         // R6: only a git row of the operator (a git root, or a git row below one) fetches with its token and its
         // private origins; a git edge below a registry row does not.
-        let trust = match self.rows.get(from) {
-            Some(Node::Fresh { git: Some(_), trust: Trust::Trusted, .. }) => Trust::Trusted,
-            _ => Trust::Untrusted,
-        };
-        let tree = match self.git_tree(spec, trust)? {
-            Ok(tree) => tree,
+        let mut trust = if self.is_trusted(from) { Trust::Trusted } else { Trust::Untrusted };
+        let (mut tree, mut id) = match self.named_tree(key, spec, trust)? {
+            Ok(found) => found,
             Err(fail) => return Ok(Err(fail)),
         };
-        if tree.name != *key {
-            return Ok(Err(name_mismatch(key.as_str(), &tree)));
+        // A row that a trusted edge reaches is trusted whatever edge adds it first (RL11): an earlier pass raised it, so
+        // it is fetched again as the operator's, and so is each git edge below it.
+        if trust == Trust::Untrusted && self.retry.raised.contains(&id) {
+            trust = Trust::Trusted;
+            (tree, id) = match self.named_tree(key, spec, trust)? {
+                Ok(found) => found,
+                Err(fail) => return Ok(Err(fail)),
+            };
         }
-        let id = (key.as_str().to_owned(), RowKey::Git(tree.identity.clone()));
         let version = match self.rows.get(&id) {
-            Some(Node::Fresh { meta, .. }) => meta.version.as_str().to_owned(),
+            Some(Node::Fresh { meta, trust: had, .. }) => {
+                if trust == Trust::Trusted && *had == Trust::Untrusted {
+                    // The row and the git edges below it were fetched untrusted: the pass runs again with it raised.
+                    self.retry.raised.insert(id.clone());
+                    self.again = true;
+                }
+                meta.version.as_str().to_owned()
+            }
             Some(Node::Locked(_)) => {
                 self.lock.get(&id).map_or_else(|| tree.meta.version.as_str().to_owned(), |locked| locked.row.version.clone())
             }
@@ -628,7 +643,9 @@ impl<'a, 'm> Resolver<'a, 'm> {
 
     /// The locked row of a git entry `key` whose spec text is `spec_text` (P4): the target of the locked edge `key` of the
     /// row `from`, else of another locked row, with that spec text, to a sound row of the repo and the directory of
-    /// `spec`, whose locked closure fits this platform. Any commit: a branch that moved keeps its locked commit.
+    /// `spec`, whose locked closure fits this platform. Any commit: a branch that moved keeps its locked commit. An
+    /// untrusted edge reuses no row that a trusted fetch made: with no lock it would fetch untrusted, so the lock does
+    /// not give it more than that fetch can (fail closed).
     fn locked_git(&self, from: &Key, key: &NpmName, spec_text: &str, spec: &GitSpec) -> Option<(GitIdentity, String)> {
         let fits = |edge: &&Edge| {
             edge.range == spec_text && edge.name.is_none() && edge.git.as_ref().is_some_and(|git| GitRepo::spec_names(spec, git))
@@ -638,7 +655,29 @@ impl<'a, 'm> Resolver<'a, 'm> {
         let git = edge.git.clone()?;
         let id = (key.as_str().to_owned(), RowKey::Git(git.clone()));
         let locked = self.lock.get(&id).filter(|locked| locked.row.package.is_none())?;
+        if !self.is_trusted(from) && self.lock_trusted.contains(&id) {
+            return None;
+        }
         self.locked_fits_platform(&id).then(|| (git, locked.row.version.clone()))
+    }
+
+    /// True for a fresh git row whose fetch was trusted: its git edges are fetched trusted.
+    fn is_trusted(&self, key: &Key) -> bool {
+        matches!(self.rows.get(key), Some(Node::Fresh { git: Some(_), trust: Trust::Trusted, .. }))
+    }
+
+    /// The tree of the git entry `key` and the key of its row; `git_name_mismatch` when the tree names another
+    /// package. The outer error is the name budget.
+    fn named_tree(&mut self, key: &NpmName, spec: &GitSpec, trust: Trust) -> Result<Result<(Arc<GitTree>, Key), Fail>, DepsRefusal> {
+        let tree = match self.git_tree(spec, trust)? {
+            Ok(tree) => tree,
+            Err(fail) => return Ok(Err(fail)),
+        };
+        if tree.name != *key {
+            return Ok(Err(name_mismatch(key.as_str(), &tree)));
+        }
+        let id = (key.as_str().to_owned(), RowKey::Git(tree.identity.clone()));
+        Ok(Ok((tree, id)))
     }
 
     /// The tree of a git spec, asked once per spec and trust over all passes; the outer error is the name budget.
@@ -1061,8 +1100,13 @@ impl<'a, 'm> Resolver<'a, 'm> {
             Some((tree, trust)) => {
                 // `<code>: <text>` of the tree, with the row that it is about.
                 for warning in &tree.warnings {
-                    let (code, text) = warning.split_once(": ").unwrap_or(("git_warning", warning.as_str()));
-                    self.warnings.insert(format!("{code}: {label}: {text}"));
+                    // Each warning of the loader is `<code>: <text>`; one of another form keeps its own text, with no
+                    // code made up for it.
+                    let warning = match warning.split_once(": ") {
+                        Some((code, text)) => format!("{code}: {label}: {text}"),
+                        None => warning.clone(),
+                    };
+                    self.warnings.insert(warning);
                 }
                 (Some(tree.identity.clone()), format!("git+https://{}", tree.identity.text()), trust, tree.token)
             }

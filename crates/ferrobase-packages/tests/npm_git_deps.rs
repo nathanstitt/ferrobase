@@ -32,6 +32,10 @@ const MOVED: &str = "2222222222222222222222222222222222222222";
 const MID: &str = "3333333333333333333333333333333333333333";
 /// The one commit of acme/crm.
 const CRM: &str = "4444444444444444444444444444444444444444";
+/// The one commit of acme/zed (`zed@1.0.0`, which depends on acme/mid).
+const ZED: &str = "5555555555555555555555555555555555555555";
+/// The one commit of acme/top (`top@1.0.0`, which depends on acme/zed).
+const TOP: &str = "6666666666666666666666666666666666666666";
 
 /// A data directory below a private parent; its store entries are made writable before the tempdir drops.
 struct Data {
@@ -108,6 +112,8 @@ impl World {
             ),
             repo(&["acme", "mid"], &[("refs/heads/main", MID)], vec![commit(MID, placeholder())]),
             repo(&["acme", "crm"], &[("refs/heads/main", CRM)], vec![commit(CRM, placeholder())]),
+            repo(&["acme", "zed"], &[("refs/heads/main", ZED)], vec![commit(ZED, placeholder())]),
+            repo(&["acme", "top"], &[("refs/heads/main", TOP)], vec![commit(TOP, placeholder())]),
         ];
         let fake = FakeForge::start_private(FakeKind::Gitea, repos, TOKEN).await;
         let host = fake.host_item();
@@ -124,6 +130,10 @@ impl World {
         let crm_json = format!(r#"{{"name":"@acme/crm","version":"1.0.0","dependencies":{{"mid":"{}"}}}}"#, world.spec("mid", ""));
         world.fake.replace_archive(MID, git_archive_tgz(&format!("mid-{MID}"), &files(&[("package.json", &mid_json)]), Some(MID)));
         world.fake.replace_archive(CRM, git_archive_tgz(&format!("crm-{CRM}"), &files(&[("package.json", &crm_json)]), Some(CRM)));
+        let zed_json = format!(r#"{{"name":"zed","version":"1.0.0","dependencies":{{"mid":"{}"}}}}"#, world.spec("mid", ""));
+        let top_json = format!(r#"{{"name":"top","version":"1.0.0","dependencies":{{"zed":"{}"}}}}"#, world.spec("zed", ""));
+        world.fake.replace_archive(ZED, git_archive_tgz(&format!("zed-{ZED}"), &files(&[("package.json", &zed_json)]), Some(ZED)));
+        world.fake.replace_archive(TOP, git_archive_tgz(&format!("top-{TOP}"), &files(&[("package.json", &top_json)]), Some(TOP)));
         world
     }
 
@@ -207,14 +217,24 @@ fn packument(package: &str, versions: &[(&str, &str)]) -> Arc<Packument> {
 
 /// The registry root `crm` from the npm package `crm@1.0.0` with `body`.
 fn registry_root(body: &str) -> DepsRoot {
-    let meta = packument("crm", &[("1.0.0", body)]).versions.get("1.0.0").expect("version").clone();
-    DepsRoot { package: PackageName::parse("crm").expect("package"), npm: name("crm"), meta, git: None }
+    registry_root_of("crm", "crm", body)
+}
+
+/// The registry root `package` from the npm package `npm@1.0.0` with `body`.
+fn registry_root_of(package: &str, npm: &str, body: &str) -> DepsRoot {
+    let meta = packument(npm, &[("1.0.0", body)]).versions.get("1.0.0").expect("version").clone();
+    DepsRoot { package: PackageName::parse(package).expect("package"), npm: name(npm), meta, git: None }
 }
 
 /// The root `crm` from the git tree `tree`.
 fn git_root(tree: &Arc<GitTree>) -> DepsRoot {
+    git_root_of("crm", tree)
+}
+
+/// The root `package` from the git tree `tree`.
+fn git_root_of(package: &str, tree: &Arc<GitTree>) -> DepsRoot {
     DepsRoot {
-        package: PackageName::parse("crm").expect("package"),
+        package: PackageName::parse(package).expect("package"),
         npm: tree.name.clone(),
         meta: tree.meta.clone(),
         git: Some(tree.clone()),
@@ -535,4 +555,111 @@ async fn an_optional_git_dependency_that_fails_is_skipped() {
     assert_eq!(skipped.len(), 1, "{:?}", resolved.warnings);
     assert!(skipped[0].contains(&format!("gone@{gone}")) && skipped[0].contains("no such repo or commit"), "{skipped:?}");
     assert!(resolved.git_fetches.is_empty());
+}
+
+/// The asks as `(spec, trusted)`, sorted, each once.
+fn asks(meta: &GitMeta) -> Vec<(String, bool)> {
+    let mut asked: Vec<(String, bool)> = meta.asked.iter().map(|(spec, trust)| (spec.clone(), *trust == Trust::Trusted)).collect();
+    asked.sort();
+    asked.dedup();
+    asked
+}
+
+/// A registry root and a git root reach one git row. The root names put the registry root first or last in the walk,
+/// and the two resolves give the same rows, asks and fetches: the row is trusted, as a trusted edge reaches it (RL11).
+#[tokio::test]
+async fn the_trust_of_a_shared_row_does_not_depend_on_the_order() {
+    let world = World::new().await;
+    let (crm_spec, mid_spec, lib_spec) = (world.spec("crm", ""), world.spec("mid", ""), world.spec("lib", "#main"));
+    let crm = world.tree(&crm_spec).await;
+    let trees = vec![(mid_spec.clone(), world.tree(&mid_spec).await), (lib_spec.clone(), world.tree(&lib_spec).await)];
+    let mut results = Vec::new();
+    for npm in ["0reg", "zreg"] {
+        let mut meta = GitMeta::new(Vec::new(), trees.clone());
+        let reg = registry_root_of("reg", npm, &deps("dependencies", &[("mid", &mid_spec)]));
+        let resolved = run(vec![reg, git_root(&crm)], &mut meta).resolve().unwrap_or_else(|refusal| panic!("{npm}: {refusal:?}"));
+        let rows: BTreeSet<_> = row_keys(&resolved).into_iter().filter(|(name, ..)| name != npm).collect();
+        results.push((rows, asks(&meta), resolved.git_fetches.clone()));
+    }
+    assert_eq!(results[0], results[1], "the order of the roots changes the result");
+    let fetches = vec![
+        fetch("@acme/crm", &world.label("crm"), CRM, true),
+        fetch("lib", &world.label("lib"), MAIN, true),
+        fetch("mid", &world.label("mid"), MID, true),
+    ];
+    assert_eq!(results[0].2, fetches);
+}
+
+/// A row that an untrusted edge walked first and a trusted edge reaches later is raised, and so is each git edge
+/// below it: `lib` (below `mid`) is fetched trusted in the result.
+#[tokio::test]
+async fn raising_a_row_raises_the_git_edges_below_it() {
+    let world = World::new().await;
+    let (top_spec, zed_spec, mid_spec, lib_spec) =
+        (world.spec("top", ""), world.spec("zed", ""), world.spec("mid", ""), world.spec("lib", "#main"));
+    let top = world.tree(&top_spec).await;
+    let mut trees = Vec::new();
+    for spec in [&zed_spec, &mid_spec, &lib_spec] {
+        trees.push((spec.clone(), world.tree(spec).await));
+    }
+    let mut meta = GitMeta::new(Vec::new(), trees);
+    // `0reg` reaches mid in the second breadth; the trusted path top → zed → mid reaches it in the third.
+    let reg = registry_root_of("reg", "0reg", &deps("dependencies", &[("mid", &mid_spec)]));
+    let resolved = run(vec![reg, git_root_of("top", &top)], &mut meta).resolve().expect("resolved");
+    assert!(asks(&meta).contains(&(lib_spec.clone(), true)), "{:?}", meta.asked);
+    let fetches = vec![
+        fetch("lib", &world.label("lib"), MAIN, true),
+        fetch("mid", &world.label("mid"), MID, true),
+        fetch("top", &world.label("top"), TOP, true),
+        fetch("zed", &world.label("zed"), ZED, true),
+    ];
+    assert_eq!(resolved.git_fetches, fetches);
+}
+
+/// An untrusted edge does not reuse a locked row that a trusted fetch made (fail closed): it fetches untrusted, as it
+/// would with no lock. A trusted edge reuses it.
+#[tokio::test]
+async fn an_untrusted_edge_does_not_reuse_a_trusted_locked_row() {
+    let world = World::new().await;
+    let (crm_spec, mid_spec, lib_spec) = (world.spec("crm", ""), world.spec("mid", ""), world.spec("lib", "#main"));
+    let crm = world.tree(&crm_spec).await;
+    let trees = vec![(mid_spec.clone(), world.tree(&mid_spec).await), (lib_spec.clone(), world.tree(&lib_spec).await)];
+    let mut meta = GitMeta::new(Vec::new(), trees.clone());
+    let locked = run(vec![git_root(&crm)], &mut meta).resolve().expect("resolved").rows;
+
+    let mut meta = GitMeta::new(Vec::new(), trees.clone());
+    let mut work = run(vec![git_root(&crm)], &mut meta);
+    work.locked = locked.clone();
+    work.resolve().expect("resolved");
+    assert!(meta.asked.is_empty(), "a trusted edge reuses the locked rows: {:?}", meta.asked);
+
+    let mut meta = GitMeta::new(Vec::new(), trees);
+    let mut work = run(vec![registry_root_of("reg", "reg", &deps("dependencies", &[("mid", &mid_spec)]))], &mut meta);
+    work.locked = locked;
+    let resolved = work.resolve().expect("resolved");
+    assert_eq!(asks(&meta), vec![(lib_spec, false), (mid_spec, false)]);
+    assert!(resolved.git_fetches.iter().all(|(.., token)| !token), "{:?}", resolved.git_fetches);
+}
+
+/// A git tree counts in the name budget of one resolve with the packuments (C3): 1000 packuments and 1000 git specs
+/// pass, one more git spec is `npm_too_large`.
+#[test]
+fn git_trees_count_in_the_name_budget() {
+    let names: Vec<String> = (0..1000).map(|index| format!("p{index:04}")).collect();
+    let packuments: Vec<Arc<Packument>> = names.iter().map(|name| packument(name, &[("1.0.0", "")])).collect();
+    let registry: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "^1")).collect();
+    let resolve = |git_count: usize| {
+        let keys: Vec<(String, String)> =
+            (0..git_count).map(|index| (format!("g{index:04}"), format!("github:acme/g{index:04}"))).collect();
+        let git: Vec<(&str, &str)> = keys.iter().map(|(key, spec)| (key.as_str(), spec.as_str())).collect();
+        let body = format!("{}{}", deps("dependencies", &registry), deps("optionalDependencies", &git));
+        let mut meta = GitMeta::new(packuments.clone(), Vec::new());
+        let result = run(vec![registry_root(&body)], &mut meta).resolve();
+        (result, meta.asked.len())
+    };
+    let (result, asked) = resolve(1000);
+    let resolved = result.expect("2000 names fit the budget");
+    assert_eq!((resolved.rows.len(), asked), (1001, 1000), "each git spec is asked once over the passes");
+    let (result, _) = resolve(1001);
+    assert_eq!(result.map(|_| ()).map_err(|refusal| refusal.code), Err("npm_too_large"));
 }
