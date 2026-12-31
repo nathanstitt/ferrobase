@@ -205,6 +205,7 @@ After a close or a failed attempt, the connection waits before the next one (`RE
 - It does nothing while the socket is open or connecting, after `close()` or `signOut()`, after a close 4005 (`stale`), and after each other stop for good.
 - Within `RECONNECT_NOW_GAP_MS` (1 s) of the start of the last attempt, it connects at the end of that time, or at the time of the back-off when that is sooner. So a loop of calls makes at most one attempt in each second.
 - The count of failed attempts stays: when this one fails too, the next wait is the longer one.
+- When `webSocketFactory` (or `new WebSocket`) throws, the attempt failed: the connection reports an `offline` error (`onProtocolError`, else `reportError`) and waits for the next attempt. `connect()` and `reconnectNow()` do not throw it.
 - On web, the connection calls it at the `online` event and when the page becomes visible. React Native has neither event: call `connection.reconnectNow()` when `AppState` becomes `active`, and when NetInfo reports a connection.
 
 ## A stale client: `onStale`

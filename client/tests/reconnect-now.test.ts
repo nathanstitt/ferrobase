@@ -132,6 +132,40 @@ describe('reconnectNow', () => {
         expect(sockets).toHaveLength(1)
     })
 
+    it('a socket factory that throws one time is a failed attempt: a reconnect is armed, and reconnectNow connects', async () => {
+        const { sockets, factory } = fakeSockets()
+        const failure = new Error('the socket factory failed')
+        let made = 0
+        const reported: unknown[] = []
+        const connection = connect({
+            url: URL,
+            auth: () => fakeToken('alice'),
+            reconnectDelaysMs: [10_000],
+            random: () => 0.5,
+            onProtocolError: (error) => reported.push(error),
+            webSocketFactory: (url) => {
+                made += 1
+                if (made === 2) throw failure
+                return factory(url)
+            },
+        })
+        connections.push(connection)
+        const [first] = sockets
+        if (first === undefined) throw new Error('the connection made no socket')
+        open(first)
+        first.fireClose(1006)
+        await advance(RECONNECT_NOW_GAP_MS)
+        expect(() => connection.reconnectNow()).not.toThrow()
+        expect([made, sockets.length, connection.status()]).toEqual([2, 1, 'closed'])
+        // The connection reports in a later turn, outside the call of the app.
+        await advance(0)
+        expect(reported).toEqual([expect.objectContaining({ code: 'offline' })])
+        await advance(RECONNECT_NOW_GAP_MS)
+        connection.reconnectNow()
+        expect(sockets).toHaveLength(2)
+        expect(connection.status()).toBe('connecting')
+    })
+
     it('does nothing after 4005', async () => {
         const { connection, sockets, socket } = client({ onStale: () => {} })
         open(socket(1))
@@ -276,7 +310,7 @@ describe('with an Auth in its refresh wait', () => {
         expect(await helloToken(socket(1))).toBe(fakeToken('alice'))
     })
 
-    it('renewNow does not throw when the attached connection cannot make its socket: it reports that, and renews', async () => {
+    it('renewNow does not throw when the attached connection cannot make its socket: the connection reports that, and the Auth renews', async () => {
         const answer = { accessToken: fakeToken('alice'), expiresAt: Date.now() + 900_000, user: { id: 'alice' }, session: { id: 'session' } }
         const fetcher: typeof fetch = async () => new Response(JSON.stringify(answer), { headers: { 'content-type': 'application/json' } })
         const storage = memoryStore()
@@ -308,7 +342,8 @@ describe('with an Auth in its refresh wait', () => {
             call = auth.renewNow()
         }).not.toThrow()
         await expect(call).resolves.toBe(fakeToken('alice'))
-        expect(reported).toEqual([failure])
+        await advance(0)
+        expect(reported).toEqual([expect.objectContaining({ code: 'offline', message: expect.stringContaining(failure.message) })])
     })
 
     it('renewNow sends no R3 when signed out or with a pending step', async () => {

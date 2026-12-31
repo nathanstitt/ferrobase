@@ -2305,7 +2305,14 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 waitForToken()
                 return
             }
-            openSocket(token)
+            try {
+                openSocket(token)
+            } catch (error) {
+                // The socket could not be made (a factory that throws, a URL that `WebSocket` refuses): a failed
+                // attempt, with the back-off, so that a timer is armed and `reconnectNow` can end its wait.
+                report(new FerrobaseError('offline', `The socket could not be made: ${error instanceof Error ? error.message : String(error)}`))
+                failed()
+            }
         }
         const failed = () => {
             // The source could not make a token now (no network): a failed attempt, with the back-off.
