@@ -991,19 +991,51 @@ fn a_range_edge_never_takes_a_locked_git_row() {
     assert_eq!(cal.dependencies, r#"{"lib":{"range":"^1","to":"1.0.0"}}"#);
 }
 
-/// A kept package keeps its locked git row, and each row below it, unchanged.
+/// A kept package keeps its locked git row, and each row below it, unchanged; the registry row of the same name and
+/// version, which nothing reaches, leaves the set.
 #[test]
 fn a_kept_package_keeps_its_git_row() {
     let (crm, lib) = git_lock();
     let tiny = lock_row(None, "tiny", "1.0.0", "{}", "{}");
+    let registry_lib = lock_row(None, "lib", "1.0.0", "{}", "{}");
     let mut case = Case::new(Vec::new());
-    case.locked = vec![lib.clone(), crm.clone(), tiny.clone()];
+    case.locked = vec![lib.clone(), registry_lib, crm.clone(), tiny.clone()];
     case.kept = vec![PackageName::parse("crm").expect("package")];
     case.packages.insert(name("@acme/crm"));
     let resolved = case.ok(Map::new());
     let rows: BTreeSet<String> = resolved.rows.iter().map(|row| format!("{row:?}")).collect();
     assert_eq!(rows, [crm, lib.clone(), tiny].iter().map(|row| format!("{row:?}")).collect());
-    let git = resolved.rows.iter().find(|row| row.git.is_some()).expect("the git row");
+    let git = resolved.rows.iter().find(|row| row.name == "lib").expect("the lib row");
     assert_eq!(git, &lib);
-    assert_eq!(git.git, lib.git);
+}
+
+/// A kept package whose git edge names another version than the row of its identity is not whole: the edge names no
+/// row (`npm_lock_edge` of section 13), so the lock is not reused.
+#[test]
+fn a_git_edge_must_name_the_version_of_its_row() {
+    let (crm, mut lib) = git_lock();
+    lib.version = "2.0.0".to_owned();
+    let mut case = Case::new(Vec::new());
+    case.locked = vec![crm, lib, lock_row(None, "tiny", "1.0.0", "{}", "{}")];
+    case.kept = vec![PackageName::parse("crm").expect("package")];
+    case.packages.insert(name("@acme/crm"));
+    let refusal = case.refused(Map::new());
+    assert_eq!(refusal.code, "npm_metadata");
+    assert!(detail_has(&refusal, "not whole"), "{refusal:?}");
+}
+
+/// Two rows of one name and one git identity (a hand edit) are not sound: neither is kept, so the edge that names one
+/// of them is not whole.
+#[test]
+fn two_rows_of_one_git_identity_are_not_sound() {
+    let (crm, lib) = git_lock();
+    let mut other = lib.clone();
+    other.version = "2.0.0".to_owned();
+    let mut case = Case::new(Vec::new());
+    case.locked = vec![crm, other, lib, lock_row(None, "tiny", "1.0.0", "{}", "{}")];
+    case.kept = vec![PackageName::parse("crm").expect("package")];
+    case.packages.insert(name("@acme/crm"));
+    let refusal = case.refused(Map::new());
+    assert_eq!(refusal.code, "npm_metadata");
+    assert!(detail_has(&refusal, "not whole"), "{refusal:?}");
 }

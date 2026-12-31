@@ -2,10 +2,9 @@
 //!
 //! The entry of a lock row is `modules/<dir>@<version>/` (a git row: `modules/<dir>@<version>-git-<16 hex>/`,
 //! `row_key::entry_dir_name`). `modules/<entry>/node_modules/<name>/` holds a hard link of each regular file of the
-//! store entry of a lock
-//! row (a copy, mode 0444, when the hard link fails with `EXDEV` or `EPERM`); a symbolic link of the store entry is made
-//! again with `symlink` (pre-flight F31). `modules/<dir>@<version>/node_modules/<key>` is a link for each edge of the
-//! row: a relative link to the package directory of the target row, or an absolute link to the app's copy of a pin.
+//! store entry of the row (a copy, mode 0444, when the hard link fails with `EXDEV` or `EPERM`); a symbolic link of the
+//! store entry is made again with `symlink` (pre-flight F31). `modules/<entry>/node_modules/<key>` is a link for each
+//! edge of the row: a relative link to the package directory of the target row, or an absolute link to the app's copy of a pin.
 //! An entry is made in `modules/tmp/<ulid>/` and renamed into place; an entry that differs from its row is replaced by
 //! rename (pre-flight F25). Each path is made from parsed names only: a name of a row or an edge that
 //! `NpmName::parse` refuses never names a path.
@@ -353,16 +352,16 @@ impl Modules {
     /// # Errors
     /// [`ModulesError`]: `Name` for a name, a version, an integrity or an edge JSON that the npm layer refuses; `Case`
     /// for two siblings of one directory with one lower-case form (`case_conflicts`, the rule of the resolver too);
-    /// `Duplicate` for two
-    /// rows with one name and version; `EdgeMissing` for an edge to a version that no row has; `StoreMissing` for a row
-    /// whose store entry is not there; `NotAPackage` for a store entry whose `package.json` is not a regular file;
+    /// `Duplicate` for two rows with one [`RowId`] (one name and version, or one name and git identity); `EdgeMissing`
+    /// for an edge whose `(to, git)` names no row; `StoreMissing` for a row whose store entry is not there; `NotAPackage` for a store entry whose `package.json` is not a regular file;
     /// `PinMissing` for an `app` edge whose `<app>/node_modules/<name>` is not there; `Io` for a failed write.
     pub fn materialize(&self, store: &Store, rows: &[LockRow], app: &Path) -> Result<MaterializeReport, ModulesError> {
         if let Some((first, second)) = case_conflicts(rows).into_iter().next() {
             return Err(ModulesError::Case(first, second));
         }
         let mut planned: BTreeMap<RowId, Planned> = BTreeMap::new();
-        let keys: BTreeSet<RowId> = rows.iter().map(row_id).collect();
+        // A git key holds no version, so the map keeps it: an edge must name the version of the row of its key.
+        let keys: BTreeMap<RowId, &str> = rows.iter().map(|row| (row_id(row), row.version.as_str())).collect();
         for row in rows {
             let next = Self::plan(store, row, app, &keys)?;
             let id = row_id(row);
@@ -386,8 +385,8 @@ impl Modules {
         Ok(report)
     }
 
-    /// Checks one row and computes its entry. `keys` holds the [`RowId`] of each row of the set.
-    fn plan(store: &Store, row: &LockRow, app: &Path, keys: &BTreeSet<RowId>) -> Result<Planned, ModulesError> {
+    /// Checks one row and computes its entry. `keys` holds the [`RowId`] of each row of the set, with its version.
+    fn plan(store: &Store, row: &LockRow, app: &Path, keys: &BTreeMap<RowId, &str>) -> Result<Planned, ModulesError> {
         let name = NpmName::parse(&row.name).map_err(ModulesError::Name)?;
         let version = checked_version(&row.version)?;
         let integrity = Integrity::parse(&row.integrity).map_err(ModulesError::Name)?;
@@ -404,7 +403,7 @@ impl Modules {
             let target = match &edge.to {
                 EdgeTarget::Version(to) => {
                     let to = checked_version(to)?;
-                    if !edge_id(key, edge).is_some_and(|id| keys.contains(&id)) {
+                    if !edge_id(key, edge).is_some_and(|id| keys.get(&id).is_some_and(|found| *found == to.as_str())) {
                         return Err(ModulesError::EdgeMissing(
                             row_label(name.as_str(), version.as_str(), row.git.as_ref()),
                             row_label(target_name.as_str(), to.as_str(), edge.git.as_ref()),

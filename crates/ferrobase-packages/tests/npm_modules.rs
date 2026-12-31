@@ -603,6 +603,14 @@ fn the_lock_checks_key_by_git() {
     let crm = stored(&case, "@acme/crm", "1.0.0", &edges, "{}");
     let registry = stored(&case, "lib", "1.0.0", "{}", "{}");
     assert!(matches!(case.materialize(&[crm, git_a, registry]), Err(ModulesError::EdgeMissing(_, _))));
+
+    // The edge names the identity of a row and another version: its link would go to a directory that no row makes.
+    let mut git_a_two = stored_with(&case, "lib", "2.0.0", "{}", "{}", &[RawEntry::File(b("package/sha.txt"), b(SHA_A))]);
+    git_a_two.git = Some(git_identity(SHA_A));
+    let edges = format!(r#"{{"lib":{{"range":"github:acme/lib","to":"1.0.0","git":"{}"}}}}"#, git_identity(SHA_A).text());
+    let crm = stored(&case, "@acme/crm", "1.0.0", &edges, "{}");
+    let refused = case.materialize(&[crm, git_a_two]);
+    assert!(matches!(&refused, Err(ModulesError::EdgeMissing(_, to)) if to.starts_with("lib@1.0.0 from ")), "{refused:?}");
 }
 
 /// The `git` field of an edge goes through the JSON; it never goes with `name`, nor to the app.

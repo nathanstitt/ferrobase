@@ -343,7 +343,7 @@ pub(crate) async fn plan_npm(
 /// True when `row` is the root row of `each`: the row whose `package` is the chosen package (a git row and a registry
 /// row of one npm name and version can both be in the set; only the root row names the package).
 fn is_root_of(row: &LockRow, each: &Chosen) -> bool {
-    row.package.as_deref() == Some(each.package.as_str())
+    row.package.as_deref() == Some(each.package.as_str()) && row.name == each.npm.as_str() && row.version == each.version.as_str()
 }
 
 /// The directory of the module tree of the package `package` of `plan`: the link `sources/<package>/<version>`.

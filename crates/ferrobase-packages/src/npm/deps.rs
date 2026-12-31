@@ -1189,11 +1189,21 @@ fn request_text(request: &Request) -> String {
     }
 }
 
-/// The rows of the lock that can be reused: each one whose name, version and edges read, and whose every edge reaches a
-/// row that is itself sound (the greatest such set; a cycle of sound rows is sound).
+/// The rows of the lock that can be reused: each one whose name, version and edges read, whose key no other row has, and
+/// whose every edge reaches a row of the version that it names that is itself sound (the greatest such set; a cycle of
+/// sound rows is sound).
 fn sound_lock(rows: &[LockRow]) -> BTreeMap<Key, LockedRow> {
+    let mut count: BTreeMap<Key, usize> = BTreeMap::new();
+    for row in rows {
+        *count.entry(row_id(row)).or_default() += 1;
+    }
     let mut lock = BTreeMap::new();
     for row in rows {
+        let id = row_id(row);
+        // Two rows of one key (one name and one git identity at two versions, a hand edit): neither is sound.
+        if count.get(&id).is_some_and(|rows| *rows > 1) {
+            continue;
+        }
         let read = NpmName::parse(&row.name).ok().and_then(|_| {
             let version = NpmVersion::parse(&row.version).ok()?;
             let dependencies = parse_edges(&row.dependencies).ok()?;
@@ -1201,19 +1211,18 @@ fn sound_lock(rows: &[LockRow]) -> BTreeMap<Key, LockedRow> {
             Some(LockedRow { row: row.clone(), version, dependencies, peers })
         });
         if let Some(locked) = read {
-            lock.insert(row_id(row), locked);
+            lock.insert(id, locked);
         }
     }
     loop {
+        // An edge is whole when its key names a row of the version that the edge names (a git key holds no version).
+        let whole = |key: &String, edge: &Edge| match (edge_id(key, edge), &edge.to) {
+            (Some(target), EdgeTarget::Version(to)) => lock.get(&target).is_some_and(|locked: &LockedRow| locked.row.version == *to),
+            _ => true,
+        };
         let broken: Vec<Key> = lock
             .iter()
-            .filter(|(_, locked)| {
-                locked
-                    .dependencies
-                    .iter()
-                    .chain(&locked.peers)
-                    .any(|(key, edge)| edge_id(key, edge).is_some_and(|target| !lock.contains_key(&target)))
-            })
+            .filter(|(_, locked)| locked.dependencies.iter().chain(&locked.peers).any(|(key, edge)| !whole(key, edge)))
             .map(|(key, _)| key.clone())
             .collect();
         if broken.is_empty() {
