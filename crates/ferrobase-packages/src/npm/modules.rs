@@ -73,7 +73,7 @@ pub enum ModulesError {
     Duplicate(String),
     /// The store entry of a row (`<name>@<version>`, with ` from <identity>` for a git row) has no `package.json` that is
     /// a regular file.
-    #[error("npm_not_a_package: the tarball of {0} has no package.json that is a file")]
+    #[error("npm_not_a_package: the store entry of {0} has no package.json that is a file")]
     NotAPackage(String),
     /// A write of the module tree failed.
     #[error("cannot write the module tree: {0}")]

@@ -230,6 +230,46 @@ fn the_pax_comment_binds_the_commit() {
     unpack(&archive(entries()), true).expect("the comment of the commit");
 }
 
+/// A pax global header with `comment=<SHA>` and a padding record, of exactly `size` data bytes (at least 70).
+fn global_of_size(size: usize) -> RawEntry {
+    // The comment record is 52 bytes: `52 comment=<40 hex>\n`.
+    let rest = size - 52;
+    // The padding record is `<len> pad=<value>\n`: its length is the value, 6 bytes, and the digits of the length.
+    let digits = (rest.to_string()).len();
+    let value = rest - 6 - digits;
+    RawEntry::PaxGlobal(vec![("comment".to_owned(), b(SHA)), ("pad".to_owned(), vec![b'p'; value])])
+}
+
+/// The data of the `g` header is read into memory, so it has a cap of its own: 64 KiB.
+#[test]
+fn a_large_pax_header_is_refused() {
+    let entries = |global: RawEntry| raw_tgz(&[global, package_json("lib"), file("lib/index.js", "1")]);
+    let over = entries(global_of_size(65_537));
+    let data = Data::new();
+    assert_eq!(code_of(put(&data, None, &over, None)), "tarball_too_large");
+    assert_nothing_written(&data);
+    // The twin: exactly 64 KiB passes, and its comment is read.
+    put(&Data::new(), None, &entries(global_of_size(65_536)), None).expect("a header of 65 536 bytes");
+}
+
+/// A `g` header whose records do not parse is refused, also when no comment is required.
+#[test]
+fn a_malformed_pax_header_is_refused() {
+    let mut tar = Vec::new();
+    flate2::read::GzDecoder::new(raw_tgz(&[comment(SHA), package_json("lib")]).as_slice()).read_to_end(&mut tar).expect("gunzip");
+    // The data of the `g` header starts at byte 512: `52 comment=…`. A length of `99` runs past the data.
+    assert_eq!(&tar[512..514], b"52");
+    tar[512..514].copy_from_slice(b"99");
+    let malformed = regzip_raw(&tar);
+    let sha = sha();
+    for comment_required in [true, false] {
+        let data = Data::new();
+        let git = GitUnpack { subdir: None, sha: &sha, comment_required };
+        assert_eq!(code_of(data.store().put_tree(None, &malformed, &LIMITS, &git)), "tarball_format", "required {comment_required}");
+        assert_nothing_written(&data);
+    }
+}
+
 #[test]
 fn two_first_parts_are_refused() {
     for entries in [

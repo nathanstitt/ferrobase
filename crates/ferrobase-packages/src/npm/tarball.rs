@@ -27,6 +27,9 @@ const MAX_PATH_BYTES: usize = 1024;
 /// The most parts of a path of an entry, and of a target of a link.
 const MAX_PATH_PARTS: usize = 64;
 
+/// The most data bytes of the pax global header (`g`) of a git archive; `git archive` writes 52.
+const MAX_PAX_GLOBAL_BYTES: u64 = 64 * 1024;
+
 /// The code of a write to the disk that failed (not a refusal of the tarball); `Store::put` makes it an I/O error.
 pub(crate) const WRITE_FAILED: &str = "store_write";
 
@@ -145,7 +148,8 @@ pub(crate) fn unpack(tgz: &[u8], into: &Path, limits: &UnpackLimits) -> Result<U
 /// # Errors
 /// The codes of [`unpack`]; `tarball_entry` for two first parts, a link or a file at a part of the `path:` directory,
 /// or a link that leaves it; `git_archive_mismatch` for a pax comment that is missing (when required), is not `sha`,
-/// or is given twice; `git_path` for a `path:` directory with no entry or no `package.json` file at its top.
+/// or is given twice; `tarball_too_large` for a pax global header of more than 64 KiB; `git_path` for a `path:`
+/// directory with no entry or no `package.json` file at its top.
 pub(crate) fn unpack_git(
     tgz: &[u8],
     into: &Path,
@@ -214,6 +218,10 @@ impl GitRead<'_> {
         self.globals = self.globals.saturating_add(1);
         if self.globals > 1 {
             return Err(TarballError::archive_mismatch("the archive has more than one pax global header"));
+        }
+        // `pax_extensions` reads the whole data into memory: a cap of its own, before the read.
+        if entry.size() > MAX_PAX_GLOBAL_BYTES {
+            return Err(TarballError::too_large(None, format!("the pax global header is larger than {MAX_PAX_GLOBAL_BYTES} bytes")));
         }
         let Some(extensions) = entry.pax_extensions().map_err(|error| stream_error(over, limits, None, &error))? else {
             return Ok(());
