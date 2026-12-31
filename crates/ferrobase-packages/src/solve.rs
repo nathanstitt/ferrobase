@@ -423,8 +423,10 @@ impl<'a, 'b> State<'a, 'b> {
         }
     }
 
-    /// True when `dependant` is trusted, or when a trusted package that the solve has names the same source of `peer`: the
-    /// trust does not depend on which dependant is read first.
+    /// True when `dependant` is trusted, or when a trusted package that the solve has read so far (a fixed manifest, or a
+    /// manifest that the solve loaded before this one) names the same source of `peer`. A trusted package of the command
+    /// whose manifest loads later does not count, so the order of the reads can make the fetch untrusted. That fails
+    /// closed (a private origin is not reached), and the order is fixed, so the result is the same at each run.
     fn names_trusted(&self, peer: &PackageName, dependant: &PackageName, manifest: &CompiledManifest) -> bool {
         let source = manifest.peer_sources.get(peer.as_str());
         let fixed = self.input.fixed.iter().map(|fixed| &fixed.manifest);

@@ -621,9 +621,21 @@ fn a_git_row_has_its_own_entry_directory() {
     assert_eq!(registry_dir, "lib@1.0.0");
     assert_eq!(BTreeSet::from([&registry_dir, &a_dir, &b_dir]).len(), 3, "{registry_dir} {a_dir} {b_dir}");
     for dir in [&a_dir, &b_dir] {
-        let hex = dir.strip_prefix("lib@1.0.0-git-").expect("the git form");
+        let hex = dir.strip_prefix("lib@1.0.0_git_").expect("the git form");
         assert!(hex.len() == 16 && hex.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)), "{dir}");
+        // A registry version cannot copy the suffix: `_` is in no npm version, and a pre-release with `-git-` is
+        // another directory (security NOTE 5).
+        let suffix = dir.strip_prefix("lib@").expect("the name part");
+        assert!(NpmVersion::parse(suffix).is_err(), "{suffix}");
+        let crafted = format!("1.0.0-git-{hex}");
+        assert!(NpmVersion::parse(&crafted).is_ok(), "{crafted}");
+        assert_ne!(&entry_dir_name(&lib, &crafted, None), dir);
+        let link = ferrobase_packages::npm::source_link_name;
+        assert_ne!(link(&crafted, None), link("1.0.0", Some(SHA_A)));
     }
+    let link = ferrobase_packages::npm::source_link_name("1.0.0", Some(SHA_A));
+    assert!(link.starts_with("1.0.0_git_") && ferrobase_packages::npm::is_source_link_name(&link), "{link}");
+    assert!(!ferrobase_packages::npm::is_source_link_name("1.0.0_git_0123"), "a short hex");
 
     let case = Case::new();
     let registry = stored(&case, "lib", "1.0.0", "{}", "{}");

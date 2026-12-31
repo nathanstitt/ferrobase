@@ -1,6 +1,6 @@
 //! The module tree of the npm packages: `<data>/packages/modules/` (ruling 16). **\[hard\]**
 //!
-//! The entry of a lock row is `modules/<dir>@<version>/` (a git row: `modules/<dir>@<version>-git-<16 hex>/`,
+//! The entry of a lock row is `modules/<dir>@<version>/` (a git row: `modules/<dir>@<version>_git_<16 hex>/`,
 //! `row_key::entry_dir_name`). `modules/<entry>/node_modules/<name>/` holds a hard link of each regular file of the
 //! store entry of the row (a copy, mode 0444, when the hard link fails with `EXDEV` or `EPERM`); a symbolic link of the
 //! store entry is made again with `symlink` (pre-flight F31). `modules/<entry>/node_modules/<key>` is a link for each
@@ -363,8 +363,8 @@ impl Modules {
     /// [`ModulesError`]: `Name` for a name, a version, an integrity or an edge JSON that the npm layer refuses; `Case`
     /// for two siblings of one directory with one lower-case form (`case_conflicts`, the rule of the resolver too);
     /// `Duplicate` for two rows with one [`RowId`] (one name and version, or one name and git identity); `EdgeMissing`
-    /// for an edge whose `(to, git)` names no row; `StoreMissing` for a row whose store entry is not there; `NotAPackage` for a store entry whose `package.json` is not a regular file;
-    /// `PinMissing` for an `app` edge whose `<app>/node_modules/<name>` is not there; `Io` for a failed write.
+    /// for an edge whose `(to, git)` names no row; `StoreMissing` for a row whose store entry is not there;
+    /// `NotAPackage` for a store entry whose `package.json` is not a regular file; `PinMissing` for an `app` edge whose `<app>/node_modules/<name>` is not there; `Io` for a failed write.
     pub fn materialize(&self, store: &Store, rows: &[LockRow], app: &Path) -> Result<MaterializeReport, ModulesError> {
         if let Some((first, second)) = case_conflicts(rows).into_iter().next() {
             return Err(ModulesError::Case(first, second));
@@ -623,8 +623,8 @@ impl Modules {
     }
 
     /// Deletes each entry that no row names, each `sources/` link that `keep_sources` (`(package, link name)`, the names of
-    /// `link_source`) lacks, and `modules/tmp`. Returns
-    /// the directory name of each deleted entry and `sources/<package>/<version>` of each deleted link, sorted.
+    /// `link_source`) lacks, and `modules/tmp`. Returns the directory name of each deleted entry and
+    /// `sources/<package>/<link name>` of each deleted link, sorted.
     ///
     /// The trim never changes a mode: the files of an entry are hard links of the store files. The caller first makes
     /// the tree of the lock rows that the database holds with `materialize` (pre-flight F25), so that after a failed

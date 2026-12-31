@@ -2,8 +2,9 @@
 //! reads, as the two indexes that the solver and the resolver read. Its methods block (a fetch waits on the runtime of the
 //! caller), so the operation calls them from `spawn_blocking`.
 //!
-//! The git source (lane git, Task 9): one [`GitWork`] for each source, so the repo and time budgets of a resolve count
-//! over all of its git fetches; the archives take the tarball permits of the registry. The git loader writes the store
+//! The git source (lane git, Task 9): one [`GitWork`] for each source, so the repo and time budgets count over all the
+//! git fetches of one operation (its plan and apply, a start fill, or one `package fetch`; the README says so); the
+//! archives take the tarball permits of the registry. The git loader writes the store
 //! and reads the tree with blocking file calls inside its futures: [`NpmSource::fetch`] drives them with `block_on` on
 //! the blocking thread of the caller, never on a worker of the runtime.
 use std::{
@@ -476,13 +477,15 @@ pub(crate) fn settings_of(
     NpmSettings::resolve(layers, registry, secrets, allow)
 }
 
-/// The refill of the store at a start and in `ferrobase package fetch` (ruling 19 of plan 4g). On a read-only open, it reads
-/// `_package_lock` and the operator rows from npm and from git; it puts the tarball of each lock row whose store entry is
-/// not there in the store (from the `resolved` URL of the row, checked against the integrity of the row, with the token
-/// that the URL chooses), and the tree of each such git row (the archive of its locked commit, from its identity with the
-/// git settings of now and the trust of `git_trust`, checked against its tree value); then it makes the module tree of the lock and the link `sources/<package>/<version>` of each operator row from
-/// npm again, and checks each `app` edge against the pins of the app. It writes nothing to the database. `settings` is called
-/// only when a tarball must be fetched. The caller holds the lock of the data directory, before any write of the start.
+/// The refill of the store at a start and in `ferrobase package fetch` (ruling 19 of plan 4g). On a read-only open, it
+/// reads `_package_lock` and the operator rows from npm and from git; it puts the tarball of each lock row whose store
+/// entry is not there in the store (from the `resolved` URL of the row, checked against the integrity of the row, with
+/// the token that the URL chooses), and the tree of each such git row (the archive of its locked commit, from its
+/// identity with the git settings of now and the trust of `git_trust`, checked against its tree value); then it makes
+/// the module tree of the lock and the link `sources/<package>/<link name>` of each operator row from npm or git again
+/// (`source_link_name`), and checks each `app` edge against the pins of the app. It writes nothing to the database.
+/// `settings` is called only when a tarball must be fetched. The caller holds the lock of the data directory, before any
+/// write of the start.
 ///
 /// # Errors
 /// `package_store_missing` with each name, version and fetch code; `npm_pin_missing`; a tree that cannot be made; a
@@ -662,10 +665,10 @@ fn fetch_missing(source: &NpmSource, missing: &[LockRow], trusted: &BTreeSet<Row
     Ok(fetched)
 }
 
-/// The module tree of the lock rows, the link `sources/<package>/<version>` of each operator package from npm (from git:
-/// `<version>-git-<16 hex of its commit>`, `source_link_name`), and the
-/// check of each `app` edge against the pins of the app: a pin that is gone stops (`npm_pin_missing`), a pin outside the
-/// range of its edge is a warning. Blocks.
+/// The module tree of the lock rows, the link `sources/<package>/<link name>` of each operator package (`<version>` from
+/// npm, `<version>_git_<16 hex of its commit>` from git: `source_link_name`), and the check of each `app` edge against
+/// the pins of the app: a pin that is gone stops (`npm_pin_missing`), a pin outside the range of its edge is a warning.
+/// Blocks.
 ///
 /// # Errors
 /// The error of the module tree (`npm_pin_missing`, `package_store_missing`, a write that fails), or of a link.

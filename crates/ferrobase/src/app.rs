@@ -32,7 +32,7 @@ pub enum PackageSource {
     /// package from npm or from git, in the module tree of the data directory.
     Npm {
         /// The canonical package directory `<app>/node_modules/<npm name>`, or the target of the link
-        /// `<data>/packages/sources/<name>/<version>`.
+        /// `<data>/packages/sources/<name>/<link name>` (`<version>`, or `<version>_git_<16 hex>` for a git package).
         dir: PathBuf,
         /// The npm name that `ferrobase.packages` gives, the source of an operator row, or the `name` of the
         /// `package.json` of a package from git.
@@ -311,10 +311,9 @@ enum TreeSource<'a> {
     Git(serde_json::Value),
 }
 
-/// The operator package of an npm or a git row: its directory is the link `<data>/packages/sources/<name>/<version>`
-/// (ruling 16 of plan 4g; for a git row `<version>-git-<16 hex of its commit>`), which names the package directory of
-/// the module tree. A link that is gone, or a directory with
-/// another package, is `package_source_gone`.
+/// The operator package of an npm or a git row: its directory is the link `<data>/packages/sources/<name>/<link name>`
+/// (ruling 16 of plan 4g; `<version>`, or `<version>_git_<16 hex of its commit>` for a git row), which names the package
+/// directory of the module tree. A link that is gone, or a directory with another package, is `package_source_gone`.
 async fn npm_operator_package(
     app: &Path,
     data: Option<&Path>,

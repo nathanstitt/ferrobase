@@ -764,7 +764,8 @@ fn is_root_of(row: &LockRow, each: &Chosen) -> bool {
     row.package.as_deref() == Some(each.package.as_str()) && row.name == each.npm.as_str() && row.version == each.version.as_str()
 }
 
-/// The directory of the module tree of the package `package` of `plan`: the link `sources/<package>/<version>`.
+/// The directory of the module tree of the package `package` of `plan`: the link `sources/<package>/<link name>`
+/// (`source_link_name`).
 ///
 /// # Errors
 /// A chosen package that has no lock row, or a version that does not parse: never a silent skip.

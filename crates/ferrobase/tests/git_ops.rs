@@ -331,10 +331,10 @@ async fn an_install_from_git_records_its_source_and_lock() {
     assert_eq!(git_texts.len(), 2, "{git_texts:?}");
     let entries = module_entries(&fixture);
     for text in &git_texts {
-        let end = format!("-git-{}", hex16(text));
+        let end = format!("_git_{}", hex16(text));
         assert_eq!(entries.iter().filter(|name| name.ends_with(&end)).count(), 1, "{text}: {entries:?}");
     }
-    assert_eq!(entries.iter().filter(|name| name.contains("-git-")).count(), 2, "{entries:?}");
+    assert_eq!(entries.iter().filter(|name| name.contains("_git_")).count(), 2, "{entries:?}");
     drop(conn);
 
     let mut list = common::ferrobase(&["package", "list", "--json"]);
@@ -490,7 +490,7 @@ async fn an_equal_version_with_a_new_sha_is_same_version() {
     let links = source_links(&fixture);
     let old_identity = lock_git(&fixture, "@acme/crm").remove(0);
     assert_eq!(links.len(), 1, "{links:?}");
-    assert!(links.values().all(|target| target.contains(&format!("-git-{}/", hex16(&old_identity)))), "{links:?}");
+    assert!(links.values().all(|target| target.contains(&format!("_git_{}/", hex16(&old_identity)))), "{links:?}");
 
     let dry = fixture.op(&["upgrade", "crm", "--dry-run"], &env);
     assert_eq!(dry.code, Some(0), "{}\n{}", dry.stdout, dry.stderr);
@@ -879,10 +879,10 @@ async fn the_refill_fetches_the_locked_sha_after_the_branch_moved() {
     }
     assert_eq!(entries.len(), 4, "{entries:?}");
     let modules = module_entries(&fixture);
-    assert!(modules.iter().any(|name| name.ends_with(&format!("-git-{}", hex16(&identities[0])))), "{modules:?}");
+    assert!(modules.iter().any(|name| name.ends_with(&format!("_git_{}", hex16(&identities[0])))), "{modules:?}");
     let links = source_links(&fixture);
     assert_eq!(links.len(), 1, "{links:?}");
-    assert!(links.values().all(|target| target.contains(&format!("-git-{}/", hex16(&identities[0])))), "{links:?}");
+    assert!(links.values().all(|target| target.contains(&format!("_git_{}/", hex16(&identities[0])))), "{links:?}");
     assert_eq!(hello(&fixture), "crm 1.0.0 debug-4.0.0+ms-2.1.0");
 }
 

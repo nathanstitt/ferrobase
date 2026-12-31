@@ -10,6 +10,10 @@ use super::{Edge, EdgeTarget, NpmName};
 /// The hex digits of the identity hash in the entry directory of a git row.
 const GIT_DIR_HEX: usize = 16;
 
+/// The part between the version and the hash of a git row. No npm version holds `_` (security NOTE 5: a registry
+/// pre-release `1.0.0-git-<hex>` is a valid version, so `-git-` could equal the name of a git row).
+const GIT_SEPARATOR: &str = "_git_";
+
 /// What tells the rows of one npm name apart.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum RowKey {
@@ -47,7 +51,7 @@ pub fn edge_id(key: &str, edge: &Edge) -> Option<RowId> {
 }
 
 /// The entry directory of a row below `modules/`: `<dir_part>@<version>` for a registry row, and
-/// `<dir_part>@<version>-git-<first 16 hex of sha512(identity text)>` for a git row, so that it equals no registry
+/// `<dir_part>@<version>_git_<first 16 hex of sha512(identity text)>` for a git row, so that it equals no registry
 /// directory and no directory of another git row.
 #[must_use]
 pub fn entry_dir_name(name: &NpmName, version: &str, git: Option<&GitIdentity>) -> String {
@@ -56,7 +60,7 @@ pub fn entry_dir_name(name: &NpmName, version: &str, git: Option<&GitIdentity>) 
         None => base,
         Some(git) => {
             let hex = data_encoding::HEXLOWER.encode(&Sha512::digest(git.text().as_bytes()));
-            format!("{base}-git-{}", &hex[..GIT_DIR_HEX])
+            format!("{base}{GIT_SEPARATOR}{}", &hex[..GIT_DIR_HEX])
         }
     }
 }
@@ -72,7 +76,7 @@ pub fn git_commit_text(sha: &str, path: Option<&str>) -> String {
 }
 
 /// The name of the link `sources/<package>/<name>` of an installed package: `<version>` for a package from npm, and
-/// `<version>-git-<first 16 hex of sha512(commit text)>` for a package from git ([`git_commit_text`]). Two commits of one
+/// `<version>_git_<first 16 hex of sha512(commit text)>` for a package from git ([`git_commit_text`]). Two commits of one
 /// version have two links, so the plan of a move to another commit of the same version never moves the live link. The
 /// commit text, not the identity, is hashed: the load of a package reads only its `_packages` row, and the identity needs
 /// the forge kinds of the settings (the case of owner and repo); the commit is unique to the package.
@@ -82,7 +86,7 @@ pub fn source_link_name(version: &str, git_commit: Option<&str>) -> String {
         None => version.to_owned(),
         Some(commit) => {
             let hex = data_encoding::HEXLOWER.encode(&Sha512::digest(commit.as_bytes()));
-            format!("{version}-git-{}", &hex[..GIT_DIR_HEX])
+            format!("{version}{GIT_SEPARATOR}{}", &hex[..GIT_DIR_HEX])
         }
     }
 }
@@ -94,11 +98,11 @@ pub fn identity_link_name(version: &str, git: Option<&GitIdentity>) -> String {
     source_link_name(version, commit.as_deref())
 }
 
-/// True for a name that [`source_link_name`] gives: a package version, or one with `-git-<16 lower-case hex>`.
+/// True for a name that [`source_link_name`] gives: a package version, or one with `_git_<16 lower-case hex>`.
 #[must_use]
 pub fn is_source_link_name(name: &str) -> bool {
     let is_version = |text: &str| crate::version::PackageVersion::parse(text).is_ok();
-    let git_form = name.rsplit_once("-git-").is_some_and(|(version, hex)| {
+    let git_form = name.rsplit_once(GIT_SEPARATOR).is_some_and(|(version, hex)| {
         hex.len() == GIT_DIR_HEX && hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) && is_version(version)
     });
     git_form || is_version(name)
