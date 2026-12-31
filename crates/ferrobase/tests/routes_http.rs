@@ -743,6 +743,11 @@ fn shared_calls(served: &Served) -> usize {
     served.built.pool.counts().shared_calls
 }
 
+/// The places of `stream` route calls that the pool gave so far: the pool logs each grant under the lock that takes it.
+fn stream_places(served: &Served) -> usize {
+    served.built.pool.requests_for_tests().iter().filter(|seen| *seen == "place:StreamRoute").count()
+}
+
 /// Task 11 (B): a `stream` body below the lowest rate after the grace ends with 408 `request_timeout`, and its call ends,
 /// so its place comes back: a later stream call gets it. The idle limit is far, so only the rate can end the body.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -756,7 +761,9 @@ async fn a_stream_body_below_the_rate_after_the_grace_ends_with_408_and_frees_it
     let mut socket = served.connect().await;
     let head = "POST /api/notes/stream-upload HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer t-alice\r\nTransfer-Encoding: chunked\r\n\r\n";
     socket.write_all(format!("{head}5\r\nhello\r\n").as_bytes()).await.unwrap();
-    until("the slow call has its place", || shared_calls(&served) == 1).await;
+    // The grant of the stream place itself, not `shared_calls == 1`: the first turn of the job runner holds a `Job` place
+    // while it claims, so that count can be the runner's while the slow call has no place yet.
+    until("the slow call has its place", || stream_places(&served) == 1).await;
     // The twin: while the slow body holds the one stream place, another stream call gets none.
     let busy = guard("a stream call", served.request(reqwest::Method::POST, "/ignore", Some("t-alice")).body("x").send()).await.unwrap();
     assert_eq!(json_of(busy).await.0, 503, "the slow body holds the stream place");
