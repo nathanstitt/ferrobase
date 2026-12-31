@@ -1,8 +1,11 @@
 //! The stored values of the operator (plan G16 PR 3): the static list of the keys that a write may store, the read of the
 //! rows of `_settings` at a start, and the fallback of a section that does not pass the checks of a start with them.
 //!
-//! A stored value must never stop a start: an operator may have no shell. A row that is not in use stays in the table;
-//! only the layer drops it. No line of the log holds a value.
+//! A stored value must never stop a start: an operator may have no shell. There is one exception (C1). The env or
+//! `.env` sets a secret of a section, the deployment makes an endpoint necessary, and only a stored value gives it: the
+//! stored endpoint is not in use, and the start stops, as the secret must not go to a host that a role chose.
+//!
+//! A row that is not in use stays in the table; only the layer drops it. No line of the log holds a value.
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
