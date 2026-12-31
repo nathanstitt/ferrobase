@@ -101,7 +101,7 @@ The client gets a new access token with `POST /api/auth/refresh`. One refresh ru
 - **Backoff.** When both requests fail because of the network, the next request waits 5 s, then 15 s, 45 s, and 60 s for each later failure, each ±20 %. A call in that time sends nothing and rejects with a `TypeError`, as `fetch` does. A successful refresh or a sign-in resets the wait.
 - **`refresh_superseded`.** The server got a token that is behind a newer one. The session lives. With a stored token, the client reads `storage` again and sends a newer token one time. Else the call rejects with a `TypeError`, the state stays `signedIn`, and a later call sends the newer token or cookie.
 - **The grace time.** The server setting `auth.refreshGraceSeconds` (default 60) must be at least 2 × the timeout + 10 s. With a lower value, a slow network can sign the user out.
-- **Lost answers.** 7 lost answers in a row recover. The 9th use of one refresh token ends the session. A request that does not reach the server does not count.
+- **Lost answers.** The server permits only some uses of one refresh token. How many lost answers in a row recover depends on the channel and on the time between the requests. A body token (native) recovers from 3 to 7. A cookie (web) recovers from 3 to 23. The low number is for requests that are one grace time or more apart. The high number needs each new pair to get all its repeats inside its grace time. One more use ends the session. A request that does not reach the server does not count.
 - **A sign-out** ends the session with any refresh token of it, also an old one.
 - **A late close of a socket.** A close of an old socket, or of an old session, never signs out the current session. The connection connects again with the current session.
 
