@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 const CRM: &str = "1111111111111111111111111111111111111111";
 const NEEDS_BUILD: &str = "2222222222222222222222222222222222222222";
 const LIB: &str = "3333333333333333333333333333333333333333";
+const MONO: &str = "4444444444444444444444444444444444444444";
 
 /// The files of `@acme/crm@1.0.0` of the npm scene, with `package_json` in place of its `package.json`.
 fn crm_files(package_json: Option<String>) -> Vec<(String, Vec<u8>)> {
@@ -34,6 +35,15 @@ fn crm_files(package_json: Option<String>) -> Vec<(String, Vec<u8>)> {
             }
         }
     }
+    files
+}
+
+/// The files of the commit `MONO`: the package in `packages/crm` (on `debug@^4` only), and a file at the root.
+fn mono_files() -> Vec<(String, Vec<u8>)> {
+    let package_json = r#"{"name":"@acme/crm","version":"1.0.0","dependencies":{"debug":"^4"}}"#.to_owned();
+    let mut files: Vec<(String, Vec<u8>)> =
+        crm_files(Some(package_json)).into_iter().map(|(path, bytes)| (format!("packages/crm/{path}"), bytes)).collect();
+    files.push(file("README.md", "a monorepo\n"));
     files
 }
 
@@ -60,12 +70,17 @@ fn repos() -> Vec<FakeRepo> {
     vec![
         FakeRepo {
             parts: vec!["acme".to_owned(), "crm".to_owned()],
-            refs: vec![("refs/heads/main".to_owned(), CRM.to_owned()), ("refs/heads/needs-build".to_owned(), NEEDS_BUILD.to_owned())],
+            refs: vec![
+                ("refs/heads/main".to_owned(), CRM.to_owned()),
+                ("refs/heads/needs-build".to_owned(), NEEDS_BUILD.to_owned()),
+                ("refs/heads/mono".to_owned(), MONO.to_owned()),
+            ],
             peeled: Vec::new(),
             head: Some("refs/heads/main".to_owned()),
             commits: vec![
                 FakeCommit { sha: CRM.to_owned(), files: crm_files(None), comment: FakeComment::Sha },
                 FakeCommit { sha: NEEDS_BUILD.to_owned(), files: crm_files(None), comment: FakeComment::Sha },
+                FakeCommit { sha: MONO.to_owned(), files: mono_files(), comment: FakeComment::Sha },
             ],
         },
         FakeRepo {
@@ -98,11 +113,6 @@ fn started() -> Fixture {
 
 fn crm_spec(forge: &FakeForge, committish: &str) -> String {
     format!("git+http://{}/acme/crm#{committish}", forge.host_item())
-}
-
-/// The refusal code of a run, with its exit code 1.
-fn refused(run: &Run) -> String {
-    run.refused()
 }
 
 /// `(name, version, git != '')` of each lock row.
@@ -224,7 +234,7 @@ async fn the_top_level_owner_repo_is_a_path() {
     let fixture = started();
     let before = fixture.database_digest();
     let run = fixture.op(&["install", "acme/crm"], &env_of(&registry, &forge));
-    assert_eq!(refused(&run), "package_source_gone", "{}", run.stdout);
+    assert_eq!(run.refused(), "package_source_gone", "{}", run.stdout);
     assert!(run.stdout.contains("acme/crm"), "{}", run.stdout);
     assert_eq!(forge.requests(), Vec::new(), "no request on the forge");
     assert_eq!(fixture.database_digest(), before);
@@ -238,7 +248,7 @@ async fn the_cli_refuses_ssh_forms() {
     let before = fixture.database_digest();
     for spec in ["git@h:a/b", "git+ssh://h/a/b", "ssh://h/a/b"] {
         let run = fixture.op(&["install", spec], &env_of(&registry, &forge));
-        assert_eq!(refused(&run), "git_spec_unsupported", "{spec}: {}", run.stdout);
+        assert_eq!(run.refused(), "git_spec_unsupported", "{spec}: {}", run.stdout);
     }
     assert_eq!(forge.requests(), Vec::new(), "no request on the forge");
     assert_eq!(fixture.database_digest(), before);
@@ -254,10 +264,49 @@ async fn a_second_install_of_one_package_is_refused() {
     let before = fixture.database_digest();
     for spec in [crm_spec(&forge, "main"), "@acme/crm".to_owned()] {
         let run = fixture.op(&["install", &spec], &env);
-        assert_eq!(refused(&run), "package_installed", "{spec}: {}", run.stdout);
+        assert_eq!(run.refused(), "package_installed", "{spec}: {}", run.stdout);
         assert!(run.stdout.contains("upgrade or downgrade it"), "{spec}: {}", run.stdout);
     }
+    // Until upgrades of git packages exist (Task 11), an upgrade or a downgrade of one is refused, never a silent no-op.
+    for args in [["upgrade", "crm"], ["downgrade", "crm@1.0.0"]] {
+        let run = fixture.op(&args, &env);
+        assert_eq!(run.refused(), "package_source_later", "{args:?}: {}", run.stdout);
+    }
     assert_eq!(fixture.database_digest(), before);
+}
+
+/// The source JSON of a package of a subdirectory: `ref` is the selector alone, and `path` holds the subdirectory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_path_install_stores_the_ref_and_the_path_apart() {
+    let (registry, forge) = (registry().await, forge().await);
+    let fixture = started();
+    fixture.op(&["install", &crm_spec(&forge, "mono::path:packages/crm")], &env_of(&registry, &forge)).done();
+    let conn = database(fixture.data());
+    let integrity = strings(&conn, "SELECT integrity FROM _package_lock WHERE package = 'crm'", [])[0][0].clone();
+    let source = strings(&conn, "SELECT source FROM _packages WHERE name = 'crm'", [])[0][0].clone();
+    let expected = json!({
+        "git": format!("git+http://{}/acme/crm", forge.host_item()),
+        "ref": "mono",
+        "path": "packages/crm",
+        "sha": MONO,
+        "integrity": integrity,
+    });
+    assert_eq!(serde_json::from_str::<Value>(&source).unwrap(), expected);
+}
+
+/// `ferrobase dev` runs no package operation: a git install is `operations_need_serve` too (no forge is read).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dev_runs_no_git_operation() {
+    let forge = forge().await;
+    let (dir, app, data) = crate::dev_server::dev_copy();
+    let server = crate::dev_server::start_dev(&app, &data, &[]);
+    let spec = crm_spec(&forge, "main");
+    let mut command = common::ferrobase(&["package", "install", &spec, "--json"]);
+    command.arg("--data").arg(&data);
+    assert_eq!(Run::of(&mut command).refused(), "operations_need_serve");
+    assert_eq!(forge.requests(), Vec::new(), "no request on the forge");
+    drop(server);
+    drop(dir);
 }
 
 /// A package whose `main` names a file that the tree lacks needs a build: `git_build_needed`, nothing written.
@@ -267,7 +316,7 @@ async fn a_build_needed_package_is_refused() {
     let fixture = started();
     let before = fixture.database_digest();
     let run = fixture.op(&["install", &crm_spec(&forge, "needs-build")], &env_of(&registry, &forge));
-    assert_eq!(refused(&run), "git_build_needed", "{}", run.stdout);
+    assert_eq!(run.refused(), "git_build_needed", "{}", run.stdout);
     assert_eq!(fixture.database_digest(), before);
     assert!(lock_set(&fixture).is_empty());
 }
@@ -282,7 +331,7 @@ async fn a_hostile_archive_leaves_nothing() {
     let files = [file("package.json", r#"{"name":"@acme/crm","version":"1.0.0"}"#), file("../../escape.txt", "x")];
     forge.replace_archive(CRM, archive("crm-main", CRM, &files));
     let run = fixture.op(&["install", &crm_spec(&forge, "main")], &env_of(&registry, &forge));
-    assert_eq!(refused(&run), "tarball_entry", "{}", run.stdout);
+    assert_eq!(run.refused(), "tarball_entry", "{}", run.stdout);
     assert_eq!(fixture.database_digest(), before);
     let packages = fixture.data().join("packages");
     assert!(!fixture.data().join("escape.txt").exists() && !packages.join("escape.txt").exists(), "no file outside the store");

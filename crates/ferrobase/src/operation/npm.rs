@@ -13,7 +13,7 @@ use ferrobase_packages::{
     manifest::CompiledManifest,
     npm::{
         DepsInput, DepsRoot, Integrity, Modules, NpmName, NpmRange, NpmVersion, Platform, Request, Resolved, RowIntegrity, Store,
-        git::{GitSpec, GitTree, SubPath, Trust, git_trust},
+        git::{Committish, GitSpec, GitTree, SubPath, Trust, git_trust},
         resolve_deps, row_id,
     },
     plan::PlanRefusal,
@@ -51,7 +51,8 @@ pub(crate) fn is_operator_npm(row: &PackageRow) -> bool {
 pub(crate) struct GitSource {
     /// The spec with no committish.
     pub spec: String,
-    /// The committish that the install asked (`ref`), or `None` for the default branch.
+    /// The selector that the install asked (`ref`: a branch, a tag, a commit or `semver:<range>`, with no `path:`), or
+    /// `None` for the default branch.
     pub committish: Option<String>,
     /// The subdirectory of `path:`, or `None` for the root of the repo.
     pub path: Option<String>,
@@ -71,9 +72,11 @@ pub(crate) fn git_of(row: &PackageRow) -> Option<GitSource> {
 /// The source JSON of a package from git (section 8): the spec with no committish, the asked committish, the subdirectory,
 /// the commit and the tree value. It holds no `resolved` text and no token.
 pub(crate) fn git_source_json(tree: &GitTree) -> Value {
+    // `ref` is the selector alone (branch, tag, commit or `semver:<range>`); the subdirectory is `path`.
+    let selector = Committish { selector: tree.spec.committish.selector.clone(), path: None };
     json!({
         "git": tree.spec.without_committish(),
-        "ref": tree.spec.committish.text(),
+        "ref": selector.text(),
         "path": tree.spec.committish.path.as_ref().map(SubPath::as_text),
         "sha": tree.identity.sha(),
         "integrity": tree.integrity.to_text(),
