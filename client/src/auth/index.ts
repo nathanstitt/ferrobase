@@ -288,7 +288,7 @@ export interface Auth extends AccountHelpers, MfaHelpers, ProviderHelpers {
     /**
      * True while a sign-in on web waits for the refresh lock (G175): the sign-in aborted the refresh or sign-out of each
      * tab, and waits until the lock is free, or until it takes the lock after {@link SIGN_IN_STEAL_MS}. It stays false
-     * when the lock is free at once. Show it on the sign-in button. Always false in React Native and in Node.
+     * when the lock is free at the sign-in. Show it on the sign-in button. Always false in React Native and in Node.
      */
     readonly signInWaiting: boolean
     /** Calls `listener` one time for each change of the fields above. The result ends the listening. */

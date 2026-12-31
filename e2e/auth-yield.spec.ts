@@ -219,6 +219,33 @@ async function heldRefresh(context: BrowserContext, proxied: HoldProxy): Promise
     return { a, b, held }
 }
 
+/**
+ * Makes each page of `context` record in `window.sawWaiting` whether it ever showed `sign-in-waiting`. Each node is
+ * checked when the page adds it, so a text that shows for one task only is seen too.
+ */
+async function watchWaiting(context: BrowserContext): Promise<void> {
+    await context.addInitScript(() => {
+        const own = window as unknown as { sawWaiting: boolean }
+        own.sawWaiting = false
+        const isWaiting = (node: Node) =>
+            node instanceof Element && (node.matches('[data-testid="sign-in-waiting"]') || node.querySelector('[data-testid="sign-in-waiting"]') !== null)
+        new MutationObserver((records) => {
+            if (records.some((record) => Array.from(record.addedNodes).some(isWaiting))) own.sawWaiting = true
+        }).observe(document, { childList: true, subtree: true })
+    })
+}
+
+const sawWaiting = (page: Page) => page.evaluate(() => (window as unknown as { sawWaiting: boolean }).sawWaiting)
+
+test('a sign-in with a free lock never shows that it waits', async ({ browser }) => {
+    const context = await contexts.newContext(browser)
+    await watchWaiting(context)
+    const page = await context.newPage()
+    await signIn(page, 'alice')
+    await expect(page.getByTestId('notes-count')).toBeVisible()
+    expect(await sawWaiting(page)).toBe(false)
+})
+
 test('a holder in a closed tab does not hold the sign-in back', async ({ browser }) => {
     const proxied = await start()
     const { a, b } = await heldRefresh(await contexts.newContext(browser), proxied)
@@ -274,10 +301,14 @@ async function rawHolder(context: BrowserContext, proxied: HoldProxy, hold: 'hol
 
 test('a holder that does not give way loses the lock after 2 s, and the page shows that the sign-in waits', async ({ browser }) => {
     const proxied = await start()
-    const { b } = await rawHolder(await contexts.newContext(browser), proxied, 'holdNext')
+    const context = await contexts.newContext(browser)
+    await watchWaiting(context)
+    const { b } = await rawHolder(context, proxied, 'holdNext')
     await submitSignInForm(b, 'alice')
     await expect(b.getByTestId('sign-in-waiting')).toBeVisible()
     await expect(b.getByTestId('notes-count')).toBeVisible()
+    // The positive control of `watchWaiting`.
+    expect(await sawWaiting(b)).toBe(true)
 })
 
 // Limit A: a holder that does not give way cannot abort. The late answer of its R3 sets the cookie of the session before

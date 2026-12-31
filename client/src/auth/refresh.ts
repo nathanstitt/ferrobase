@@ -63,45 +63,35 @@ export interface CookieLock {
 /** The longest time that a sign-in on web waits for REFRESH_LOCK before it takes the lock from its holder (G175). */
 export const SIGN_IN_STEAL_MS = 2_000
 
-/**
- * The time now in ms on the clock that each page of the browser shares (`performance.timeOrigin + performance.now()`),
- * or undefined on a platform with no such clock.
- */
-function sharedNow(): number | undefined {
-    const clock = (globalThis as { performance?: { timeOrigin?: unknown; now?: unknown } }).performance
-    if (clock === undefined || typeof clock.timeOrigin !== 'number' || typeof clock.now !== 'function') return undefined
-    return clock.timeOrigin + (clock.now as () => number).call(clock)
-}
-
-/**
- * The post time of a yield message: a number, `undefined` for a message with no time (from a platform with no shared
- * clock), or null when `data` is not a yield.
- */
-function yieldTime(data: unknown): number | undefined | null {
+/** The post time of a yield message, or null when `data` is not a yield with a time. */
+function yieldTime(data: unknown): number | null {
     if (typeof data !== 'object' || data === null || (data as { t?: unknown }).t !== 'yield') return null
     const at = (data as { at?: unknown }).at
-    if (at === undefined || typeof at === 'number') return at
-    return null
+    return typeof at === 'number' ? at : null
 }
 
 /**
  * The cookie lock of one `Auth`. On web it opens one BroadcastChannel of {@link YIELD_CHANNEL} for the life of the page
  * (as the `storage` listener: `Auth` has no dispose), when the platform has `BroadcastChannel`. `onWaiting` gets true
- * when a sign-in of this Auth did not get the lock in the turn of its request, and false when no sign-in of it waits
- * any more.
+ * when a sign-in of this Auth found the lock held, and false when no sign-in of it waits any more.
  */
 export function cookieLock(options: { onWaiting: (waiting: boolean) => void }): CookieLock {
-    // The controllers of the yielding requests in flight of this Auth, each with the time at which it started (see
-    // `sharedNow`). Each request removes its own at its end.
-    const yielders = new Map<AbortController, number | undefined>()
+    // The controllers of the yielding requests in flight of this Auth, each with the time at which it started. Each
+    // request removes its own at its end.
+    //
+    // The times are of the wall clock (`Date.now()`), which all tabs read the same at one moment. The clock of
+    // `performance` is not one clock across tabs: it can stop while the machine sleeps, so a page made before a sleep
+    // reads an earlier time than a page made after it. A step of the wall clock between the start of a request and the
+    // post of a yield can misorder the two: the request then does not abort, and only the steal stops it.
+    const yielders = new Map<AbortController, number>()
     // Aborts each yielding request that started at or before `at`; with no `at`, each one. A yield that comes late does
     // not abort a request that started after its post: that request came after the sign-in.
-    const giveWayUpTo = (at: number | undefined) => {
+    const giveWayUpTo = (at?: number) => {
         for (const [controller, started] of [...yielders]) {
-            if (at === undefined || started === undefined || started <= at) controller.abort()
+            if (at === undefined || started <= at) controller.abort()
         }
     }
-    const giveWay = () => giveWayUpTo(undefined)
+    const giveWay = () => giveWayUpTo()
     // The sign-ins of this Auth that wait for the lock.
     let waiting = 0
     const changeWaiting = (step: 1 | -1) => {
@@ -123,7 +113,7 @@ export function cookieLock(options: { onWaiting: (waiting: boolean) => void }): 
         async yielding(work, gaveWay) {
             const controller = new AbortController()
             if (!onWeb()) return work(controller.signal)
-            yielders.set(controller, sharedNow())
+            yielders.set(controller, Date.now())
             // `work` runs, and has not ended: a failure of the lock request then means that a sign-in took the lock.
             let running = false
             try {
@@ -157,27 +147,22 @@ export function cookieLock(options: { onWaiting: (waiting: boolean) => void }): 
         async signIn(work) {
             if (!onWeb()) return work()
             giveWay()
-            const at = sharedNow()
-            channel?.postMessage(at === undefined ? { t: 'yield' } : { t: 'yield', at })
+            channel?.postMessage({ t: 'yield', at: Date.now() })
             const locks = locksOf()
             if (locks === undefined) return work()
             return new Promise((resolve, reject) => {
-                // Two lock requests can run `work`: the one in the queue and, after SIGN_IN_STEAL_MS, the steal. The
-                // first one that is granted runs it, one time; the other one then ends at its grant and sends nothing.
+                // Up to three lock requests can run `work`: the first one, granted only when the lock is free; the one in
+                // the queue; and, after SIGN_IN_STEAL_MS, the steal. The first one that is granted runs it, one time; the
+                // others then end at their grant and send nothing.
                 let started = false
                 let timer: ReturnType<typeof setTimeout> | undefined
-                // The sign-in counts as waiting only when the grant did not come in the turn of the request: a free lock
-                // shows no wait.
+                // The sign-in counts as waiting only when the lock was held at its first request: a free lock shows no
+                // wait. A timer cannot tell this: Chromium runs a 0 ms timer before the grant of a free lock.
                 let counted = false
-                const waits = setTimeout(() => {
-                    counted = true
-                    changeWaiting(1)
-                }, 0)
                 const start = () => {
                     if (started) return false
                     started = true
                     clearTimeout(timer)
-                    clearTimeout(waits)
                     if (counted) changeWaiting(-1)
                     return true
                 }
@@ -193,14 +178,22 @@ export function cookieLock(options: { onWaiting: (waiting: boolean) => void }): 
                 const failed = (error: unknown) => {
                     if (start()) reject(error)
                 }
-                // The request in the queue gets no `signal` (see `yielding`): after a steal it stays in the queue, and
-                // ends at its grant.
-                locks.request(REFRESH_LOCK, run).catch(failed)
-                // A holder that did not give way in time is frozen, or has no channel: the sign-in takes its lock. The
-                // browser can still keep the cookie of a late answer of the holder (limit A in the README).
-                timer = setTimeout(() => {
-                    if (!started) locks.request(REFRESH_LOCK, { steal: true }, run).catch(failed)
-                }, SIGN_IN_STEAL_MS)
+                const queue = () => {
+                    counted = true
+                    changeWaiting(1)
+                    // The request in the queue gets no `signal` (see `yielding`): after a steal it stays in the queue,
+                    // and ends at its grant.
+                    locks.request(REFRESH_LOCK, run).catch(failed)
+                    // A holder that did not give way in time is frozen, or has no channel: the sign-in takes its lock.
+                    // The browser can still keep the cookie of a late answer of the holder (limit A in the README).
+                    timer = setTimeout(() => {
+                        if (!started) locks.request(REFRESH_LOCK, { steal: true }, run).catch(failed)
+                    }, SIGN_IN_STEAL_MS)
+                }
+                // The callback gets null when the lock is held: the sign-in then waits in the queue.
+                locks
+                    .request(REFRESH_LOCK, { ifAvailable: true }, (lock) => (lock === null ? queue() : run()))
+                    .catch(failed)
             })
         },
     }

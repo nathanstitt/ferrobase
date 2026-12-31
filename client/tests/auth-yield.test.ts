@@ -149,6 +149,7 @@ describe('web: a sign-in gives way to no held request (G175)', () => {
 
     afterEach(() => {
         vi.unstubAllGlobals()
+        vi.restoreAllMocks()
     })
 
     it('same tab: a sign-in aborts the held sign-out-all, and its request goes after the abort', async () => {
@@ -242,7 +243,10 @@ describe('web: a sign-in gives way to no held request (G175)', () => {
         // The probe is made after B: Node gives it the message after B.
         const seenByB = nextYield()
         const entering = c.auth.signIn('a', 'pw')
-        // The yield is posted; it comes to B in a later task. The sign-out starts before that.
+        // The yield is posted; it comes to B in a later task. The sign-out starts before that, 1 ms after the post: in
+        // the same ms, the yield aborts it (the fail-safe of equal times).
+        const now = Date.now.bind(Date)
+        vi.spyOn(Date, 'now').mockImplementation(() => now() + 1)
         const left = await b.auth.signOut()
         await seenByB
         release.resolve()
@@ -508,7 +512,17 @@ describe('web: the steal and the wait state (G175)', () => {
     it('signInWaiting stays false when the lock is free', async () => {
         const { auth } = tab({ [SIGN_IN]: () => json(answer('A', 's1')) }, memoryStorage())
         const seen = waitingValues(auth)
-        await auth.signIn('a', 'pw')
+        // Node grants a free lock in the call of the request; Chromium grants it in a later task, after a timer that is
+        // due (200 of 200 in the review). Each grant here comes in a later task, as in Chromium.
+        const locks = navigator.locks
+        const request = locks.request.bind(locks) as (...args: unknown[]) => Promise<unknown>
+        vi.spyOn(locks, 'request').mockImplementation(((...args: unknown[]) =>
+            new Promise((granted) => setImmediate(granted)).then(() => request(...args))) as typeof locks.request)
+        const entering = auth.signIn('a', 'pw')
+        // A due timer fires before the grant: the wait state must not come from a timer.
+        vi.advanceTimersByTime(1)
+        await entering
+        vi.mocked(locks.request).mockRestore()
         await vi.advanceTimersByTimeAsync(SIGN_IN_STEAL_MS)
         expect(auth.state).toBe('signedIn')
         expect(seen).toEqual([])
