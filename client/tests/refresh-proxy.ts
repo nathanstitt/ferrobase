@@ -34,6 +34,18 @@ export interface RefreshProxy {
     fetch: typeof fetch
     /** Each R3, in the order of the sends. */
     r3: R3[]
+    /**
+     * Resolves when the client sent its R3 number `count` (from 1). A test waits for this before it reads `r3` or moves
+     * the clock: the client sends after work that the clock does not drive, and it starts its timeout at the send.
+     */
+    sent(count: number): Promise<void>
+    /** Resolves when the client has the answer of its R3 number `count`, or knows that it gets none. */
+    settled(count: number): Promise<void>
+    /**
+     * Fails each request that the proxy still holds. A test that failed leaves none: with the fake timers gone, nothing
+     * would abort it, and it would keep the Web Lock of the refresh from the tests after it.
+     */
+    end(): void
     /** The most R3 that the client waited for at one time. */
     maxInFlight(): number
     /** The cookie of the jar (`name=value`), or null. */
@@ -49,11 +61,13 @@ export interface RefreshProxy {
     holdNext(path: string): Held
 }
 
+/** Rejects as `fetch` does at the abort of `signal`. React Native's signal has no `reason` to give. */
 function aborted(signal: AbortSignal | null | undefined): Promise<never> {
     return new Promise((_resolve, reject) => {
         if (!signal) return
-        if (signal.aborted) reject(signal.reason)
-        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        const abort = () => reject(new DOMException('This operation was aborted', 'AbortError'))
+        if (signal.aborted) abort()
+        signal.addEventListener('abort', abort, { once: true })
     })
 }
 
@@ -66,6 +80,26 @@ export function refreshProxy(options: { browser?: string } = {}): RefreshProxy {
     const r3: R3[] = []
     const plans = new Map<string, Plan[]>()
     const plan = (path: string, next: Plan) => plans.set(path, [...(plans.get(path) ?? []), next])
+    let end = () => {}
+    const ended = new Promise<never>((_resolve, reject) => {
+        end = () => reject(lost())
+    })
+    ended.catch(() => undefined)
+    // Each wait for an R3 event: run again at each change of `r3`.
+    const waiters = new Set<() => void>()
+    const changed = () => {
+        for (const waiter of [...waiters]) waiter()
+    }
+    const when = (done: () => boolean) =>
+        new Promise<void>((resolve) => {
+            const check = () => {
+                if (!done()) return
+                waiters.delete(check)
+                resolve()
+            }
+            waiters.add(check)
+            check()
+        })
 
     const forward = async (input: string | URL | Request, init: RequestInit | undefined): Promise<Response> => {
         const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
@@ -91,12 +125,12 @@ export function refreshProxy(options: { browser?: string } = {}): RefreshProxy {
         if (next.kind === 'delay') {
             const response = await send(false)
             next.arrived()
-            await Promise.race([next.released, aborted(signal)])
+            await Promise.race([next.released, aborted(signal), ended])
             return receive(response)
         }
         next.sent(() => send(false))
         next.arrived()
-        await Promise.race([next.released, aborted(signal)])
+        await Promise.race([next.released, aborted(signal), ended])
         return receive(await send(true))
     }
 
@@ -108,6 +142,7 @@ export function refreshProxy(options: { browser?: string } = {}): RefreshProxy {
         r3.push(entry)
         inFlight += 1
         most = Math.max(most, inFlight)
+        changed()
         try {
             const response = await forward(input, init)
             entry.status = response.status
@@ -117,6 +152,7 @@ export function refreshProxy(options: { browser?: string } = {}): RefreshProxy {
             throw error
         } finally {
             inFlight -= 1
+            changed()
         }
     }
 
@@ -148,6 +184,9 @@ export function refreshProxy(options: { browser?: string } = {}): RefreshProxy {
     return {
         fetch: proxied as typeof fetch,
         r3,
+        sent: (count) => when(() => r3.length >= count),
+        settled: (count) => when(() => (r3[count - 1]?.status ?? null) !== null),
+        end: () => end(),
         maxInFlight: () => most,
         cookie: () => jar,
         setCookie: (cookie) => {

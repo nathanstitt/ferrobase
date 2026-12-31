@@ -86,14 +86,23 @@ describe('refresh', () => {
 // Taken before any test fakes the timers: the requests that a test makes itself, as another process would.
 const realFetch = globalThis.fetch
 
-// G114. The client's clock is faked, and each step moves it with the server's clock. A test moves them only while no
-// request waits at the server: the proxy holds the answers itself.
+// G114. The client's clock is faked, and each step moves it with the server's clock. The requests are real, so a step
+// drives none of them: a test waits for the proxy's event (`held`, `sent`, `settled`) before it moves the clock under a
+// request, and before it reads what became of one.
 describe('a refresh that loses an answer (G114)', () => {
     beforeEach(() => {
         vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
     })
 
+    const proxies: RefreshProxy[] = []
+    function newProxy(options?: Parameters<typeof refreshProxy>[0]): RefreshProxy {
+        const proxy = refreshProxy(options)
+        proxies.push(proxy)
+        return proxy
+    }
+
     afterEach(() => {
+        for (const proxy of proxies.splice(0)) proxy.end()
         vi.useRealTimers()
         vi.restoreAllMocks()
         vi.unstubAllGlobals()
@@ -112,7 +121,7 @@ describe('a refresh that loses an answer (G114)', () => {
     }
 
     /** A signed-in client whose access token is no longer valid for the margin, so the next call refreshes. */
-    async function client(options: Partial<CreateAuthOptions> = {}, proxy = refreshProxy()): Promise<Client> {
+    async function client(options: Partial<CreateAuthOptions> = {}, proxy = newProxy()): Promise<Client> {
         const storage = memoryStorage()
         const plainStorage = memoryStorage()
         const auth = createAuth({ url: server.url, storage, plainStorage, fetch: proxy.fetch, ...options })
@@ -213,6 +222,7 @@ describe('a refresh that loses an answer (G114)', () => {
         const call = auth.accessToken()
         await first.held
         await step(25_000)
+        await proxy.sent(2)
         expect(proxy.r3).toHaveLength(2)
         expect(proxy.r3[1]!.at - proxy.r3[0]!.at).toBe(25_000)
         expect(await call).toEqual(expect.any(String))
@@ -276,7 +286,7 @@ describe('a refresh that loses an answer (G114)', () => {
     // cookie of the new sign-in. The requests that change the cookie wait for that R3.
     it('web: a sign-out and a sign-in wait for the R3 of another tab, and the jar keeps the new cookie', async () => {
         vi.stubGlobal('document', {})
-        const proxy = refreshProxy({ browser: server.url })
+        const proxy = newProxy({ browser: server.url })
         const { auth: oldTab, plainStorage } = await client({}, proxy)
         const tab = createAuth({ url: server.url, storage: memoryStorage(), plainStorage, fetch: proxy.fetch })
         await tab.start()
@@ -334,6 +344,7 @@ describe('a refresh that loses an answer (G114)', () => {
         const call = auth.accessToken()
         await first.held
         await step(25_000)
+        await proxy.sent(2)
         expect(proxy.r3).toHaveLength(2)
         await second.held
         await step(20_000)
@@ -378,7 +389,7 @@ describe('a refresh that loses an answer (G114)', () => {
     })
 
     it('web: does not send again after refresh_superseded, and the next call sends the newer cookie', async () => {
-        const proxy = refreshProxy({ browser: server.url })
+        const proxy = newProxy({ browser: server.url })
         const { auth } = await client({}, proxy)
         const sent = proxy.cookie()!
         const request = proxy.holdNext(REFRESH)
@@ -400,12 +411,15 @@ describe('a refresh that loses an answer (G114)', () => {
         [10_000, 10_000],
     ])('aborts R3 and sends it one time more, one at a time (requestTimeoutMs %s)', async (requestTimeoutMs, limit) => {
         const { auth, proxy } = await client({ requestTimeoutMs })
-        proxy.delayNext(REFRESH)
+        const first = proxy.delayNext(REFRESH)
         const second = proxy.delayNext(REFRESH)
         const call = outcomeOf(auth.accessToken())
+        await first.held
         await step(limit - 1)
-        expect(proxy.r3).toHaveLength(1)
+        expect(proxy.r3.map((each) => each.status)).toEqual([null])
         await step(1)
+        await proxy.settled(1)
+        await proxy.sent(2)
         expect(proxy.r3.map((each) => each.status)).toEqual(['lost', null])
         await second.held
         await step(limit)
@@ -420,6 +434,7 @@ describe('a refresh that loses an answer (G114)', () => {
         const result = await auth.signOut()
         await first.held
         await step(25_000)
+        await proxy.settled(1)
         expect(proxy.r3.map((each) => each.status)).toEqual(['lost'])
         await result.server
     })
@@ -492,7 +507,7 @@ describe('a refresh that loses an answer (G114)', () => {
     })
 
     it('web: a hung R3 of a session that another tab replaced does not clear the new cookie', async () => {
-        const proxy = refreshProxy({ browser: server.url })
+        const proxy = newProxy({ browser: server.url })
         const { auth: oldTab, plainStorage } = await client({}, proxy)
         const tab = createAuth({ url: server.url, storage: memoryStorage(), plainStorage, fetch: proxy.fetch })
         await tab.start()
@@ -512,7 +527,7 @@ describe('a refresh that loses an answer (G114)', () => {
     })
 
     it('web: two tabs that need a token at once send one R3 at a time', async () => {
-        const proxy = refreshProxy({ browser: server.url })
+        const proxy = newProxy({ browser: server.url })
         const { auth: first, plainStorage } = await client({}, proxy)
         const second = createAuth({ url: server.url, storage: memoryStorage(), plainStorage, fetch: proxy.fetch })
         await second.start()
