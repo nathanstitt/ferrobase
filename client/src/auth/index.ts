@@ -398,9 +398,6 @@ const isSuperseded = (error: unknown) => error instanceof FerrobaseError && erro
 // A `TypeError`, as `fetch` gives for the network: the callers keep the session and try again later.
 const supersededFailure = () => new TypeError('The refresh token that was sent is behind a newer one: a later call sends the newer one')
 
-/** The part of a refresh token that names its session: `fb_rt_<session>.<generation>.<secret>`. */
-const sessionPartOf = (refreshToken: string) => refreshToken.split('.', 1)[0]
-
 /** The value of the sign-out mark after an account delete (G147). A user id has no `:`, so it is no user's. */
 const DELETED_MARK = ':deleted'
 
@@ -1020,20 +1017,15 @@ export function createAuth(options: CreateAuthOptions): Auth {
     }
 
     // An access token for R4 or R5 of a sign-out, from R3 with `token` (or the cookie). Not kept: the sign-out drops the
-    // session. After `refresh_superseded`, R3 goes one time more: with the newer stored token, or with the cookie that the
-    // browser has then.
+    // session. After `refresh_superseded` with the cookie, R3 goes one time more, with the cookie that the browser has then.
+    // A stored token is not read again: the store can have the token of a later sign-in by then.
     async function bearerForSignOut(token: string | null, user: string | null, foundOther: () => void, signal: AbortSignal): Promise<SessionAnswer> {
         let answer: unknown
         try {
             answer = await refreshRoute(token, signal)
         } catch (error) {
-            if (!isSuperseded(error)) throw error
-            // A store that fails gives no newer token.
-            const newer = token === null ? null : await storage.get(keys.refresh).catch(() => null)
-            // Only a token of the same session: a sign-in that came since can have stored the token of a new one, which
-            // this sign-out must not end.
-            if (token !== null && (newer === null || newer === token || sessionPartOf(newer) !== sessionPartOf(token))) throw error
-            answer = await refreshRoute(newer, signal)
+            if (!isSuperseded(error) || token !== null) throw error
+            answer = await refreshRoute(null, signal)
         }
         const session = sessionAnswerOf(answer)
         if (isAnotherUser(session, user)) {
@@ -1085,14 +1077,14 @@ export function createAuth(options: CreateAuthOptions): Auth {
         } catch (error) {
             const changed = error instanceof FerrobaseError && error.code === 'user_changed'
             if (live !== undefined && (everywhere || !changed)) return send(refreshToken, live, 'omit')
-            // No newer token and no live bearer: R4 ends a session with a refresh token of any generation of it. With the
+            // A superseded stored token and no live bearer: R4 ends a session with a refresh token of any generation of it. With the
             // cookie there is no R4, as its user is not known.
             if (!isSuperseded(error) || refreshToken === null) throw error
             const ended = await route({ method: 'POST', path: '/sign-out', body: { refreshToken }, credentials: 'omit' }, signal)
             if (everywhere) {
                 throw new FerrobaseError(
                     'refresh_superseded',
-                    'This session ended on the server; the other sessions of the user did not end: R5 needs a live access token'
+                    'This session ended on the server; the other sessions of the user did not end, and no API token was revoked: R5 needs a live access token'
                 )
             }
             return ended

@@ -563,27 +563,10 @@ describe('a refresh that loses an answer (G114)', () => {
 
     it('signOutAll with a superseded stored token ends this session and reports refresh_superseded', async () => {
         const { auth, newer } = await supersededClient()
-        const outcome = await (await auth.signOutAll()).server
+        const outcome = await (await auth.signOutAll({ apiTokens: true })).server
         expect([outcome.serverEnded, outcome.error?.code]).toEqual([false, 'refresh_superseded'])
+        expect(outcome.error?.message).toContain('no API token was revoked')
         expect(await refreshAnswer({ refreshToken: newer })).toEqual([401, 'invalid_refresh'])
-    })
-
-    it('a sign-out after a superseded R3 sends the newer stored token of the session one time', async () => {
-        const { auth, proxy, storage } = await client()
-        const [key, sent] = stored(storage)
-        const request = proxy.holdNext(REFRESH)
-        const tab = createAuth({ url: server.url, storage, plainStorage: memoryStorage(), fetch: proxy.fetch })
-        const result = await tab.signOutAll()
-        await request.held
-        await result.storage
-        const newer = (await otherProcess({ refreshToken: sent })).refreshToken!
-        await storage.set(key, newer)
-        request.release()
-        expect(await result.server).toEqual({ serverEnded: true, error: null })
-        expect(proxy.r3.map((each) => [each.token, each.status])).toEqual([
-            [sent, 409],
-            [newer, 200],
-        ])
     })
 
     it('a sign-out after a superseded R3 does not use the stored token of a later sign-in', async () => {
