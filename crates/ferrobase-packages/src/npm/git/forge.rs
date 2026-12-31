@@ -258,13 +258,22 @@ impl GitRepo {
     /// # Errors
     /// `git_host_unknown` (first), `git_spec` (the number of parts of the repo path).
     pub fn of_spec(spec: &GitSpec, settings: &GitSettings) -> Result<GitRepo, NpmError> {
-        let (host, port) = match &spec.form {
-            ForgeForm::Github => ("github.com", None),
-            ForgeForm::Gitlab => ("gitlab.com", None),
-            ForgeForm::Bitbucket => ("bitbucket.org", None),
-            ForgeForm::Url { host, port, .. } => (host.as_str(), *port),
-        };
+        let (host, port) = spec_host(spec);
         GitRepo::build(host, port, spec.parts.iter().map(String::as_str), settings)
+    }
+
+    /// True when `identity` names the repo and the directory of `spec`, with no settings: the host and the repo path as
+    /// an identity holds them (lower case for a host whose kind folds case, R16). Any commit. The lock reuse of a git
+    /// edge reads it (P4).
+    #[must_use]
+    pub fn spec_names(spec: &GitSpec, identity: &GitIdentity) -> bool {
+        let (host, port) = spec_host(spec);
+        let Some(place) = place(&host_key(host, port)) else { return false };
+        let folds = port.is_none() && built_in(&place.host).is_some_and(ForgeKind::folds_case);
+        let repo = spec.parts.join("/");
+        let repo = if folds { repo.to_ascii_lowercase() } else { repo };
+        let path = spec.committish.path.as_ref().map(SubPath::as_text);
+        identity.host() == place.key() && identity.repo() == repo && identity.path() == path.as_deref()
     }
 
     /// The repo of a lock row, with the settings in force now.
@@ -382,6 +391,16 @@ impl GitRepo {
     #[must_use]
     pub fn is_open_origin(&self, settings: &GitSettings, url: &Url) -> bool {
         settings.hosts.keys().filter_map(|key| place(key)).any(|place| same_origin(&place.origin, url))
+    }
+}
+
+/// The host and the port that a spec names.
+fn spec_host(spec: &GitSpec) -> (&str, Option<u16>) {
+    match &spec.form {
+        ForgeForm::Github => ("github.com", None),
+        ForgeForm::Gitlab => ("gitlab.com", None),
+        ForgeForm::Bitbucket => ("bitbucket.org", None),
+        ForgeForm::Url { host, port, .. } => (host.as_str(), *port),
     }
 }
 

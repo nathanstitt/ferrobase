@@ -55,7 +55,7 @@ fn map(packuments: Vec<Arc<Packument>>) -> Map {
 fn root(package: &str, npm: &str, version: &str, body: &str) -> DepsRoot {
     let packument = packument(npm, &[(version, body)]);
     let meta = packument.versions.get(version).expect("version").clone();
-    DepsRoot { package: PackageName::parse(package).expect("package"), npm: name(npm), meta }
+    DepsRoot { package: PackageName::parse(package).expect("package"), npm: name(npm), meta, git: None }
 }
 
 fn pin(text: &str, version: &str) -> AppPin {
@@ -217,10 +217,13 @@ fn locked_rows_are_kept() {
 fn unsupported_and_platform() {
     let crm = |body: &str| Case::new(vec![root("crm", "@acme/crm", "1.0.0", body)]);
 
+    // A git spec is a git edge (lane git, Task 7): a map of packuments has no git source.
     let refusal = crm(r#", "dependencies": {"r": "github:u/r"}"#).refused(Map::new());
-    assert_eq!(refusal.code, "npm_spec_unsupported");
-    assert!(detail_has(&refusal, "@acme/crm@1.0.0 → r@github:u/r: "), "{refusal:?}");
-    assert!(detail_has(&refusal, "git"), "{refusal:?}");
+    assert_eq!(refusal.code, "git_fetch_failed");
+    assert!(detail_has(&refusal, "@acme/crm@1.0.0 → r@github:u/r: this resolve has no git source"), "{refusal:?}");
+    let refusal = crm(r#", "dependencies": {"r": "git://x.test/u/r.git"}"#).refused(Map::new());
+    assert_eq!(refusal.code, "git_spec_unsupported");
+    assert!(detail_has(&refusal, "@acme/crm@1.0.0 → r@git://x.test/u/r.git: "), "{refusal:?}");
 
     let refusal = crm(r#", "dependencies": {"a": "npm:a@npm:b@1"}"#).refused(Map::new());
     assert_eq!(refusal.code, "npm_spec_unsupported");

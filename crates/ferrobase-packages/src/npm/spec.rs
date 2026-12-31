@@ -1,11 +1,13 @@
 //! The spec of a dependency and the npm form of an install spec.
 
+use super::git::GitSpec;
 use super::{NpmError, NpmName, NpmRange, clip};
 
 /// The longest dist-tag, in bytes.
 const MAX_TAG_BYTES: usize = 128;
 /// The prefixes of the specs that Ferrobase does not support, with the kind that the message names. A prefix is matched
-/// in any case. `git+`, `git://`, `git@` and `ssh://` come before the paths and the `user/repo` rule.
+/// in any case. `git+`, `git://`, `git@` and `ssh://` come before the paths and the `user/repo` rule. `DepSpec::parse`
+/// reads a git spec before these; the git rows refuse a git form in the request of an alias or an install spec.
 const UNSUPPORTED_PREFIXES: [(&str, &str); 17] = [
     ("workspace:", "workspace"),
     ("file:", "file"),
@@ -75,17 +77,24 @@ pub enum DepSpec {
         /// The range or tag asked of the target.
         request: Request,
     },
+    /// A git spec: `github:`, `gitlab:`, `bitbucket:`, `git+https://` or `owner/repo` (GitHub).
+    Git(GitSpec),
 }
 
 impl DepSpec {
-    /// The spec of the value `text` of one dependency entry.
+    /// The spec of the value `text` of one dependency entry: an alias, else a git spec (`GitSpec::parse_dep`), else a
+    /// range or a tag. The git part of an alias (`npm:a@github:u/r`) is no git spec: it is refused as unsupported.
     ///
     /// # Errors
     /// `npm_spec_unsupported` (the message names the kind: alias of alias, workspace, file, link, git, url, catalog,
-    /// jsr), `npm_name` (an alias target that is not a name), `npm_range` for a text that is no range and no tag.
+    /// jsr), `npm_name` (an alias target that is not a name), `npm_range` for a text that is no range and no tag;
+    /// `git_spec`, `git_spec_unsupported` (`git://`, `ssh://`, `git@`, `gist:`), `git_url_credentials`.
     pub fn parse(text: &str) -> Result<DepSpec, NpmError> {
         if let Some(rest) = strip_prefix_ci(text, "npm:") {
             return parse_alias(rest);
+        }
+        if let Some(git) = GitSpec::parse_dep(text)? {
+            return Ok(DepSpec::Git(git));
         }
         Ok(match Request::parse(text)? {
             Request::Range(range) => DepSpec::Range(range),
@@ -93,13 +102,15 @@ impl DepSpec {
         })
     }
 
-    /// The target name (the alias target, or `key` itself) and the request.
+    /// The target name (the alias target, or `key` itself) and the request; `None` for a git spec, which asks no
+    /// registry request.
     #[must_use]
-    pub fn target<'a>(&'a self, key: &'a NpmName) -> (&'a NpmName, Request) {
+    pub fn target<'a>(&'a self, key: &'a NpmName) -> Option<(&'a NpmName, Request)> {
         match self {
-            DepSpec::Range(range) => (key, Request::Range(range.clone())),
-            DepSpec::Tag(tag) => (key, Request::Tag(tag.clone())),
-            DepSpec::Alias { target, request } => (target, request.clone()),
+            DepSpec::Range(range) => Some((key, Request::Range(range.clone()))),
+            DepSpec::Tag(tag) => Some((key, Request::Tag(tag.clone()))),
+            DepSpec::Alias { target, request } => Some((target, request.clone())),
+            DepSpec::Git(_) => None,
         }
     }
 }

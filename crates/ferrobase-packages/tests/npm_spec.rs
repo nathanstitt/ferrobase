@@ -222,17 +222,6 @@ fn unsupported_specs_name_their_kind() {
         ("../x", "file"),
         ("/abs/x", "file"),
         ("~/dir", "file"),
-        ("git+https://h/r.git", "git"),
-        ("git://h/r.git", "git"),
-        ("ssh://h/r.git", "git"),
-        ("git@h:r.git", "git"),
-        ("github:u/r", "git"),
-        ("GitHub:u/r", "git"),
-        ("gitlab:u/r", "git"),
-        ("bitbucket:u/r", "git"),
-        ("gist:abc", "git"),
-        ("u/r", "git"),
-        ("u/r#v1", "git"),
         ("https://h/x.tgz", "url"),
         ("HTTP://h/x.tgz", "url"),
         ("catalog:", "catalog"),
@@ -246,6 +235,15 @@ fn unsupported_specs_name_their_kind() {
         let Some(error) = error else { continue };
         assert_eq!(error.code, "npm_spec_unsupported", "{text}");
         assert!(error.message.contains(kind), "{text}: {} must name {kind}", error.message);
+    }
+    // The git forms that Ferrobase reads are git specs (lane git, Task 7); the others are `git_spec_unsupported`.
+    for text in ["u/r", "u/r#v1", "github:u/r", "GitHub:u/r", "gitlab:u/r", "bitbucket:u/r", "git+https://h/o/r.git"] {
+        assert!(matches!(DepSpec::parse(text), Ok(DepSpec::Git(_))), "{text} is a git spec: {:?}", DepSpec::parse(text));
+    }
+    // A git URL of one path part is no repo path.
+    assert_eq!(DepSpec::parse("git+https://h/r.git").err().map(|error| error.code), Some("git_spec"));
+    for text in ["git://h/r.git", "ssh://h/r.git", "git@h:r.git", "gist:abc", "git+ssh://h/r.git"] {
+        assert_eq!(DepSpec::parse(text).err().map(|error| error.code), Some("git_spec_unsupported"), "{text}");
     }
     assert!(matches!(DepSpec::parse("latest"), Ok(DepSpec::Tag(tag)) if tag == "latest"));
     assert!(matches!(DepSpec::parse("^1"), Ok(DepSpec::Range(_))));
@@ -314,22 +312,19 @@ fn aliases_name_their_target() {
     let debug = name("debug");
     assert!(alias_key.is_some() && debug.is_some());
     let (Some(alias_key), Some(debug)) = (alias_key, debug) else { return };
-    let (target, request) = match &alias {
-        Ok(spec) => spec.target(&alias_key),
-        Err(_) => return,
-    };
+    let Some((target, request)) = alias.as_ref().ok().and_then(|spec| spec.target(&alias_key)) else { panic!("an alias has a target") };
     assert_eq!(target.as_str(), "string-width");
     assert!(is_range(&request, "^4"));
     let plain = DepSpec::parse("^1");
-    let Ok(plain) = plain else { return };
-    let (target, request) = plain.target(&debug);
+    let Some((target, request)) = plain.as_ref().ok().and_then(|spec| spec.target(&debug)) else { panic!("a range has a target") };
     assert_eq!(target.as_str(), "debug");
     assert!(is_range(&request, "^1"));
     let latest = DepSpec::parse("latest");
-    let Ok(latest) = latest else { return };
-    let (target, request) = latest.target(&debug);
+    let Some((target, request)) = latest.as_ref().ok().and_then(|spec| spec.target(&debug)) else { panic!("a tag has a target") };
     assert_eq!(target.as_str(), "debug");
     assert!(is_tag(&request, "latest"));
+    let git = DepSpec::parse("github:u/r");
+    assert!(git.as_ref().is_ok_and(|spec| spec.target(&debug).is_none()), "a git spec has no registry target: {git:?}");
 }
 
 fn install(text: &str) -> Result<Option<InstallSpec>, &'static str> {

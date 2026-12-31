@@ -293,7 +293,7 @@ fn plan_blocking(
             .versions
             .get(each.version.as_str())
             .ok_or_else(|| refusal("npm_no_version", format!("the registry has no version {} of {}", each.version, each.npm.as_str())))?;
-        roots.push(DepsRoot { package: each.package.clone(), npm: each.npm.clone(), meta: meta.clone() });
+        roots.push(DepsRoot { package: each.package.clone(), npm: each.npm.clone(), meta: meta.clone(), git: None });
     }
     let kept: Vec<PackageName> = staying
         .iter()
