@@ -619,19 +619,25 @@ impl<'a, 'm> Resolver<'a, 'm> {
             }
             return Ok(Ok(edge(&git, version)));
         }
-        let (mut tree, mut id) = match self.named_tree(key, spec, trust)? {
+        let (mut tree, id) = match self.named_tree(key, spec, trust)? {
             Ok(found) => found,
             Err(fail) => return Ok(Err(fail)),
         };
         // A row that a trusted edge reaches is trusted whatever edge adds it first (RL11): the last pass found it
         // trusted, so it is fetched again as the operator's, and so is each git edge below it. A failed untrusted fetch
-        // stands (fail closed).
+        // stands (fail closed). A trusted fetch that gives another commit (a branch that moved between the two fetches)
+        // names a row that no trusted path reaches: the edge keeps the row of the untrusted fetch, with the tree of a
+        // trusted fetch of that row, or untrusted when there is none.
         if trust == Trust::Untrusted && self.retry.trusted.contains(&id) {
-            trust = Trust::Trusted;
-            (tree, id) = match self.named_tree(key, spec, trust)? {
-                Ok(found) => found,
+            match self.named_tree(key, spec, Trust::Trusted)? {
+                Ok((raised, raised_id)) if raised_id == id => (tree, trust) = (raised, Trust::Trusted),
+                Ok(_) => {
+                    if let Some(trusted) = self.trusted_tree_of(&id) {
+                        (tree, trust) = (trusted, Trust::Trusted);
+                    }
+                }
                 Err(fail) => return Ok(Err(fail)),
-            };
+            }
         }
         self.raise(&id, trust, Vec::new());
         let version = match self.rows.get(&id) {
@@ -701,6 +707,14 @@ impl<'a, 'm> Resolver<'a, 'm> {
         }
         let id = (key.as_str().to_owned(), RowKey::Git(tree.identity.clone()));
         Ok(Ok((tree, id)))
+    }
+
+    /// A tree of the row `id` that a trusted fetch of this resolve gave, for any spec.
+    fn trusted_tree_of(&self, id: &Key) -> Option<Arc<GitTree>> {
+        self.retry.trees.iter().find_map(|((_, trusted), tree)| {
+            let tree = tree.as_ref().ok().filter(|tree| *trusted && tree.name.as_str() == id.0)?;
+            (id.1 == RowKey::Git(tree.identity.clone())).then(|| Arc::clone(tree))
+        })
     }
 
     /// The tree of a git spec, asked once per spec and trust over all passes; the outer error is the name budget.
@@ -1208,7 +1222,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
         let fresh = self.input.roots.iter().filter(|root| root.git.as_ref().is_some_and(|tree| tree.trust == Trust::Trusted));
         let trusted_roots: BTreeSet<String> = kept.chain(fresh.map(|root| root.package.as_str().to_owned())).collect();
         let found = git_trust(&rows, &trusted_roots);
-        if self.trust_moved(&found) {
+        if self.trust_moved(&found)? {
             return Ok(Pass::Again(self.retry));
         }
         if !self.failures.is_empty() {
@@ -1225,19 +1239,29 @@ impl<'a, 'm> Resolver<'a, 'm> {
         Ok(Pass::Done(Resolved { rows, warnings: warnings.into_iter().collect(), git_fetches }))
     }
 
-    /// True when a fresh git row that a trusted path of this pass reaches (`found`, the `git_trust` of its rows, RL11)
-    /// was fetched untrusted: the next pass takes `found` as the trusted set. No change of the set (a branch that moved
-    /// between two fetches) ends the pass as it is: the rows below stay untrusted, which fails closed.
-    fn trust_moved(&mut self, found: &BTreeSet<Key>) -> bool {
-        let raised = self
-            .rows
-            .iter()
-            .any(|(id, node)| matches!(node, Node::Fresh { git: Some(_), trust: Trust::Untrusted, .. }) && found.contains(id));
-        if raised && *found != self.retry.trusted {
+    /// True when the trusted set of this pass (`found`, the `git_trust` of its rows, RL11) is not the set that the pass
+    /// used, in either direction: the next pass takes `found`. A row leaves the set when the trusted path to it went (an
+    /// optional edge that a failure dropped), so the set does not only grow. With no change of the set, a fresh git row
+    /// that was fetched untrusted and that `found` holds stays as it is (its rows stay untrusted, which fails closed).
+    ///
+    /// # Errors
+    /// `git_auth`: with no change of the set, a fresh git row below the roots that was fetched trusted and that no
+    /// trusted path reaches (R6: its git edges were fetched with the token).
+    fn trust_moved(&mut self, found: &BTreeSet<Key>) -> Result<bool, DepsRefusal> {
+        if *found != self.retry.trusted {
             self.retry.trusted = found.clone();
-            return true;
+            return Ok(true);
         }
-        false
+        let stale = self.rows.iter().find(|(id, node)| {
+            matches!(node, Node::Fresh { git: Some(_), trust: Trust::Trusted, package: None, .. }) && !found.contains(*id)
+        });
+        match stale {
+            Some(((name, _), _)) => Err(DepsRefusal::one(
+                "git_auth",
+                format!("{}: a git row was fetched with a token, and no trusted package reaches it", clip(name)),
+            )),
+            None => Ok(false),
+        }
     }
 
     /// Each locked git row of the result that a trusted fetch made (`lock_trusted`) and that no trusted path of this
