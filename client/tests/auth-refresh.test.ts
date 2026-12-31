@@ -532,4 +532,104 @@ describe('a refresh that loses an answer (G114)', () => {
         expect(await nextToken(first)).toEqual(expect.any(String))
         expect(await nextToken(second)).toEqual(expect.any(String))
     })
+
+    /** The status and error code of R3 of another process: a 401 shows that the session ended on the server. */
+    async function refreshAnswer(sent: { refreshToken?: string; cookie?: string }): Promise<[number, string | undefined]> {
+        const headers: Record<string, string> = { 'content-type': 'application/json' }
+        if (sent.cookie !== undefined) Object.assign(headers, { origin: server.url, cookie: sent.cookie })
+        const response = await realFetch(`${server.url}${REFRESH}`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(sent.refreshToken === undefined ? {} : { refreshToken: sent.refreshToken }),
+        })
+        const answer = (await response.json()) as { error?: { code?: string } }
+        return [response.status, answer.error?.code]
+    }
+
+    /** A client that was not started, with no access token, whose stored refresh token another process superseded. */
+    async function supersededClient(): Promise<{ auth: Auth; proxy: RefreshProxy; newer: string }> {
+        const { storage, plainStorage, proxy } = await client()
+        const [, token] = stored(storage)
+        const newer = (await otherProcess({ refreshToken: token })).refreshToken!
+        const auth = createAuth({ url: server.url, storage, plainStorage, fetch: proxy.fetch })
+        return { auth, proxy, newer }
+    }
+
+    it('a sign-out with a superseded stored token and no access token ends the session on the server', async () => {
+        const { auth, newer } = await supersededClient()
+        expect(await (await auth.signOut()).server).toEqual({ serverEnded: true, error: null })
+        expect(await refreshAnswer({ refreshToken: newer })).toEqual([401, 'invalid_refresh'])
+    })
+
+    it('signOutAll with a superseded stored token ends this session and reports refresh_superseded', async () => {
+        const { auth, newer } = await supersededClient()
+        const outcome = await (await auth.signOutAll()).server
+        expect([outcome.serverEnded, outcome.error?.code]).toEqual([false, 'refresh_superseded'])
+        expect(await refreshAnswer({ refreshToken: newer })).toEqual([401, 'invalid_refresh'])
+    })
+
+    it('a sign-out after a superseded R3 sends the newer stored token of the session one time', async () => {
+        const { auth, proxy, storage } = await client()
+        const [key, sent] = stored(storage)
+        const request = proxy.holdNext(REFRESH)
+        const tab = createAuth({ url: server.url, storage, plainStorage: memoryStorage(), fetch: proxy.fetch })
+        const result = await tab.signOutAll()
+        await request.held
+        await result.storage
+        const newer = (await otherProcess({ refreshToken: sent })).refreshToken!
+        await storage.set(key, newer)
+        request.release()
+        expect(await result.server).toEqual({ serverEnded: true, error: null })
+        expect(proxy.r3.map((each) => [each.token, each.status])).toEqual([
+            [sent, 409],
+            [newer, 200],
+        ])
+    })
+
+    it('a sign-out after a superseded R3 does not use the stored token of a later sign-in', async () => {
+        const { auth, proxy, storage } = await client()
+        const [, sent] = stored(storage)
+        const request = proxy.holdNext(REFRESH)
+        const result = await auth.signOutAll()
+        await request.held
+        await result.storage
+        const newer = (await otherProcess({ refreshToken: sent })).refreshToken!
+        await auth.signIn('alice@example.test', PASSWORD)
+        request.release()
+        expect((await result.server).error?.code).toBe('refresh_superseded')
+        expect(proxy.r3.map((each) => each.status)).toEqual([409])
+        expect(await refreshAnswer({ refreshToken: newer })).toEqual([401, 'invalid_refresh'])
+        expect(await nextToken(auth)).toEqual(expect.any(String))
+        expect(auth.state).toBe('signedIn')
+    })
+
+    /** A web tab that was not started, so it has no access token, and the newer cookie of another process. */
+    async function supersededTab(): Promise<{ tab: Auth; proxy: RefreshProxy; newer: string }> {
+        vi.stubGlobal('document', {})
+        const proxy = newProxy({ browser: server.url })
+        const { plainStorage } = await client({}, proxy)
+        const tab = createAuth({ url: server.url, storage: memoryStorage(), plainStorage, fetch: proxy.fetch })
+        const newer = (await otherProcess({ cookie: proxy.cookie()! })).cookie!
+        return { tab, proxy, newer }
+    }
+
+    it('web: a sign-out whose R3 is superseded sends R3 one time more with the cookie, and ends the session', async () => {
+        const { tab, proxy, newer } = await supersededTab()
+        const answer = proxy.delayNext(REFRESH)
+        const result = await tab.signOutAll()
+        await answer.held
+        proxy.setCookie(newer)
+        answer.release()
+        expect(await result.server).toEqual({ serverEnded: true, error: null })
+        expect(proxy.r3.map((each) => each.status)).toEqual([409, 200])
+        expect(await refreshAnswer({ cookie: newer })).toEqual([401, 'invalid_refresh'])
+    })
+
+    it('web: a sign-out whose two R3 are superseded sends no R4 with the cookie', async () => {
+        const { tab, proxy, newer } = await supersededTab()
+        const outcome = await (await tab.signOut()).server
+        expect([outcome.serverEnded, outcome.error?.code]).toEqual([false, 'refresh_superseded'])
+        expect(proxy.r3.map((each) => each.status)).toEqual([409, 409])
+        expect((await refreshAnswer({ cookie: newer }))[0]).toBe(200)
+    })
 })
