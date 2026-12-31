@@ -578,20 +578,6 @@ pub(crate) struct OtherChanges {
     pub(crate) uninstalled: Vec<PackageName>,
 }
 
-/// True when a package of the command from another source needs a peer that only its `peerSources` can give: the peer is
-/// required, not installed, not in the command and not a Rust package of the binary. The command then has npm work.
-pub(crate) fn needs_peer_source(other: &OtherChanges, installed: &[PackageRow], rust: &RustPackages) -> bool {
-    let present = |peer: &str| {
-        installed.iter().any(|row| row.name == peer)
-            || other.manifests.iter().any(|manifest| manifest.name == peer)
-            || rust.find(peer).is_some()
-    };
-    other
-        .manifests
-        .iter()
-        .any(|manifest| manifest.required_peers().into_iter().any(|peer| manifest.peer_sources.contains_key(peer) && !present(peer)))
-}
-
 /// The packages whose git `peerSources` are fetched trusted (R6): each installed package that does not come from npm (a
 /// package from git only when it is recorded as trusted), each package of the command from another source, and each
 /// package of a git tree of the command that was fetched trusted. A package from the registry is never one of them.
@@ -631,8 +617,9 @@ fn plan_blocking(
         source.git_tree(spec, trust).map_err(|error| PlanRefusal { code: error.code, details: vec![error.text] })
     };
     let mut work = classify(request, installed, &locked, &mut load_git)?;
-    let needs_peer = needs_peer_source(other, installed, rust);
-    if work.asked.is_empty() && work.removed.is_empty() && !needs_peer {
+    // A command with no npm and no git package has no npm work: a missing peer of a local or a Rust package is
+    // `peer_missing` of the plan, and its `peerSources` is not read.
+    if work.asked.is_empty() && work.removed.is_empty() {
         return Ok(None);
     }
     for tree in work.git_trees.values() {
@@ -649,7 +636,7 @@ fn plan_blocking(
         .collect();
     let staying: Vec<&PackageRow> =
         installed.iter().filter(|row| !work.named.contains(&row.name) && !replaced.contains(row.name.as_str())).collect();
-    let solution = if work.asked.is_empty() && !needs_peer {
+    let solution = if work.asked.is_empty() {
         Solution { chosen: Vec::new(), rust: Vec::new(), warnings: Vec::new() }
     } else {
         let mut fixed = staying.iter().map(|row| Ok(Fixed { manifest: stored_manifest(row)? })).collect::<Result<Vec<_>, PlanRefusal>>()?;
@@ -1318,13 +1305,13 @@ mod tests {
         let trusted = git_trusted(&source, &[row], &OtherChanges::default(), &BTreeMap::new()).unwrap();
         assert!(trusted.is_empty(), "{trusted:?}");
 
-        // A package of the operator names the same root: it is trusted.
+        // A local package of the operator in the same command names the same root: it is trusted. (A command with only
+        // the local package has no npm work, so its `peerSources` is not read: `peer_missing`.)
         let dir = private_tree();
         let source = source_of(dir.path());
         let mut agenda = plan.chosen.iter().find(|each| each.package.as_str() == "crm").unwrap().manifest.clone();
         agenda.name = "agenda".to_owned();
         let other = OtherChanges { manifests: vec![agenda], uninstalled: Vec::new() };
-        let request = OpRequest { specs: Vec::new(), ..install_of("@acme/crm") };
         asked.lock().unwrap().clear();
         let plan = tokio::time::timeout(HANG_GUARD, plan_npm(&source, &request, &[], &RustPackages::default(), &other))
             .await

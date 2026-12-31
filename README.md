@@ -2174,7 +2174,7 @@ An install, an upgrade or a downgrade solves the versions of the Ferrobase packa
 
 ### `peerSources`
 
-A manifest can name the npm package of each peer. The key is a key of `peerVersions` (not `ferrobase`). The value is an npm name. There are at most 256 entries. Two keys cannot have one npm name. A bad entry is `manifest_peer_sources`.
+A manifest can name the npm package of each peer. The key is a key of `peerVersions` (not `ferrobase`). The value is an npm name, or a git spec (see "`peerSources` from git"). There are at most 256 entries. Two keys cannot have one source: the server compares the value texts. A bad entry is `manifest_peer_sources`.
 
 ```ts
 export default defineManifest({
@@ -2186,7 +2186,7 @@ export default defineManifest({
 })
 ```
 
-Without the field, the server cannot find a missing peer on npm. Two dependants that give two npm names for one peer are `package_name_taken`. A `?optional` import of an optional peer also needs the peer in this field: the build finds the npm name of an absent peer only here (see "Imports between packages").
+Without the field, the server cannot find a missing peer on npm. The server reads `peerSources` only in a command that has npm or git work (a package from npm or from git). A local or a Rust package in a command with no such package gets `peer_missing` for a missing peer, also when its `peerSources` names it. Two dependants that give two npm names for one peer are `package_name_taken`. A `?optional` import of an optional peer also needs the peer in this field: the build finds the npm name of an absent peer only here (see "Imports between packages").
 
 ### The settings
 
@@ -2300,9 +2300,9 @@ A package from npm builds like a local one: its server code, its schema and its 
 | `tarball_entry`, `tarball_too_large`, `tarball_format` | The tarball fails a check of the unpack |
 | `npm_peer_conflict`, `npm_platform`, `npm_case_conflict`, `npm_dependency_is_package` | The resolve of the dependencies fails |
 | `npm_not_a_package`, `npm_package_missing`, `npm_name_mismatch`, `npm_version_needed`, `npm_pin_missing` | An npm package of the app, or a request, fails its check |
-| `npm_lock_edge`, `npm_lock_duplicate` | The lockfile is not consistent (an edge to a row that is not there, or two rows for one version) |
+| `npm_lock_edge`, `npm_lock_duplicate` | The lockfile is not consistent (an edge to a row that is not there, or two rows for one name, version and `git` value) |
 | `package_store_missing` | A start or a build needs an entry that the store lacks and the registry did not give |
-| `manifest_peer_sources` | A bad `peerSources` field, or two keys with one npm name |
+| `manifest_peer_sources` | A bad `peerSources` field, or two keys with one source |
 | `package_list` | `ferrobase.packages` is not a list of names |
 | `no_solution`, `peer_missing`, `package_name_taken`, `package_name_reserved_by_binary` | The solve fails |
 

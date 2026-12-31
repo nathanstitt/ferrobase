@@ -34,6 +34,8 @@ pub(crate) const NEXT: &str = "5555555555555555555555555555555555555555";
 pub(crate) const SAME: &str = "6666666666666666666666666666666666666666";
 /// `@acme/crm@1.1.0` again: the files of `NEXT` in another commit (a tag that moves after a dry run).
 pub(crate) const NEXT_AGAIN: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+/// `@acme/crm@2.0.0`, whose manifest needs the peer `calendar@^2` from the git `peerSources` `acme/calendar#v2`.
+const WITH_PEER: &str = "efefefefefefefefefefefefefefefefefefefef";
 /// A `package.json` of another npm name.
 const OTHER: &str = "7777777777777777777777777777777777777777";
 /// A commit that the forge has no archive of: the tag `v1` of `acme/lib` moves to it.
@@ -123,6 +125,17 @@ fn set_archives(forge: &FakeForge, host: &str) {
     let next = with_package_json(crm_version("1.1.0").files, Some(crm_package_json(host, "1.1.0", "\"nanoid\":\"^5\",")));
     forge.replace_archive(NEXT, archive("crm-next", NEXT, &next));
     forge.replace_archive(NEXT_AGAIN, archive("crm-next-again", NEXT_AGAIN, &next));
+    let mut with_peer = with_package_json(
+        crm_with("2.0.0", &[("debug", "^4"), ("nanoid", "^5")]).files,
+        Some(crm_package_json(host, "2.0.0", "\"nanoid\":\"^5\",")),
+    );
+    for entry in &mut with_peer {
+        if entry.0 == "manifest.ts" {
+            let text = String::from_utf8_lossy(&entry.1).replace("'@acme/calendar'", &format!("'git+http://{host}/acme/calendar#v2'"));
+            entry.1 = text.into_bytes();
+        }
+    }
+    forge.replace_archive(WITH_PEER, archive("crm-with-peer", WITH_PEER, &with_peer));
     forge.replace_archive(SAME, archive("crm-same", SAME, &same_files(host)));
 }
 
@@ -142,10 +155,11 @@ fn repos() -> Vec<FakeRepo> {
                 FakeCommit { sha: CRM.to_owned(), files: crm_files(None), comment: FakeComment::Sha },
                 FakeCommit { sha: NEEDS_BUILD.to_owned(), files: crm_files(None), comment: FakeComment::Sha },
                 FakeCommit { sha: MONO.to_owned(), files: mono_files(), comment: FakeComment::Sha },
-                // `forge` sets the archives of these three, whose `package.json` names the host of the forge.
+                // `forge` sets the archives of these four, whose `package.json` names the host of the forge.
                 FakeCommit { sha: NEXT.to_owned(), files: Vec::new(), comment: FakeComment::Sha },
                 FakeCommit { sha: SAME.to_owned(), files: Vec::new(), comment: FakeComment::Sha },
                 FakeCommit { sha: NEXT_AGAIN.to_owned(), files: Vec::new(), comment: FakeComment::Sha },
+                FakeCommit { sha: WITH_PEER.to_owned(), files: Vec::new(), comment: FakeComment::Sha },
                 FakeCommit {
                     sha: OTHER.to_owned(),
                     files: with_package_json(
@@ -712,22 +726,18 @@ async fn a_hostile_archive_leaves_nothing() {
     assert!(common::npm_scene::entries_below(&packages.join("store/ftree-sha512"), 3).is_empty(), "no tree entry");
 }
 
-/// D6: a local operator package whose required peer is missing gets it from its git `peerSources`. The dependant is the
+/// D6: a git operator package whose required peer is missing gets it from its git `peerSources`. The dependant is the
 /// operator's, so the fetch is trusted and reaches the private origin; no token item is set, so none is sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_missing_peer_comes_from_git() {
     let (registry, forge) = (registry().await, forge().await);
     let fixture = started();
-    let dir = fixture.root.path().join("agenda");
-    std::fs::create_dir(&dir).unwrap();
-    let fields = format!("peerVersions: {{ ferrobase: '*', calendar: '^2' }}, peerSources: {{ calendar: '{}' }}", calendar_spec(&forge));
-    std::fs::write(dir.join("manifest.ts"), manifest_of("agenda", &fields)).unwrap();
-
-    let value = fixture.op(&["install", dir.to_str().unwrap()], &env_of(&registry, &forge)).done();
+    forge.set_ref("refs/heads/with-peer", WITH_PEER);
+    let value = fixture.op(&["install", &crm_spec(&forge, "with-peer")], &env_of(&registry, &forge)).done();
     let fetches: BTreeSet<String> = value["plan"]["npm"]["gitFetches"].as_array().unwrap().iter().map(Value::to_string).collect();
     let host = forge.host_item();
     let expected = json!({"name": "@acme/calendar", "repo": format!("{host}/acme/calendar"), "sha": CALENDAR, "token": false});
-    assert_eq!(fetches, BTreeSet::from([expected.to_string()]), "{value}");
+    assert!(fetches.contains(&expected.to_string()), "{value}");
 
     let rows = strings(&database(fixture.data()), "SELECT origin, version, source FROM _packages WHERE name = 'calendar'", []);
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -735,23 +745,30 @@ async fn a_missing_peer_comes_from_git() {
     let source: Value = serde_json::from_str(&rows[0][2]).unwrap();
     assert_eq!(source["git"], json!(format!("git+http://{host}/acme/calendar")), "{source}");
     assert_eq!((&source["ref"], &source["sha"]), (&json!("v2"), &json!(CALENDAR)), "{source}");
-    assert_eq!(lock_set(&fixture), BTreeSet::from([owned("@acme/calendar", "2.0.0", true)]));
+    assert_eq!(source["trusted"], json!(true), "{source}");
+    assert!(lock_set(&fixture).contains(&owned("@acme/calendar", "2.0.0", true)));
     drop(start_app(&fixture.app, fixture.data()));
 }
 
-/// The twin with an npm name: a local package with no other npm work gets its missing peer from the registry.
+/// A local operator package whose required peer is missing does not start the npm plan: its `peerSources`, of git or
+/// of npm, is not read, and the plan refuses with `peer_missing` (as for a package with no `peerSources`). Nothing is
+/// fetched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_missing_peer_of_a_local_package_comes_from_the_registry() {
+async fn a_missing_peer_of_a_local_package_is_peer_missing() {
     let (registry, forge) = (registry().await, forge().await);
     let fixture = started();
-    let dir = fixture.root.path().join("agenda");
-    std::fs::create_dir(&dir).unwrap();
-    let fields = "peerVersions: { ferrobase: '*', calendar: '^1' }, peerSources: { calendar: '@acme/calendar' }";
-    std::fs::write(dir.join("manifest.ts"), manifest_of("agenda", fields)).unwrap();
-
-    fixture.op(&["install", dir.to_str().unwrap()], &env_of(&registry, &forge)).done();
-
-    assert_eq!(lock_set(&fixture), BTreeSet::from([owned("@acme/calendar", "1.0.0", false)]));
+    let env = env_of(&registry, &forge);
+    for (range, source) in [("^2", calendar_spec(&forge)), ("^1", "@acme/calendar".to_string())] {
+        let dir = fixture.root.path().join(format!("agenda-{}", range.trim_start_matches('^')));
+        std::fs::create_dir(&dir).unwrap();
+        let fields = format!("peerVersions: {{ ferrobase: '*', calendar: '{range}' }}, peerSources: {{ calendar: '{source}' }}");
+        std::fs::write(dir.join("manifest.ts"), manifest_of("agenda", &fields)).unwrap();
+        let before = fixture.database_digest();
+        let run = fixture.op(&["install", dir.to_str().unwrap()], &env);
+        assert_eq!(run.refused(), "peer_missing", "{source}: {}", run.stdout);
+        assert_eq!(fixture.database_digest(), before, "{source}");
+    }
+    assert_eq!(forge.requests(), Vec::new(), "no request on the forge");
 }
 
 /// R6, D7: a git root that the database records as not trusted (an untrusted chain installed it) is fetched untrusted by
