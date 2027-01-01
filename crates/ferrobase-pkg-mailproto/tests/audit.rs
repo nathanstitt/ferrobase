@@ -12,8 +12,9 @@ use std::collections::BTreeSet;
 
 use bytes::Bytes;
 use ferrobase_data::{Expr, Row, Scalar, Value, test_id};
-use ferrobase_pkg_mailproto::MailSettings;
 use ferrobase_pkg_mailproto::folders::ensure_special;
+use ferrobase_pkg_mailproto::reconcile::{ReconcileReason, reconcile};
+use ferrobase_pkg_mailproto::{MailInstance, MailSettings};
 use ferrobase_pkg_mailproto::ids::ClockIds;
 use ferrobase_pkg_mailproto::model::{Direction, SpecialFolder, Verdict};
 use ferrobase_pkg_mailproto::store::blob::{RawSource, put_raw};
@@ -453,4 +454,68 @@ async fn a_dns_check_writes_no_domain_history() {
 
     system.update(DOMAINS, &domain, row(&[("status", text("active"))]), None).expect("the status");
     assert_eq!(fx.updates(DOMAINS, &domain), [BTreeSet::from(["status".to_string()])]);
+}
+
+/// A manager changes and deletes an address, then deletes its domain, which removes the other address of the domain
+/// by cascade: each write has its history row by that manager, with the domain as the parent of each address row.
+#[tokio::test]
+async fn an_address_update_and_delete_and_a_domain_delete_have_history() {
+    let fx = fixture().await;
+    let (ann, ann_bearer) = fx.h.signed_user("admin").await;
+    let mut ann_socket = fx.socket(&ann_bearer).await;
+    let team = test_id("box-team");
+    let (domain, address, kept) = (test_id("sales-domain"), test_id("sales-addr"), test_id("info-addr"));
+    let made = json!({"id": domain, "name": "sales.test"});
+    sync_write(&mut ann_socket, "w1", json!([{"op": "insert", "collection": DOMAINS, "row": made}])).await;
+    let made = json!([
+        {"op": "insert", "collection": ADDRESSES, "row": {"id": address, "local_part": "sales", "domain": domain, "mailbox": team}},
+        {"op": "insert", "collection": ADDRESSES, "row": {"id": kept, "local_part": "info", "domain": domain, "mailbox": team}},
+    ]);
+    sync_write(&mut ann_socket, "w2", made).await;
+    let renamed = json!([{"op": "update", "collection": ADDRESSES, "id": address, "set": {"local_part": "deals"}}]);
+    sync_write(&mut ann_socket, "w3", renamed).await;
+    sync_write(&mut ann_socket, "w4", json!([{"op": "delete", "collection": ADDRESSES, "id": address}])).await;
+    sync_write(&mut ann_socket, "w5", json!([{"op": "delete", "collection": DOMAINS, "id": domain}])).await;
+    assert_eq!(fx.h.system().get(ADDRESSES, &kept).expect("the read"), None, "the domain delete removed its address");
+
+    let parent = Some(domain.as_str());
+    let created = entry("create", &["local_part", "domain", "mailbox", "source"], parent);
+    let deleted = entry("delete", &["local_part", "domain", "mailbox", "group_id", "source"], parent);
+    let expected = BTreeSet::from([created.clone(), entry("update", &["local_part"], parent), deleted.clone()]);
+    assert_eq!(fx.history(ADDRESSES, &address), expected, "the changed and deleted address");
+    assert_eq!(fx.history(ADDRESSES, &kept), BTreeSet::from([created, deleted]), "the address of the cascade");
+    let domain_fields = ["name", "status", "coverage", "inbound", "outbound"];
+    let expected = BTreeSet::from([entry("create", &domain_fields, None), entry("delete", &domain_fields, None)]);
+    assert_eq!(fx.history(DOMAINS, &domain), expected, "the domain");
+    for (collection, record) in [(ADDRESSES, &address), (ADDRESSES, &kept), (DOMAINS, &domain)] {
+        for row in fx.audit_rows(collection).into_iter().filter(|row| row.record == *record) {
+            assert_eq!((row.actor_kind.as_str(), row.actor.as_deref()), ("user", Some(ann.as_str())), "{collection} {}", row.op);
+        }
+    }
+}
+
+/// The reconciler makes the `rule` addresses of a domain with the coverage `everyone`: one `create` row for each, by
+/// `system`, with the domain as the parent. A second run changes nothing and writes no row.
+#[tokio::test]
+async fn the_reconciler_writes_the_history_of_rule_addresses_as_system() {
+    let fx = fixture().await;
+    let inst = MailInstance::of_context(fx.h.cx()).expect("an instance");
+    let domain = test_id("corp-domain");
+    let made = row(&[("id", text(&domain)), ("name", text("corp.test")), ("status", text("active")), ("coverage", text("everyone"))]);
+    fx.h.system().insert(DOMAINS, made).expect("the domain");
+    reconcile(&inst, ReconcileReason::Changes).await.expect("the run");
+
+    let rule = Expr::And(vec![eq("domain", &domain), eq("source", "rule")]);
+    let addresses = fx.h.system().find(ADDRESSES, Some(&rule), &[], None).expect("the addresses");
+    assert_eq!(addresses.len(), 3, "a rule address for alice, bob and dave: {addresses:?}");
+    let history: Vec<Stored> = fx.audit_rows(ADDRESSES).into_iter().filter(|row| row.parent.as_deref() == Some(domain.as_str())).collect();
+    assert_eq!(history.len(), addresses.len(), "one history row for each rule address");
+    for row in &history {
+        assert_eq!((row.op.as_str(), row.actor_kind.as_str(), row.actor.as_deref()), ("create", "system", None), "{}", row.record);
+        assert_eq!(row.changes["source"], json!([null, "rule"]), "{}", row.record);
+    }
+
+    let before = fx.audit_rows(ADDRESSES).len();
+    reconcile(&inst, ReconcileReason::Hourly).await.expect("the second run");
+    assert_eq!(fx.audit_rows(ADDRESSES).len(), before, "a run that changes nothing writes no row");
 }
