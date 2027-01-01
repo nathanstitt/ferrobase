@@ -18,6 +18,7 @@ use ferrobase_data::{Authority, CollectionName, Expr, Op, Row, Scalar, Value, te
 use ferrobase_packages::package_data::PackageData;
 use ferrobase_pkg_mailproto::MailInstance;
 use ferrobase_pkg_mailproto::MailSettings;
+use ferrobase_pkg_mailproto::follower::FollowTask;
 use ferrobase_pkg_mailproto::ids::ClockIds;
 use ferrobase_pkg_mailproto::model::{Direction, SpecialFolder, Verdict};
 use ferrobase_pkg_mailproto::reconcile::{MAX_NAME_SUFFIX, NoFreeName, ReconcileCount, ReconcileReason, email_name, reconcile};
@@ -968,10 +969,11 @@ async fn a_stop_ends_a_run() {
     assert!(fx.rows(PROFILES, every_row()).is_empty(), "the stopped run made no profile");
 }
 
-/// Fix 5 (fix round 2, item 4): the start task runs the reconciler: users made before the start get their profiles. A
-/// user made after the start (`users` is not followed) gets no profile until the hourly task runs the reconciler, when
-/// the database clock passes one hour (the test wakes the task, which reads the clock). The twin: before the hour, the
-/// new user has no profile.
+/// Fix 5 (fix round 2, item 4): the start task runs the reconciler: users made before the start get their profiles. The
+/// hourly task runs the reconciler when the database clock passes one hour (the test wakes the task, which reads the
+/// clock). A new user is a change of `users`, which the follow reconciles at once (G203, follow FW2). So the test holds
+/// the reconcile task of the follow at the batch of the new user, and only the hourly run can make its profile. The twin:
+/// before the hour, with the follow held, the new user has no profile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_start_and_the_hour_run_the_reconciler() {
     let fx = fixture().await;
@@ -994,14 +996,30 @@ async fn the_start_and_the_hour_run_the_reconciler() {
         .expect("the follow")
         .expect("the watch");
 
+    // The reconcile task of the follow waits at the batch of fay until the hourly run ended.
+    let (held_tx, mut held) = tokio::sync::mpsc::unbounded_channel();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let fay_id = test_id("fay");
+    fx.inst.set_batch_hook(Arc::new(move |task, batch| {
+        if task == FollowTask::Reconcile && batch.changes.iter().any(|change| change.id == fay_id) {
+            let _ = held_tx.send(());
+            // A failure path only: the test sends the release.
+            let released = release_rx.lock().unwrap_or_else(PoisonError::into_inner).recv_timeout(HANG_GUARD);
+            assert!(released.is_ok(), "the release of the reconcile task");
+        }
+    }));
+
     let fay = fx.h.make_user_with("fay", "member", Some("fay@corp.test"), None);
+    tokio::time::timeout(HANG_GUARD, held.recv()).await.expect("the reconcile task is held at fay").expect("the hook");
     let mut hourly = fx.inst.hourly_runs();
     assert_eq!(*hourly.borrow(), 0, "no hourly run before the hour");
-    assert!(fx.rows(PROFILES, eq("user", &fay)).is_empty(), "the twin: before the hour, fay has no profile");
+    assert!(fx.rows(PROFILES, eq("user", &fay)).is_empty(), "the twin: before the hour, with the follow held, fay has no profile");
     fx.h.clock().set(T0 + 3_600_000);
     fx.inst.wake_hourly();
     tokio::time::timeout(HANG_GUARD, hourly.wait_for(|runs| *runs >= 1)).await.expect("the hourly run").expect("the watch");
     assert_eq!(fx.rows(PROFILES, eq("user", &fay)).len(), 1, "the hourly run made the profile of fay");
+    release.send(()).expect("the release");
     fx.inst.stop();
     for task in tasks {
         tokio::time::timeout(HANG_GUARD, task).await.expect("the task ends at the stop").expect("no panic");
