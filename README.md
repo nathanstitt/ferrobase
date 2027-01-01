@@ -3443,6 +3443,17 @@ The secrets are `relay.password`, `postmark.serverToken`, `postmark.webhookSecre
 - **HTML.** The first read sanitizes the HTML body with `ammonia` and keeps the result as a file. Scripts, forms, frames, event attributes and unsafe URLs go. A `style` attribute with a URL goes. A remote image (`http`, `https`) keeps its URL in `data-src`, not in `src`, so the page loads nothing: the app decides about remote images. A `cid:` image becomes `/api/mailproto/messages/<id>/parts/<part id>` of the same message.
 - **Images in the app.** An `<img>` sends no bearer, so the `cid` link of an image does not load by itself. The app gets each part with its bearer and puts it in the page, as it does for a `data-src` image that the user allows. When the app shows the HTML in `srcdoc` or `innerHTML`, it sets its own CSP.
 
+**Writes.** Each route needs a bearer with the scopes `read` and `write` (a session, or an API token with both scopes). The caller must read the mailbox or the message, and must be a writer of the mailbox (an `owner` or a `member`). A mailbox or message that the caller cannot read gives 404 `not_found`, the same as a row that does not exist. A `reader` gets 403 `forbidden`. An impersonation session gets 403 `mail_impersonation_refused`.
+
+| Route | Body | Answer |
+|---|---|---|
+| `DELETE /api/mailproto/messages/<id>` | None | 200 `{"deleted": true, "freedBytes": <size>}`. Deletes the message for good, from any folder |
+| `POST /api/mailproto/mailboxes/<id>/empty` | `{"folder": "trash"}` or `{"folder": "junk"}` | 200 `{"deleted": <n>, "freedBytes": <bytes>, "more": <bool>}`. Deletes at most 100 messages of the folder, the oldest first. While `more` is true, send the request again. Another folder: 400 `mail_bad_folder` |
+| `POST /api/mailproto/mailboxes/<id>/import?folder=<folder>&seen=<bool>&flagged=<bool>&receivedAt=<ms>` | The raw message, `Content-Type: message/rfc822` | 200 `{"message": <id>, "duplicate": <bool>}`. `folder` is `inbox` (the default), `archive`, `sent`, `junk` or `trash`. Errors: 415 `mail_bad_type`, 400 `mail_bad_folder`, 400 `mail_bad_time`, 400 `mail_malformed`, 413 `mail_too_large`, 507 `mail_over_quota`, 503 `server_busy` |
+
+- A delete frees the quota at once; the files trim removes the bytes.
+- **The `states` delete rule.** Only server code deletes a `states` row, and only when the caller is a writer and the row has `deleted = true`. A client sync delete is refused (the session kind is `user`, `api_token` or `impersonation`). Server code must use the routes above or `delete_message`: a state delete alone keeps the message row and its bytes in the quota.
+
 **Large rows: use windows.** `body_text` and `attachment_text` are fields of `messages` (up to `maxIndexedTextBytes` each), and sync sends each field. So a subscription to `messages` can send up to 2 MiB for each row. List `threads` (or `thread_states`) for a mailbox view. Subscribe to `messages` with a window (`orderBy` and `limit`, see "Ordered and limited queries") or by keys, never to a whole mailbox.
 
 **Search.** `messages` has a search index (see "Search") on `subject`, `from_address`, `from_name`, `to_text`, `body_text` and `attachment_text`, with the analyzer `words` and the prefix index. A search finds words, not parts of words; with `prefix: true` the last word can be the start of a word. The read rule applies: a user finds only the messages of a mailbox where the user is a member.

@@ -3036,7 +3036,128 @@
             }
           ]
         },
-        "delete": null
+        "delete": {
+          "_and": [
+            {
+              "_session": {
+                "kind": {
+                  "_eq": "server"
+                }
+              }
+            },
+            {
+              "_and": [
+                {
+                  "_and": [
+                    {
+                      "_user": {
+                        "role": {
+                          "_neq": "guest"
+                        }
+                      }
+                    },
+                    {
+                      "_user": {
+                        "role": {
+                          "_neq": ""
+                        }
+                      }
+                    }
+                  ]
+                },
+                {
+                  "_or": [
+                    {
+                      "_or": [
+                        {
+                          "_exists": {
+                            "_collection": "members",
+                            "_on": {
+                              "mailbox": {
+                                "_field": "mailbox"
+                              },
+                              "user": {
+                                "_user": "id"
+                              },
+                              "role": "owner"
+                            }
+                          }
+                        },
+                        {
+                          "_exists": {
+                            "_collection": "members",
+                            "_on": {
+                              "mailbox": {
+                                "_field": "mailbox"
+                              },
+                              "role": "owner"
+                            },
+                            "_through": {
+                              "_collection": "ferrobase/group_members",
+                              "_on": {
+                                "group_id": {
+                                  "_other": "group_id"
+                                },
+                                "user": {
+                                  "_user": "id"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "_or": [
+                        {
+                          "_exists": {
+                            "_collection": "members",
+                            "_on": {
+                              "mailbox": {
+                                "_field": "mailbox"
+                              },
+                              "user": {
+                                "_user": "id"
+                              },
+                              "role": "member"
+                            }
+                          }
+                        },
+                        {
+                          "_exists": {
+                            "_collection": "members",
+                            "_on": {
+                              "mailbox": {
+                                "_field": "mailbox"
+                              },
+                              "role": "member"
+                            },
+                            "_through": {
+                              "_collection": "ferrobase/group_members",
+                              "_on": {
+                                "group_id": {
+                                  "_other": "group_id"
+                                },
+                                "user": {
+                                  "_user": "id"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "deleted": {
+                "_eq": true
+              }
+            }
+          ]
+        }
       }
     },
     "thread_states": {

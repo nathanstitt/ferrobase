@@ -1,5 +1,6 @@
 //! The HTTP routes of the package (spec 24): `POST /api/mailproto/reconcile` (spec 11.3, ruling 48); the part, raw and
-//! HTML reads of a message (spec 10.3, 10.5); and the five declared top-level paths, which answer
+//! HTML reads of a message (spec 10.3, 10.5); the permanent delete of a message and the empty of Trash and Junk (lane
+//! mail-gaps, G206: `DELETE /api/mailproto/messages/{id}`, `POST /api/mailproto/mailboxes/{id}/empty`); and the five declared top-level paths, which answer
 //! `404 {"error": {"code": "mailproto_not_served"}}` until mail-8 adds the client setup routes (ruling 62). The core gives
 //! the package only a request below a declared path, so each other path below `/mail/` goes to the app.
 
@@ -8,6 +9,9 @@ pub mod html;
 pub mod parts;
 #[cfg(feature = "test-support")]
 mod test_routes;
+mod writes;
+
+pub use writes::EMPTY_PAGE;
 
 use std::sync::Arc;
 
@@ -17,7 +21,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::map_response;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, delete, get, post};
 use ferrobase_js::ScopeNeed;
 use ferrobase_packages::package_auth::BearerRefusal;
 use serde_json::json;
@@ -34,7 +38,9 @@ pub fn routes(inst: Arc<MailInstance>) -> Router {
         // decode): each answer of these routes has the CSP and `nosniff` (security T10).
         .route("/api/mailproto/messages/{id}/parts/{part}", get(parts::part_route).layer(map_response(sandbox_headers)))
         .route("/api/mailproto/messages/{id}/raw", get(parts::raw_route).layer(map_response(sandbox_headers)))
-        .route("/api/mailproto/messages/{id}/html", get(html::html_route).layer(map_response(html_headers)));
+        .route("/api/mailproto/messages/{id}/html", get(html::html_route).layer(map_response(html_headers)))
+        .route("/api/mailproto/messages/{id}", delete(writes::delete_route))
+        .route("/api/mailproto/mailboxes/{id}/empty", post(writes::empty_route));
     for path in DECL.top_level_paths {
         router = router.route(path, any(not_served));
         // Core gives only the path itself of an exact path to the package (ruling 62); each other declared path also

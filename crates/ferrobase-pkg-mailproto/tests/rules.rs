@@ -1415,6 +1415,7 @@ async fn each_rule_is_at_most_8_exists() {
         ("messages.read", 3),
         ("profiles.read", 0),
         ("profiles.update", 1),
+        ("states.delete", 6),
         ("states.read", 3),
         ("states.update", 8),
         ("thread_states.read", 3),

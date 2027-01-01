@@ -20,6 +20,7 @@ import {
     or,
     real,
     relation,
+    session,
     text,
     user,
 } from '@ferrobase/client/schema'
@@ -447,6 +448,11 @@ const states = collection({
                 exists(folders, (f) => and(eq(f.id, row.folder), eq(f.mailbox, row.mailbox))),
                 or(isNull(row.thread), not(exists(folders, (f) => and(eq(f.id, row.folder), eq(f.special, 'drafts')))))
             ),
+        // Server code only (lane mail-gaps, ruling 10): the state is shared, so a state delete is a message delete, and
+        // only `delete_message` (the routes of G206, IMAP EXPUNGE) also deletes the message row and frees its counted
+        // bytes. A client sync delete (session kind `user`, `api_token`, `impersonation`) stays refused. `deleted` must be
+        // true, as for an IMAP EXPUNGE, so server code never deletes a state that the user did not mark. [6]
+        delete: (row) => and(eq(session.kind, 'server'), writer(row.mailbox), eq(row.deleted, true)),
     },
     fieldRules: {
         // A draft stays in Drafts until it is sent.

@@ -137,8 +137,17 @@ pub fn user_mailboxes(data: &PackageData, user: &str) -> Result<Vec<(String, Mem
 }
 
 /// The role of `user` in `mailbox`: the highest of its direct rows and of its groups' rows; `None` for no row.
-fn role_in(data: &PackageData, user: &str, mailbox: &str) -> Result<Option<MemberRole>, DataError> {
+pub(crate) fn role_in(data: &PackageData, user: &str, mailbox: &str) -> Result<Option<MemberRole>, DataError> {
     Ok(user_mailboxes(data, user)?.into_iter().find(|(held, _)| held == mailbox).map(|(_, role)| role))
+}
+
+/// Whether `user` is a writer of `mailbox` (the `writer` term of the schema): an `owner` or a `member`, direct or through
+/// a group. A reader, a guest, a deleted user and a user with no row are not.
+///
+/// # Errors
+/// The read errors of `data`.
+pub(crate) fn is_writer(data: &PackageData, user: &str, mailbox: &str) -> Result<bool, DataError> {
+    Ok(matches!(role_in(data, user, mailbox)?, Some(MemberRole::Owner | MemberRole::Member)))
 }
 
 /// Whether `user` may send as `address` (spec 16, ruling 22): an address row of a mailbox where the user is an `owner` or

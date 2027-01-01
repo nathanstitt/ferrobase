@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ferrobase_auth::ops::{DeleteAnswer, DeleteRequest};
-use ferrobase_auth::test_support::{NewTestUser, SettingsPatch, TEST_PUBLIC_URL, TestAuth};
+use ferrobase_auth::test_support::{NewTestUser, SettingsPatch, TEST_PUBLIC_URL, TestAuth, TestUser};
 use ferrobase_auth::{AuthResult, Caller};
 use ferrobase_convert::service::{BackgroundGate, Convert, ConvertSettings, WorkerCommand};
 use ferrobase_data::files::{FileLimits, FileUrlKey, Files};
@@ -642,6 +642,18 @@ impl MailHarness {
         let signed = self.auth.sign_in(&user).await;
         self.roles.lock().unwrap_or_else(PoisonError::into_inner).insert(user.id.clone(), role.into());
         (user.id, format!("Bearer {}", signed.access_token))
+    }
+
+    /// The value of an `Authorization` header of an impersonation session (spec 21) on the user `target` by a new
+    /// superuser: a route sees a caller with a mark.
+    ///
+    /// # Panics
+    /// When the writes fail: this is a test helper.
+    pub async fn impersonation_bearer(&self, target: &str) -> String {
+        let actor = self.auth.make_superuser().await;
+        let target = TestUser { id: target.to_string(), email: String::new(), username: None, password: String::new() };
+        let signed = self.auth.impersonation_session(&target, &actor).await;
+        format!("Bearer {}", signed.access_token)
     }
 
     /// A sync client of the `/ws` endpoint of the harness's server, signed in with `bearer` (the `Authorization` value of
