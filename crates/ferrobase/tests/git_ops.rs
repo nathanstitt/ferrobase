@@ -34,6 +34,8 @@ pub(crate) const NEXT: &str = "5555555555555555555555555555555555555555";
 pub(crate) const SAME: &str = "6666666666666666666666666666666666666666";
 /// `@acme/crm@1.1.0` again: the files of `NEXT` in another commit (a tag that moves after a dry run).
 pub(crate) const NEXT_AGAIN: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+/// `@acme/crm@1.0.0` again, with an edit in its applied migration `0001_init.sql`.
+const SAME_EDITED: &str = "6767676767676767676767676767676767676767";
 /// `@acme/crm@2.0.0`, whose manifest needs the peer `calendar@^2` from the git `peerSources` `acme/calendar#v2`.
 const WITH_PEER: &str = "efefefefefefefefefefefefefefefefefefefef";
 /// A `package.json` of another npm name.
@@ -137,6 +139,13 @@ fn set_archives(forge: &FakeForge, host: &str) {
     }
     forge.replace_archive(WITH_PEER, archive("crm-with-peer", WITH_PEER, &with_peer));
     forge.replace_archive(SAME, archive("crm-same", SAME, &same_files(host)));
+    let mut edited = crm_files(Some(crm_package_json(host, "1.0.0", "")));
+    for entry in &mut edited {
+        if entry.0 == "migrations/0001_init.sql" {
+            entry.1 = String::from_utf8_lossy(&entry.1).replace("-- up\n", "-- up\n-- an edit of an applied file\n").into_bytes();
+        }
+    }
+    forge.replace_archive(SAME_EDITED, archive("crm-same-edited", SAME_EDITED, &edited));
 }
 
 fn repos() -> Vec<FakeRepo> {
@@ -155,11 +164,12 @@ fn repos() -> Vec<FakeRepo> {
                 FakeCommit { sha: CRM.to_owned(), files: crm_files(None), comment: FakeComment::Sha },
                 FakeCommit { sha: NEEDS_BUILD.to_owned(), files: crm_files(None), comment: FakeComment::Sha },
                 FakeCommit { sha: MONO.to_owned(), files: mono_files(), comment: FakeComment::Sha },
-                // `forge` sets the archives of these four, whose `package.json` names the host of the forge.
+                // `forge` sets the archives of these five, whose `package.json` names the host of the forge.
                 FakeCommit { sha: NEXT.to_owned(), files: Vec::new(), comment: FakeComment::Sha },
                 FakeCommit { sha: SAME.to_owned(), files: Vec::new(), comment: FakeComment::Sha },
                 FakeCommit { sha: NEXT_AGAIN.to_owned(), files: Vec::new(), comment: FakeComment::Sha },
                 FakeCommit { sha: WITH_PEER.to_owned(), files: Vec::new(), comment: FakeComment::Sha },
+                FakeCommit { sha: SAME_EDITED.to_owned(), files: Vec::new(), comment: FakeComment::Sha },
                 FakeCommit {
                     sha: OTHER.to_owned(),
                     files: with_package_json(
@@ -510,6 +520,29 @@ async fn an_equal_version_with_a_new_sha_is_same_version() {
     assert_eq!(hello(&fixture), "crm same debug-4.0.0+ms-2.1.0");
 }
 
+/// `sameVersion` keeps the rule of an applied migration: a move to another commit of the installed version whose
+/// applied migration file differs fails at the step `migrate` with `changed_checksum`, and the operation goes back: the
+/// package keeps its commit, its link and its code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_same_version_move_that_edits_an_applied_migration_fails() {
+    let (registry, forge) = (registry().await, forge().await);
+    let fixture = started();
+    let env = env_of(&registry, &forge);
+    fixture.op(&["install", &crm_spec(&forge, "main")], &env).done();
+    forge.set_ref("refs/heads/main", SAME_EDITED);
+    let links = source_links(&fixture);
+
+    let run = fixture.op(&["upgrade", "crm"], &env);
+    let value = run.json();
+    assert_eq!(value["plan"]["npm"]["packages"][0]["sameVersion"], json!(true), "{value}");
+    assert_eq!((value["state"].as_str(), value["error"]["step"].as_str()), (Some("failed"), Some("migrate")), "{value}");
+    assert_eq!(value["error"]["code"], json!("changed_checksum"), "{value}");
+    assert!(value["error"]["message"].as_str().is_some_and(|text| text.contains("0001_init.sql")), "{value}");
+    assert_eq!(crm_source(&fixture)["sha"], json!(CRM));
+    assert_eq!(source_links(&fixture), links);
+    assert_eq!(hello(&fixture), "crm 1.0.0 debug-4.0.0+ms-2.1.0");
+}
+
 /// Each link of `sources/crm/` and its target.
 fn source_links(fixture: &Fixture) -> BTreeMap<String, String> {
     let dir = fixture.data().join("packages/sources/crm");
@@ -813,6 +846,35 @@ async fn an_untrusted_git_root_stays_untrusted_until_the_operator_installs_it() 
     let run = fixture.refused_start(&env);
     assert!(run.stderr.contains("git_host_unknown"), "{}\n{}", run.stdout, run.stderr);
     assert_eq!(forge.requests().len(), before, "no request on the forge");
+}
+
+/// An untrusted git root whose store is lost cannot be fetched from a private origin, so a plain `uninstall` stops with
+/// `package_source_gone` (its text names `--files-gone`) before any request; `uninstall --files-gone` uninstalls it from
+/// the stored down text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_untrusted_root_uninstalls_with_files_gone() {
+    let (registry, forge) = (registry().await, forge().await);
+    let fixture = started();
+    let env = env_of(&registry, &forge);
+    fixture.op(&["install", &calendar_spec(&forge)], &env).done();
+    // The loopback fake cannot serve an untrusted install, so the test writes the record (as above).
+    ferrobase_data::connection::open(fixture.data().join("db/data.sqlite"))
+        .unwrap()
+        .execute("UPDATE _packages SET source = json_set(source, '$.trusted', json('false')) WHERE name = 'calendar'", [])
+        .unwrap();
+    fixture.lose_the_store(&["modules", "sources"]);
+    let before = forge.requests().len();
+
+    let run = fixture.op(&["uninstall", "calendar"], &env);
+    assert_eq!(run.refused(), "package_source_gone", "{}", run.stdout);
+    assert!(run.stdout.contains("--files-gone"), "{}", run.stdout);
+    assert_eq!(strings(&database(fixture.data()), "SELECT name FROM _packages WHERE name = 'calendar'", []).len(), 1);
+
+    fixture.op(&["uninstall", "calendar", "--files-gone"], &env).done();
+    assert_eq!(strings(&database(fixture.data()), "SELECT name FROM _packages WHERE name = 'calendar'", []), Vec::<Vec<String>>::new());
+    assert_eq!(lock_set(&fixture), BTreeSet::new());
+    assert_eq!(forge.requests().len(), before, "no request on the forge");
+    drop(start_app(&fixture.app, fixture.data()));
 }
 
 /// D6, R6: the git `peerSources` of a registry package is fetched untrusted, so it cannot reach a private origin (the
