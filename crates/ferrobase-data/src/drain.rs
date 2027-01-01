@@ -156,7 +156,7 @@ fn origin_text(origin: &Origin) -> String {
 /// The origin of the steps of a drain, from `_drains.origin`: the request id and the caller of the delete. A text
 /// that does not parse gives an origin with no request id and no caller.
 pub(crate) fn step_origin(text: Option<&str>) -> Origin {
-    let stored: Json = text.and_then(|text| serde_json::from_str(text).ok()).unwrap_or(Json::Null);
+    let stored: Json = text.and_then(|text| ferrobase_json::from_str(text).ok()).unwrap_or(Json::Null);
     let request_id = stored["request_id"].as_str().unwrap_or_default().to_string();
     let user = &stored["user"];
     let kinds = [
