@@ -248,7 +248,17 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn start_with_managers(settings: &[(&str, &str)], managers: &[&str]) -> MailHarness {
-        MailHarness::build(settings, managers, None, None, None, HarnessSecrets::of(&[])).await
+        MailHarness::build(settings, managers, None, None, None, HarnessSecrets::of(&[]), None).await
+    }
+
+    /// As [`MailHarness::start`], with `bytes` as the cap of the captured changes of one write
+    /// (`Options::max_change_bytes`, default 256 MiB): a test proves that a write stays under a small cap without writing
+    /// 256 MiB.
+    ///
+    /// # Panics
+    /// When a part does not start: this is a test helper.
+    pub async fn with_change_cap(settings: &[(&str, &str)], bytes: u64) -> MailHarness {
+        MailHarness::build(settings, MANAGER_ROLES, None, None, None, HarnessSecrets::of(&[]), Some(bytes)).await
     }
 
     /// As [`MailHarness::start`], with the secrets `secrets` (key and value; each other secret has no value).
@@ -256,7 +266,7 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_secrets(settings: &[(&str, &str)], secrets: &[(&str, &str)]) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, None, None, None, HarnessSecrets::of(secrets)).await
+        MailHarness::build(settings, MANAGER_ROLES, None, None, None, HarnessSecrets::of(secrets), None).await
     }
 
     /// As [`MailHarness::start`], with a secret store whose each read fails (`secret_unavailable`).
@@ -265,7 +275,7 @@ impl MailHarness {
     /// When a part does not start: this is a test helper.
     pub async fn with_failing_secrets(settings: &[(&str, &str)]) -> MailHarness {
         let secrets = HarnessSecrets { values: BTreeMap::new(), fail: true, threads: Arc::default() };
-        MailHarness::build(settings, MANAGER_ROLES, None, None, None, secrets).await
+        MailHarness::build(settings, MANAGER_ROLES, None, None, None, secrets, None).await
     }
 
     /// As [`MailHarness::start`], with a JS pool whose bundle is the package `crm` with the code `code` (plain JS that
@@ -284,7 +294,7 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_registry_catalogue(settings: &[(&str, &str)], code: &str, catalogue: &[RegistryDecl]) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, Some((code, false, catalogue)), None, None, HarnessSecrets::of(&[])).await
+        MailHarness::build(settings, MANAGER_ROLES, Some((code, false, catalogue)), None, None, HarnessSecrets::of(&[]), None).await
     }
 
     /// As [`MailHarness::with_registry`], with one place for the registry calls and no wait for it: a call while another
@@ -294,7 +304,7 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_one_registry_place(settings: &[(&str, &str)], code: &str) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, Some((code, true, &DEFAULT_CATALOGUE)), None, None, HarnessSecrets::of(&[])).await
+        MailHarness::build(settings, MANAGER_ROLES, Some((code, true, &DEFAULT_CATALOGUE)), None, None, HarnessSecrets::of(&[]), None).await
     }
 
     /// The harness with the crash seam of the after-commit work (plan mail-3, Task 12): each instance of
@@ -361,7 +371,8 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_convert(settings: &[(&str, &str)]) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, None, Some((test_convert(), BTreeMap::new())), None, HarnessSecrets::of(&[])).await
+        MailHarness::build(settings, MANAGER_ROLES, None, Some((test_convert(), BTreeMap::new())), None, HarnessSecrets::of(&[]), None)
+            .await
     }
 
     /// As [`MailHarness::start`], with no settings and with `supervisor` as the supervisor of the context.
@@ -369,7 +380,7 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn start_with_supervisor(supervisor: Arc<dyn Supervisor>) -> MailHarness {
-        MailHarness::build(&[], MANAGER_ROLES, None, None, Some(supervisor), HarnessSecrets::of(&[])).await
+        MailHarness::build(&[], MANAGER_ROLES, None, None, Some(supervisor), HarnessSecrets::of(&[]), None).await
     }
 
     /// As [`MailHarness::with_convert`], with the bound listeners `bound` in the context, so that the start of the
@@ -378,13 +389,14 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_bound(settings: &[(&str, &str)], bound: BTreeMap<String, BoundListener>) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, None, Some((test_convert(), bound)), None, HarnessSecrets::of(&[])).await
+        MailHarness::build(settings, MANAGER_ROLES, None, Some((test_convert(), bound)), None, HarnessSecrets::of(&[]), None).await
     }
 
     /// The harness of each constructor.
     /// `registry`: the code of the JS pool, whether the registry calls have one place and no wait, and the registries of
     /// the catalogue. `convert`: the convert service and the bound listeners of a context that starts. `supervisor`: the
-    /// supervisor of the context. `secrets`: the secret store of the context.
+    /// supervisor of the context. `secrets`: the secret store of the context. `change_cap`: the cap of the captured
+    /// changes of one write, `None` for the default.
     async fn build(
         settings: &[(&str, &str)],
         managers: &[&str],
@@ -392,6 +404,7 @@ impl MailHarness {
         convert: Option<(PackageConvert, BTreeMap<String, BoundListener>)>,
         supervisor: Option<Arc<dyn Supervisor>>,
         secrets: HarnessSecrets,
+        change_cap: Option<u64>,
     ) -> MailHarness {
         let compiled = DECL.schema.expect("the decl has a schema");
         let roles: Vec<String> = managers.iter().map(|role| format!("\"{role}\"")).collect();
@@ -405,6 +418,9 @@ impl MailHarness {
             .audit_registered(audit_registrations(&package, &DECL));
         if !managers.is_empty() {
             patch = patch.set("auth.managerRoles", &managers.join(","));
+        }
+        if let Some(bytes) = change_cap {
+            patch = patch.max_change_bytes(bytes);
         }
         let auth = TestAuth::start(patch).await;
         let database = auth.database().clone();

@@ -106,13 +106,37 @@
           }
         },
         "delete": {
-          "_user": {
-            "role": {
-              "_in": [
-                "$managerRoles"
-              ]
+          "_and": [
+            {
+              "_user": {
+                "role": {
+                  "_in": [
+                    "$managerRoles"
+                  ]
+                }
+              }
+            },
+            {
+              "_not": {
+                "_exists": {
+                  "_collection": "addresses",
+                  "_on": {
+                    "domain": {
+                      "_field": "id"
+                    }
+                  },
+                  "_through": {
+                    "_collection": "messages",
+                    "_on": {
+                      "delivered_to": {
+                        "_other": "id"
+                      }
+                    }
+                  }
+                }
+              }
             }
-          }
+          ]
         }
       }
     },
@@ -911,6 +935,11 @@
           "write": {
             "_or": []
           }
+        },
+        "closed": {
+          "type": "bool",
+          "required": true,
+          "default": false
         }
       },
       "indexes": [
@@ -1356,6 +1385,18 @@
                   ]
                 }
               ]
+            },
+            {
+              "_not": {
+                "_exists": {
+                  "_collection": "messages",
+                  "_on": {
+                    "delivered_to": {
+                      "_field": "id"
+                    }
+                  }
+                }
+              }
             }
           ]
         }
@@ -1591,7 +1632,8 @@
                   },
                   "mailbox": {
                     "_field": "mailbox"
-                  }
+                  },
+                  "closed": false
                 }
               }
             },
@@ -1721,7 +1763,8 @@
                   },
                   "mailbox": {
                     "_field": "mailbox"
-                  }
+                  },
+                  "closed": false
                 }
               }
             },
@@ -2649,6 +2692,12 @@
         {
           "fields": [
             "raw"
+          ],
+          "unique": false
+        },
+        {
+          "fields": [
+            "delivered_to"
           ],
           "unique": false
         }

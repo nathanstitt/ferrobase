@@ -1,6 +1,6 @@
 //! The offboard step of mail (plan offboard, Task 6; D6, F5 and rulings C2, C5, C6): a user delete hands the leaver's
-//! `manual` addresses to the new owner's personal mailbox or closes them, deletes the `rule` addresses and the
-//! identities, and makes the new owner an owner of each shared mailbox that has the leaver as its only owner.
+//! `manual` addresses to the new owner's personal mailbox or closes them (Keep mode closes the `rule` addresses too,
+//! G226; Transfer deletes them), deletes the identities, and makes the new owner an owner of each shared mailbox that has the leaver as its only owner.
 //!
 //! Each test starts a `MailHarness` (its auth service runs the step of `mailproto`) with the fixture of this file,
 //! written with `system()`:
@@ -132,6 +132,13 @@ impl Fx {
             .collect()
     }
 
+    /// Whether the address `local`@d.test is closed, and its source.
+    fn closed_source(&self, local: &str) -> (bool, String) {
+        let found = self.rows(ADDRESSES, eq("id", &address(local)));
+        let found = found.first().unwrap_or_else(|| panic!("the address {local}@ stays"));
+        (found.get("closed") == Some(&Value::Bool(true)), text_of(found, "source").unwrap_or("").to_string())
+    }
+
     fn identity_ids(&self) -> BTreeSet<String> {
         self.rows(IDENTITIES, every_row()).iter().map(|found| text_of(found, "id").expect("an id").to_string()).collect()
     }
@@ -204,8 +211,8 @@ impl Fx {
     }
 }
 
-async fn fixture() -> Fx {
-    let h = MailHarness::start(&[]).await;
+/// The fixture of the file on the harness `h`.
+async fn fixture(h: MailHarness) -> Fx {
     h.clock().set(T0);
     let settings = MailSettings::from_context(h.cx()).expect("the settings");
     let user = |name: &str, role: &str| h.make_user_with(name, role, Some(&format!("{name}@corp.test")), None);
@@ -266,7 +273,7 @@ fn keep_counts() -> BTreeMap<String, BTreeMap<String, u64>> {
 /// move. The answer carries the counts (C2).
 #[tokio::test]
 async fn transfer_moves_manual_addresses_to_the_heir() {
-    let fx = fixture().await;
+    let fx = fixture(MailHarness::start(&[]).await).await;
     let before = fx.address_mailboxes();
     assert_eq!(before.get(&address("sales")), Some(&fx.lea_box), "the twin: sales is lea's");
     let answer = fx.delete_lea(Some(&fx.hal), false).await.expect("the delete");
@@ -281,27 +288,45 @@ async fn transfer_moves_manual_addresses_to_the_heir() {
     assert_eq!((text_of(&moved[0], "source"), text_of(&moved[0], "group_id")), (Some("manual"), None), "the moved row stays valid");
 }
 
-/// D6.2: in Keep mode each `manual` address of lea's personal mailbox goes; the other addresses stay.
+/// D6.2 and G226 (ruling 20): in Keep mode each `manual` address of lea's personal mailbox is closed: the row stays on
+/// lea's mailbox as `manual`. The other addresses do not change.
 #[tokio::test]
-async fn keep_deletes_manual_addresses() {
-    let fx = fixture().await;
+async fn keep_closes_manual_addresses() {
+    let fx = fixture(MailHarness::start(&[]).await).await;
     let answer = fx.delete_lea(None, false).await.expect("the delete");
     assert_eq!(answer.packages, keep_counts());
-    let expected = BTreeMap::from([(address("hal"), fx.hal_box.clone()), (address("team"), shared("other"))]);
+    let expected = BTreeMap::from([
+        (address("hal"), fx.hal_box.clone()),
+        (address("team"), shared("other")),
+        (address("lea"), fx.lea_box.clone()),
+        (address("sales"), fx.lea_box.clone()),
+        (address("old"), fx.lea_box.clone()),
+    ]);
     assert_eq!(fx.address_mailboxes(), expected);
+    for local in ["sales", "old"] {
+        assert_eq!(fx.closed_source(local), (true, "manual".to_string()), "{local}@");
+    }
+    for open in ["hal", "team"] {
+        assert!(!fx.closed_source(open).0, "{open}@ stays open");
+    }
 }
 
-/// D6.1 and D6.2: in both modes the `rule` address of lea's personal mailbox goes (it does not move), and the
-/// identities of lea go, and so does the identity of oth on the moved address `old@`. hal's identity stays.
+/// D6.1 and D6.2: the `rule` address of lea's personal mailbox goes in Transfer mode and is closed in Keep mode (G226,
+/// ruling 20; it does not move), and in both modes the identities of lea go, and so does the identity of oth on the
+/// address `old@`. hal's identity stays.
 #[tokio::test]
 async fn rule_addresses_and_identities_are_deleted() {
     for to in [true, false] {
-        let fx = fixture().await;
+        let fx = fixture(MailHarness::start(&[]).await).await;
         let all = BTreeSet::from([identity("lea-sales"), identity("lea-team"), identity("oth-old"), identity("hal-hal")]);
         assert_eq!(fx.identity_ids(), all, "the twin: each identity");
         let heir = fx.hal.clone();
         fx.delete_lea(to.then_some(heir.as_str()), false).await.expect("the delete");
-        assert!(!fx.address_mailboxes().contains_key(&address("lea")), "to {to}: the rule address goes");
+        if to {
+            assert!(!fx.address_mailboxes().contains_key(&address("lea")), "to {to}: the rule address goes");
+        } else {
+            assert_eq!(fx.closed_source("lea"), (true, "manual".to_string()), "to {to}: the rule address is closed");
+        }
         assert_eq!(fx.identity_ids(), BTreeSet::from([identity("hal-hal")]), "to {to}");
     }
 }
@@ -310,7 +335,7 @@ async fn rule_addresses_and_identities_are_deleted() {
 /// address of lea are unknown.
 #[tokio::test]
 async fn inbound_mail_then_goes_to_the_heir_or_is_refused() {
-    let fx = fixture().await;
+    let fx = fixture(MailHarness::start(&[]).await).await;
     let lea_sales = Recipient::Mailbox { mailbox: fx.lea_box.clone(), address: address("sales") };
     assert_eq!(resolve(&fx.h.system(), &fx.settings, "sales@d.test"), Ok(lea_sales), "the twin");
     fx.delete_lea(Some(&fx.hal), false).await.expect("the delete");
@@ -318,7 +343,7 @@ async fn inbound_mail_then_goes_to_the_heir_or_is_refused() {
     assert_eq!(resolve(&fx.h.system(), &fx.settings, "sales@d.test"), Ok(hal_sales));
     assert_eq!(resolve(&fx.h.system(), &fx.settings, "lea@d.test"), Err(RouteError::Unknown));
 
-    let fx = fixture().await;
+    let fx = fixture(MailHarness::start(&[]).await).await;
     fx.delete_lea(None, false).await.expect("the delete");
     for closed in ["sales@d.test", "old@d.test", "lea@d.test"] {
         assert_eq!(resolve(&fx.h.system(), &fx.settings, closed), Err(RouteError::Unknown), "{closed}");
@@ -331,7 +356,7 @@ async fn inbound_mail_then_goes_to_the_heir_or_is_refused() {
 /// (`grouped`) or another live owner (`other`) does not change. In Keep mode nothing changes.
 #[tokio::test]
 async fn a_sole_owned_shared_mailbox_gets_the_heir_as_owner() {
-    let fx = fixture().await;
+    let fx = fixture(MailHarness::start(&[]).await).await;
     let before: BTreeMap<&str, BTreeSet<(String, String)>> = SHARED.iter().map(|name| (*name, fx.members_of(&shared(name)))).collect();
     fx.delete_lea(Some(&fx.hal), false).await.expect("the delete");
     let (lea, hal) = (format!("u:{}", fx.lea), format!("u:{}", fx.hal));
@@ -352,7 +377,7 @@ async fn a_sole_owned_shared_mailbox_gets_the_heir_as_owner() {
     assert_eq!(fx.members_of(&shared("other")), before["other"], "another live owner");
     assert!(fx.members_of(&fx.lea_box).iter().all(|(who, _)| *who == lea), "nobody gets lea's personal mailbox");
 
-    let fx = fixture().await;
+    let fx = fixture(MailHarness::start(&[]).await).await;
     let before: Vec<_> = SHARED.iter().map(|name| fx.members_of(&shared(name))).collect();
     fx.delete_lea(None, false).await.expect("the delete");
     let after: Vec<_> = SHARED.iter().map(|name| fx.members_of(&shared(name))).collect();
@@ -363,7 +388,7 @@ async fn a_sole_owned_shared_mailbox_gets_the_heir_as_owner() {
 /// stays live and no mail row changes.
 #[tokio::test]
 async fn a_guest_target_is_refused() {
-    let fx = fixture().await;
+    let fx = fixture(MailHarness::start(&[]).await).await;
     let before = fx.snapshot();
     let refused = fx.delete_lea(Some(&fx.gus), false).await.expect_err("refused");
     assert_eq!(refused.code, "offboard_refused");
@@ -377,7 +402,7 @@ async fn a_guest_target_is_refused() {
 /// D6: a new owner with no personal mailbox is refused (`mail_target_no_mailbox`); nothing changes.
 #[tokio::test]
 async fn a_target_with_no_personal_mailbox_is_refused() {
-    let fx = fixture().await;
+    let fx = fixture(MailHarness::start(&[]).await).await;
     let before = fx.snapshot();
     let refused = fx.delete_lea(Some(&fx.nob), false).await.expect_err("refused");
     assert_eq!(refused.code, "offboard_refused");
@@ -391,7 +416,7 @@ async fn a_target_with_no_personal_mailbox_is_refused() {
 /// no `manual` address and no sole-owned shared mailbox. The rule address still goes, and the guest gets no row.
 #[tokio::test]
 async fn a_guest_target_with_nothing_to_receive_is_not_refused() {
-    let fx = fixture().await;
+    let fx = fixture(MailHarness::start(&[]).await).await;
     let rob = fx.rob();
     let guest_rows = |fx: &Fx| (fx.rows(MEMBERS, eq("user", &fx.gus)).len(), fx.rows(ADDRESSES, eq("mailbox", &test_id("box-gus"))).len());
     let before = guest_rows(&fx);
@@ -405,7 +430,7 @@ async fn a_guest_target_with_nothing_to_receive_is_not_refused() {
 /// move. The new owner still becomes the owner of rob's sole-owned shared mailbox: that needs no personal mailbox.
 #[tokio::test]
 async fn a_target_with_no_mailbox_and_no_manual_address_is_not_refused() {
-    let fx = fixture().await;
+    let fx = fixture(MailHarness::start(&[]).await).await;
     let rob = fx.rob();
     let robs = shared("robs");
     fx.insert(MAILBOXES, &[("id", text(&robs)), ("kind", text("shared")), ("name", text("robs"))]);
@@ -439,17 +464,28 @@ async fn a_stopped_package_holds_its_instance_weakly() {
     handle.stop().await;
 }
 
-/// D6.2: the old mail of lea's personal mailbox stays, and hal reads none of it after the transfer. The twin: lea read
-/// it before.
-#[tokio::test]
-async fn the_heir_gets_no_access_to_the_old_mail() {
-    let fx = fixture().await;
-    let raw = b"Message-ID: <m-lea@x>\r\nFrom: Kim <kim@x.test>\r\nTo: sales@d.test\r\nSubject: hello\r\n\r\nthe text\r\n";
+/// Stores an inbound copy with the id `id` in lea's personal mailbox, delivered to the address `local`@d.test, with a
+/// text body of `body_bytes` bytes (lines of at most 64 bytes). The first copy makes the inbox folder of lea. Each copy
+/// is its own write.
+async fn copy_to(fx: &Fx, id: &str, local: &str, body_bytes: usize) {
+    let inbox = test_id("lea-inbox");
+    if fx.rows("mailproto/folders", eq("id", &inbox)).is_empty() {
+        fx.insert(
+            "mailproto/folders",
+            &[("id", text(&inbox)), ("mailbox", text(&fx.lea_box)), ("name", text("INBOX")), ("special", text("inbox"))],
+        );
+    }
+    let mut body = String::with_capacity(body_bytes);
+    while body.len() + 64 <= body_bytes {
+        body.push_str(&"x".repeat(62));
+        body.push_str("\r\n");
+    }
+    body.push_str(&"x".repeat(body_bytes - body.len()));
+    let raw = format!("Message-ID: <{id}@x>\r\nFrom: Kim <kim@x.test>\r\nTo: {local}@d.test\r\nSubject: hello\r\n\r\n{body}").into_bytes();
     let files = fx.h.cx().files().expect("the files service");
-    let blob = put_raw(&files, None, RawSource::Bytes(Bytes::from_static(raw)), 26_214_400).await.expect("the blob");
-    let message = test_id("m-lea");
+    let blob = put_raw(&files, None, RawSource::Bytes(Bytes::from(raw.clone())), 26_214_400).await.expect("the blob");
     let meta = CopyMeta {
-        id: message.clone(),
+        id: id.to_string(),
         direction: Direction::In,
         verdict: Verdict::Accept,
         score: 0.0,
@@ -462,19 +498,60 @@ async fn the_heir_gets_no_access_to_the_old_mail() {
     };
     let target = CopyTarget {
         mailbox: fx.lea_box.clone(),
-        delivered_to: Some(address("sales")),
+        delivered_to: Some(address(local)),
         state: StateTarget { folder: SpecialFolder::Inbox, seen: false, flagged: false },
     };
-    let folder = test_id("lea-inbox");
-    fx.insert(
-        "mailproto/folders",
-        &[("id", text(&folder)), ("mailbox", text(&fx.lea_box)), ("name", text("INBOX")), ("special", text("inbox"))],
-    );
     let (system, ids) = (fx.h.system(), ClockIds::new(fx.h.cx().clock()));
     let store = Store { data: &system, files: &files, settings: &fx.settings, ids: &ids };
     let limits = ParseLimits { max_parts: 256, max_text_bytes: 1 << 20, max_message_bytes: 26_214_400 };
-    let outcome = store_copy(store, &blob, &parse_message(raw, &limits), &target, &meta, &[]).expect("the copy");
-    assert!(matches!(&outcome, CopyOutcome::Stored { message: stored, .. } if *stored == message), "{outcome:?}");
+    let outcome = store_copy(store, &blob, &parse_message(&raw, &limits), &target, &meta, &[]).expect("the copy");
+    assert!(matches!(&outcome, CopyOutcome::Stored { message: stored, .. } if stored == id), "{outcome:?}");
+}
+
+/// Each message of the database: id → (`delivered_to`, `_version`).
+fn message_versions(fx: &Fx) -> BTreeMap<String, (Option<String>, Option<Value>)> {
+    fx.rows(MESSAGES, every_row())
+        .iter()
+        .map(|found| {
+            let id = text_of(found, "id").expect("an id").to_string();
+            (id, (text_of(found, "delivered_to").map(str::to_string), found.get("_version").cloned()))
+        })
+        .collect()
+}
+
+/// G226 (TinyCld's case; rulings 20 and 24 of the mail-gaps plan): a Keep delete of a user whose address got much mail
+/// closes the addresses and changes no message row. The harness caps the captured changes of one write at 256 KiB. A
+/// delete of the address set `delivered_to` to null in each message, and that rewrite counts at least the old and the
+/// new `body_text` of each row (2 × 2,048 bytes), so 100 messages are over the cap (as TinyCld's 23,000 rows are over
+/// 256 MiB). The assertion is that no message row changes, which holds at each count.
+#[tokio::test]
+async fn keep_closes_a_busy_address_and_writes_no_message() {
+    const MESSAGES_COUNT: usize = 100;
+    let fx = fixture(MailHarness::with_change_cap(&[], 262_144).await).await;
+    for n in 0..MESSAGES_COUNT {
+        copy_to(&fx, &test_id(&format!("busy-{n}")), "lea", 2_048).await;
+    }
+    let before = message_versions(&fx);
+    assert_eq!(before.len(), MESSAGES_COUNT, "the copies");
+    let answer = fx.delete_lea(None, false).await.expect("the delete");
+    assert_eq!(answer.packages, keep_counts());
+    assert_eq!(message_versions(&fx), before, "no message row changes");
+    for local in ["lea", "sales", "old"] {
+        let found = fx.rows(ADDRESSES, eq("id", &address(local)));
+        assert_eq!(found.len(), 1, "{local}@ stays");
+        assert_eq!(found[0].get("closed"), Some(&Value::Bool(true)), "{local}@ is closed");
+        assert_eq!(text_of(&found[0], "source"), Some("manual"), "{local}@");
+        assert_eq!(text_of(&found[0], "mailbox"), Some(fx.lea_box.as_str()), "{local}@ keeps its mailbox");
+    }
+}
+
+/// D6.2: the old mail of lea's personal mailbox stays, and hal reads none of it after the transfer. The twin: lea read
+/// it before.
+#[tokio::test]
+async fn the_heir_gets_no_access_to_the_old_mail() {
+    let fx = fixture(MailHarness::start(&[]).await).await;
+    let message = test_id("m-lea");
+    copy_to(&fx, &message, "sales", 8).await;
     assert!(fx.h.as_user(&fx.lea).get(MESSAGES, &message).expect("the read").is_some(), "the twin: lea reads it");
 
     fx.delete_lea(Some(&fx.hal), false).await.expect("the delete");
@@ -489,7 +566,7 @@ async fn the_heir_gets_no_access_to_the_old_mail() {
 /// the same counts.
 #[tokio::test]
 async fn a_dry_run_changes_no_mail_row() {
-    let fx = fixture().await;
+    let fx = fixture(MailHarness::start(&[]).await).await;
     let before = fx.snapshot();
     let dry = fx.delete_lea(Some(&fx.hal), true).await.expect("the dry run");
     assert!(dry.dry_run);
@@ -501,10 +578,11 @@ async fn a_dry_run_changes_no_mail_row() {
     assert_ne!(fx.snapshot(), before, "the twin: the real delete changes rows");
 }
 
-/// C6: a self-delete is Keep mode: the manual address of the leaver's personal mailbox goes and nobody gets it.
+/// C6: a self-delete is Keep mode: the manual address of the leaver's personal mailbox is closed (G226) and nobody gets
+/// it.
 #[tokio::test]
 async fn a_self_delete_closes_the_addresses() {
-    let fx = fixture().await;
+    let fx = fixture(MailHarness::start(&[]).await).await;
     let (sam, caller) = fx.h.signed_caller("member").await;
     let sam_box = test_id("box-sam");
     fx.personal("sam", &sam);
@@ -518,6 +596,7 @@ async fn a_self_delete_closes_the_addresses() {
         .expect("the delete does not hang")
         .expect("the self-delete");
     assert_eq!(answer.packages, counts(&[("addressesClosed", 1)]));
-    assert!(!fx.address_mailboxes().contains_key(&address("sam")));
+    assert_eq!(fx.address_mailboxes().get(&address("sam")), Some(&sam_box), "sam@ stays on sam's mailbox");
+    assert_eq!(fx.closed_source("sam"), (true, "manual".to_string()));
     assert_eq!(fx.members_of(&shared("sole")), before, "no member row changes");
 }

@@ -1385,7 +1385,8 @@ async fn each_rule_is_at_most_8_exists() {
     assert!(over.is_empty(), "rules over {}: {over:?}", ferrobase_data::MAX_EXISTS);
     let expected: BTreeMap<String, usize> = [
         ("addresses.create", 5),
-        ("addresses.delete", 4),
+        // G226 (ruling 21): one `exists` over the messages that name the address.
+        ("addresses.delete", 5),
         ("addresses.read", 0),
         ("addresses.update", 5),
         ("deliveries.read", 3),
@@ -1394,7 +1395,8 @@ async fn each_rule_is_at_most_8_exists() {
         ("domain_groups.read", 0),
         ("domain_groups.update", 0),
         ("domains.create", 0),
-        ("domains.delete", 0),
+        // G226 (ruling 23): an `exists` over the addresses with a join step on the messages.
+        ("domains.delete", 2),
         ("domains.read", 0),
         ("domains.update", 0),
         ("folders.create", 6),
@@ -1490,4 +1492,94 @@ async fn a_manager_reads_no_thread_subject_or_sender() {
     assert_eq!(serde_json::to_value(thread.get("senders")).expect("the JSON of the senders"), senders);
     let found = cat.find(THREADS, Some(&by_subject), &[], None).expect("a find");
     assert_eq!(found.len(), 1, "cat finds the thread by its subject");
+}
+
+/// Writes, with `system()`, the address `local`@ of the domain `domain` on `mailbox` with `source` and `closed`, and gives
+/// its id.
+fn insert_address(fx: &Fx, local: &str, domain: &str, mailbox: &str, source: &str, closed: bool) -> String {
+    let id = test_id(&format!("a-{local}"));
+    let fields = row(&[
+        ("id", text(&id)),
+        ("local_part", text(local)),
+        ("domain", text(domain)),
+        ("mailbox", text(mailbox)),
+        ("source", text(source)),
+        ("closed", Value::Bool(closed)),
+    ]);
+    fx.system().insert(ADDRESSES, fields).expect("the address");
+    id
+}
+
+/// Makes `fay` (a member, not a manager) an owner of `support`, and gives her id.
+fn fay_owns_support(fx: &Fx) -> String {
+    let fay = fx.h.make_user("fay", "member");
+    let owner = row(&[("id", text(&test_id("m-fay"))), ("mailbox", text(&fx.support)), ("user", text(&fay)), ("role", text("owner"))]);
+    fx.system().insert(MEMBERS, owner).expect("fay is an owner of support");
+    fay
+}
+
+/// G226 (rulings 21 and 22 of the mail-gaps plan): "remove address" of a client is the update `{closed: true}`, which
+/// changes no message; a delete of an address that a message names is refused, and a delete of an address that no
+/// message names passes. A manager (`ann`) and a shared owner (`fay`) close and reopen a `manual` address; a reader
+/// (`cat`) does not, and nobody closes a `rule` address.
+#[tokio::test]
+async fn a_client_closes_an_address_and_deletes_only_an_unnamed_one() {
+    let fx = fixture().await;
+    let named = insert_address(&fx, "named", &fx.domain, &fx.support, "manual", false);
+    let unnamed = insert_address(&fx, "unnamed", &fx.domain, &fx.support, "manual", false);
+    let by_rule = insert_address(&fx, "byrule", &fx.domain, &fx.support, "rule", false);
+    fx.system().update(MESSAGES, &fx.message, row(&[("delivered_to", text(&named))]), None).expect("the message names the address");
+    let version = stored(&fx, MESSAGES, &fx.message, "_version");
+    let fay_id = fay_owns_support(&fx);
+    let (ann, fay, cat) = (fx.user(&fx.ann), fx.user(&fay_id), fx.user(&fx.cat));
+    let close = |closed: bool| row(&[("closed", Value::Bool(closed))]);
+    passed(ann.update(ADDRESSES, &named, close(true), None), "ann closes the named address");
+    assert_eq!(stored(&fx, ADDRESSES, &named, "closed"), Some(Value::Bool(true)));
+    assert_eq!(stored(&fx, MESSAGES, &fx.message, "_version"), version, "the close changes no message");
+    assert_eq!(stored(&fx, MESSAGES, &fx.message, "delivered_to"), Some(text(&named)));
+    refused(ann.delete(ADDRESSES, &named, None), "ann deletes an address that a message names");
+    passed(ann.delete(ADDRESSES, &unnamed, None), "ann deletes an address that no message names");
+    passed(ann.update(ADDRESSES, &named, close(false), None), "ann reopens the address");
+    assert_eq!(stored(&fx, ADDRESSES, &named, "closed"), Some(Value::Bool(false)));
+    passed(fay.update(ADDRESSES, &fx.address_support, close(true), None), "fay, a shared owner, closes an address of support");
+    refused(cat.update(ADDRESSES, &named, close(true), None), "cat, a reader, closes an address");
+    refused(ann.update(ADDRESSES, &by_rule, close(true), None), "ann closes a rule address");
+    assert_eq!(stored(&fx, MESSAGES, &fx.message, "_version"), version, "no message changed");
+}
+
+/// G226 (ruling 23): a domain delete is refused while a message names an address of the domain; a domain whose
+/// addresses no message names deletes, with its addresses.
+#[tokio::test]
+async fn a_domain_that_mail_names_is_not_deleted() {
+    let fx = fixture().await;
+    let system = fx.system();
+    let (d2, d3) = (test_id("dom-2"), test_id("dom-3"));
+    for (id, name) in [(&d2, "two.test"), (&d3, "three.test")] {
+        system.insert(DOMAINS, row(&[("id", text(id)), ("name", text(name)), ("status", text("active"))])).expect("a domain");
+    }
+    let a2 = insert_address(&fx, "two", &d2, &fx.support, "manual", false);
+    insert_address(&fx, "three", &d3, &fx.support, "manual", false);
+    system.update(MESSAGES, &fx.message, row(&[("delivered_to", text(&a2))]), None).expect("the message names a2");
+    let ann = fx.user(&fx.ann);
+    refused(ann.delete(DOMAINS, &d2, None), "ann deletes a domain that mail names");
+    assert!(system.get(ADDRESSES, &a2).expect("a read").is_some(), "a2 stays");
+    passed(ann.delete(DOMAINS, &d3, None), "ann deletes a domain that no mail names");
+    let by_domain = ferrobase_data::Expr::Eq(
+        Box::new(ferrobase_data::Expr::Field("domain".into())),
+        Box::new(ferrobase_data::Expr::Value(Scalar::Text(d3.clone()))),
+    );
+    assert!(system.find(ADDRESSES, Some(&by_domain), &[], None).expect("a find").is_empty(), "the addresses of d3 go");
+}
+
+/// G226 (ruling 22): no user makes an identity on a closed address. The twin: bob makes one on an open address.
+#[tokio::test]
+async fn no_new_identity_on_a_closed_address() {
+    let fx = fixture().await;
+    let closed = insert_address(&fx, "gone", &fx.domain, &fx.support, "manual", true);
+    let identity = |id: &str, address: &str| {
+        row(&[("id", text(id)), ("user", text(&fx.bob)), ("address", text(address)), ("mailbox", text(&fx.support))])
+    };
+    let bob = fx.user(&fx.bob);
+    refused(bob.insert(IDENTITIES, identity(&test_id("id-gone"), &closed)), "bob makes an identity on a closed address");
+    passed(bob.insert(IDENTITIES, identity(&test_id("id-open"), &fx.address_support)), "bob makes one on an open address");
 }

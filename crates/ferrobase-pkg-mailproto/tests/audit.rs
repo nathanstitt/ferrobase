@@ -429,7 +429,7 @@ async fn members_addresses_and_domains_have_history() {
         entry("delete", &["mailbox", "user", "group_id", "role"], parent),
     ]);
     assert_eq!(fx.history(MEMBERS, &member), expected, "members");
-    let expected = BTreeSet::from([entry("create", &["local_part", "domain", "mailbox", "source"], Some(domain.as_str()))]);
+    let expected = BTreeSet::from([entry("create", &["local_part", "domain", "mailbox", "source", "closed"], Some(domain.as_str()))]);
     assert_eq!(fx.history(ADDRESSES, &address), expected, "addresses");
     let expected = BTreeSet::from([entry("create", &["name", "status", "coverage", "inbound", "outbound"], None)]);
     assert_eq!(fx.history(DOMAINS, &domain), expected, "domains");
@@ -479,8 +479,8 @@ async fn an_address_update_and_delete_and_a_domain_delete_have_history() {
     assert_eq!(fx.h.system().get(ADDRESSES, &kept).expect("the read"), None, "the domain delete removed its address");
 
     let parent = Some(domain.as_str());
-    let created = entry("create", &["local_part", "domain", "mailbox", "source"], parent);
-    let deleted = entry("delete", &["local_part", "domain", "mailbox", "group_id", "source"], parent);
+    let created = entry("create", &["local_part", "domain", "mailbox", "source", "closed"], parent);
+    let deleted = entry("delete", &["local_part", "domain", "mailbox", "group_id", "source", "closed"], parent);
     let expected = BTreeSet::from([created.clone(), entry("update", &["local_part"], parent), deleted.clone()]);
     assert_eq!(fx.history(ADDRESSES, &address), expected, "the changed and deleted address");
     assert_eq!(fx.history(ADDRESSES, &kept), BTreeSet::from([created, deleted]), "the address of the cascade");
@@ -491,6 +491,42 @@ async fn an_address_update_and_delete_and_a_domain_delete_have_history() {
         for row in fx.audit_rows(collection).into_iter().filter(|row| row.record == *record) {
             assert_eq!((row.actor_kind.as_str(), row.actor.as_deref()), ("user", Some(ann.as_str())), "{collection} {}", row.op);
         }
+    }
+}
+
+/// G226 (ruling 19 of the mail-gaps plan): a manager who closes an address (the "remove address" of a client) writes one
+/// `update` history row with only `closed`, by that manager; the reopen writes one more. The twin: a rename records
+/// only `local_part`.
+#[tokio::test]
+async fn an_address_close_has_history() {
+    let fx = fixture().await;
+    let (ann, ann_bearer) = fx.h.signed_user("admin").await;
+    let mut ann_socket = fx.socket(&ann_bearer).await;
+    let team = test_id("box-team");
+    let (domain, address) = (test_id("sales-domain"), test_id("sales-addr"));
+    let made = json!({"id": domain, "name": "sales.test"});
+    sync_write(&mut ann_socket, "w1", json!([{"op": "insert", "collection": DOMAINS, "row": made}])).await;
+    let made = json!({"id": address, "local_part": "sales", "domain": domain, "mailbox": team});
+    sync_write(&mut ann_socket, "w2", json!([{"op": "insert", "collection": ADDRESSES, "row": made}])).await;
+    let renamed = json!([{"op": "update", "collection": ADDRESSES, "id": address, "set": {"local_part": "deals"}}]);
+    sync_write(&mut ann_socket, "w3", renamed).await;
+    let closed = json!([{"op": "update", "collection": ADDRESSES, "id": address, "set": {"closed": true}}]);
+    sync_write(&mut ann_socket, "w4", closed).await;
+    let reopened = json!([{"op": "update", "collection": ADDRESSES, "id": address, "set": {"closed": false}}]);
+    sync_write(&mut ann_socket, "w5", reopened).await;
+
+    // The rows have one time (the test clock), so their order is not the order of the writes: compare sorted.
+    let one = |field: &str| BTreeSet::from([field.to_string()]);
+    let mut updates = fx.updates(ADDRESSES, &address);
+    updates.sort();
+    assert_eq!(updates, [one("closed"), one("closed"), one("local_part")]);
+    let rows: Vec<Stored> = fx.audit_rows(ADDRESSES).into_iter().filter(|row| row.record == address && row.op == "update").collect();
+    let mut closes: Vec<String> =
+        rows.iter().filter(|row| row.changes.get("closed").is_some()).map(|row| row.changes["closed"].to_string()).collect();
+    closes.sort();
+    assert_eq!(closes, ["[false,true]", "[true,false]"], "the close and the reopen");
+    for row in &rows {
+        assert_eq!((row.actor_kind.as_str(), row.actor.as_deref()), ("user", Some(ann.as_str())), "{}", row.changes);
     }
 }
 

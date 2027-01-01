@@ -1,8 +1,13 @@
 //! The offboard step of mail (plan offboard, D6; rulings C2, C5, C6): in the transaction of a user delete, the leaver's
-//! identities go, the `rule` addresses of the leaver's personal mailbox go, its `manual` addresses go to the personal
-//! mailbox of the new owner (Transfer) or go (Keep), and the new owner becomes an owner of each shared mailbox that has
+//! identities go; in Transfer mode the `rule` addresses of the leaver's personal mailbox go and its `manual` addresses go
+//! to the personal mailbox of the new owner; in Keep mode each `rule` and `manual` address of it is closed in place
+//! (`closed = true`, `source = 'manual'`, same mailbox). The new owner becomes an owner of each shared mailbox that has
 //! the leaver as its only owner (Transfer only). The old mail of the personal mailbox stays, and nobody gets access to
 //! it: the step adds no member row to the personal mailbox.
+//!
+//! Keep mode deletes no address (G226, ruling 20 of the mail-gaps plan): a delete sets `delivered_to` to null in each
+//! message that names the address, and for a busy address that rewrite is over the change cap of one write, so the whole
+//! user delete failed. A close writes one row. A closed row takes no mail and keeps its name; a manager can reopen it.
 //!
 //! The step reads only through [`OffboardContext::read`] (bound SQL under the layer of the package) and writes only
 //! through [`OffboardContext::write`]. Any other database handle sends a command to the writer, which runs this step,
@@ -36,8 +41,8 @@ const PERSONAL_ADDRESSES: &str = "SELECT a.\"id\", a.\"source\" FROM \"mailproto
      WHERE b.\"kind\" = 'personal' AND b.\"owner\" = ?1 ORDER BY a.\"id\"";
 
 /// The identities that the delete of the user ?1 removes: the user's own, and each identity (of any user) that sends
-/// from a personal mailbox of the user or with an address of it. Those addresses go or move to another mailbox, so an
-/// identity of them would name a mailbox that the address left.
+/// from a personal mailbox of the user or with an address of it. Those addresses are closed, go, or move to another
+/// mailbox, so an identity of them would send as a closed address or name a mailbox that the address left.
 const GONE_IDENTITIES: &str = "SELECT i.\"id\" FROM \"mailproto_identities\" i WHERE i.\"user\" = ?1 \
      OR i.\"mailbox\" IN (SELECT b.\"id\" FROM \"mailproto_mailboxes\" b WHERE b.\"kind\" = 'personal' AND b.\"owner\" = ?1) \
      OR i.\"address\" IN (SELECT a.\"id\" FROM \"mailproto_addresses\" a JOIN \"mailproto_mailboxes\" b ON b.\"id\" = a.\"mailbox\" \
@@ -159,12 +164,23 @@ fn ids_of(conn: &Connection, sql: &str, value: &str) -> rusqlite::Result<Vec<Str
 }
 
 /// The ops of the step and its counts (only the counts that are not zero). The identities go first, so that no
-/// cascade of an address delete removes an identity that the count did not see.
+/// cascade of an address delete removes an identity that the count did not see. Keep mode (no `heir`) closes each
+/// `rule` and `manual` address in place (`{closed: true, source: 'manual'}`) and deletes none: a delete would rewrite
+/// `delivered_to` of each message that names the address (G226, ruling 20). Transfer mode deletes the `rule` addresses
+/// and moves the `manual` ones.
 fn ops_of(found: &Found, heir: Option<&Heir>, ids: &dyn RowIds) -> Result<(Vec<Op>, OffboardCounts), OffboardError> {
     let (identities, addresses, members) = (collection(IDENTITIES)?, collection(ADDRESSES)?, collection(MEMBERS)?);
     let delete = |collection: &CollectionName, id: &str| Op::Delete { collection: collection.clone(), id: RowId::from(id.to_string()) };
+    let close = |id: &str| {
+        let set =
+            [("closed".to_string(), Value::Bool(true)), ("source".to_string(), Value::Text("manual".to_string()))].into_iter().collect();
+        Op::Update { collection: addresses.clone(), id: RowId::from(id.to_string()), set }
+    };
     let mut ops: Vec<Op> = found.identities.iter().map(|id| delete(&identities, id)).collect();
-    ops.extend(found.rule.iter().map(|id| delete(&addresses, id)));
+    match heir {
+        Some(_) => ops.extend(found.rule.iter().map(|id| delete(&addresses, id))),
+        None => ops.extend(found.rule.iter().map(|id| close(id))),
+    }
     let mut counts = OffboardCounts::new();
     let mut moved = 0;
     let mut closed = found.rule.len();
@@ -177,7 +193,7 @@ fn ops_of(found: &Found, heir: Option<&Heir>, ids: &dyn RowIds) -> Result<(Vec<O
             moved = found.manual.len();
         }
         None => {
-            ops.extend(found.manual.iter().map(|id| delete(&addresses, id)));
+            ops.extend(found.manual.iter().map(|id| close(id)));
             closed += found.manual.len();
         }
     }

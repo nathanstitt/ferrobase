@@ -142,9 +142,20 @@ pub struct SettingsPatch {
     /// The audit registrations of a package (a Rust decl), checked against the merged schema at start as the server
     /// checks them (`AuditSet::add`): a refused one stops the start of the test server.
     pub audit_registrations: Vec<ferrobase_data::AuditRegistration>,
+    /// The cap of the captured changes of one write ([`Options::max_change_bytes`]); `None` keeps the default of the
+    /// database.
+    pub max_change_bytes: Option<u64>,
 }
 
 impl SettingsPatch {
+    /// The patch with `bytes` as the cap of the captured changes of one write (see
+    /// [`SettingsPatch::max_change_bytes`]).
+    #[must_use]
+    pub fn max_change_bytes(mut self, bytes: u64) -> SettingsPatch {
+        self.max_change_bytes = Some(bytes);
+        self
+    }
+
     /// The patch with the audit log on `collection` (an address), for its `fields`, with no parent.
     #[must_use]
     pub fn audit(mut self, collection: &str, fields: &[&str]) -> SettingsPatch {
@@ -1332,6 +1343,7 @@ fn open_database_with(
         }),
         clock: Arc::new(clock.clone()),
         durability: ferrobase_data::Durability::Off,
+        max_change_bytes: patch.max_change_bytes.unwrap_or(ferrobase_data::DEFAULT_MAX_CHANGE_BYTES),
         ..Options::default()
     };
     let database = Database::open(&dir.join("db"), schema.clone(), options).expect("the database opens");

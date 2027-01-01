@@ -41,7 +41,7 @@ pub enum Recipient {
 pub enum RouteError {
     /// The domain is not a domain of the app with `inbound = true` (`550 5.7.1`).
     NotOurs,
-    /// No row and no catch-all, or a group with no member that can receive (`550 5.1.1`).
+    /// No row and no catch-all, a closed row, or a group with no member that can receive (`550 5.1.1`).
     Unknown,
     /// A read failed (`451 4.3.0`): the sender tries again. The text is the code of the failure; it holds no address.
     Lookup(String),
@@ -142,7 +142,8 @@ fn recipient_of(data: &PackageData, row: &Row) -> Result<Recipient, RouteError> 
 /// The recipient of `address` (spec 11.1). Blocking. `address` is any case: the whole address is made lower case, and the
 /// domain is made punycode. The steps: the domain must be a row with `inbound = true`; a role name (`postmaster`,
 /// `abuse`) or a sub-address of one goes to the row of the role name, else to the admins; an exact row; the base of a
-/// sub-address (the part before the first `plusSeparator`); the catch-all.
+/// sub-address (the part before the first `plusSeparator`); the catch-all. A closed row (G226) is `Unknown` at the exact,
+/// base and catch-all steps, with no fall-through to a later step; a closed role row goes to the admins.
 ///
 /// # Errors
 /// See [`RouteError`]. A failed read is `Lookup`, never `Unknown`.
@@ -159,24 +160,39 @@ pub fn resolve(data: &PackageData, settings: &MailSettings, address: &str) -> Re
     // RFC 5321 section 4.5.1: `postmaster@` reaches a person for each domain, also when a catch-all exists. Only the row of
     // the role name itself may take it, and the addresses rule lets only a manager write that name; a row that an owner
     // writes for a sub-address of it (`postmaster+x`) is never read.
+    // A closed role row goes to the admins as a missing one does: postmaster must reach someone (G226, ruling 22).
     if let Some(role) = role_of(&local, separator) {
         return match address_row(data, role, domain_id)? {
-            Some(row) => recipient_of(data, &row),
-            None => Ok(Recipient::Admins),
+            Some(row) if !is_closed(&row) => recipient_of(data, &row),
+            _ => Ok(Recipient::Admins),
         };
     }
+    // A closed exact or base row is final: the mail of a person who left must not go to the owner of the catch-all.
     if let Some(row) = address_row(data, &local, domain_id)? {
-        return recipient_of(data, &row);
+        return open_recipient(data, &row);
     }
     if let Some(base) = base
         && let Some(row) = address_row(data, base, domain_id)?
     {
-        return recipient_of(data, &row);
+        return open_recipient(data, &row);
     }
     match address_row(data, CATCH_ALL, domain_id)? {
-        Some(row) => recipient_of(data, &row),
+        Some(row) => open_recipient(data, &row),
         None => Err(RouteError::Unknown),
     }
+}
+
+/// True when the `addresses` row is closed (G226): it takes no mail and sends none.
+pub(crate) fn is_closed(row: &Row) -> bool {
+    row.get("closed") == Some(&Value::Bool(true))
+}
+
+/// The recipient of an `addresses` row, or `Unknown` when the row is closed.
+fn open_recipient(data: &PackageData, row: &Row) -> Result<Recipient, RouteError> {
+    if is_closed(row) {
+        return Err(RouteError::Unknown);
+    }
+    recipient_of(data, row)
 }
 
 /// The copies of one message (spec 11.2): one for each mailbox that the recipients reach, in the order of the first

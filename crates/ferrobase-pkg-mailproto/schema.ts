@@ -47,6 +47,7 @@ import {
 // - A manager reads each shared mailbox and its `members` rows, not its mail.
 // - A thread row has what a list row needs: the subject of the newest message and the names of the senders; a draft is
 //   in no thread.
+// - A closed address takes no mail and sends none; it stays, so each message keeps its `delivered_to`.
 // - The cost of each rule in `exists` (at most 8; a join step counts 2) is in the comment of the rule. `member` costs 3
 //   and `writer` costs 6. `states.update` and `folders.update` are at 8 of 8.
 
@@ -134,7 +135,18 @@ const domains = collection({
         read: aMailUser,
         create: manager,
         update: manager,
-        delete: manager,
+        // A domain delete is refused while a message names an address of the domain: its cascade would delete that
+        // address and so rewrite `delivered_to` of each such message (G226). To stop such a domain, a manager sets
+        // `inbound` and `outbound` to false and closes its addresses. [2]
+        delete: (row) =>
+            and(
+                manager(),
+                not(
+                    exists(addresses, (a) => eq(a.domain, row.id), {
+                        through: [messages, (m, a) => eq(m.delivered_to, a.id)],
+                    })
+                )
+            ),
     },
     fieldRules: {
         // The server checks the DNS of a domain; a client cannot mark a domain as checked.
@@ -234,6 +246,9 @@ const addresses = collection({
         mailbox: relation('mailboxes', { onDelete: 'cascade' }),
         group_id: relation('user_groups', { onDelete: 'cascade' }),
         source: enumOf(['manual', 'rule'], { required: true, default: 'manual' }),
+        // A closed address takes no mail and sends none, and it keeps its name (G226). It is how an address is
+        // removed: a delete would rewrite `delivered_to` of each message that names it. A manager reopens it.
+        closed: bool({ required: true, default: false }),
     },
     indexes: [{ fields: ['local_part', 'domain'], unique: true }, { fields: ['mailbox'] }, { fields: ['group_id'] }],
     rules: {
@@ -241,9 +256,17 @@ const addresses = collection({
         // An owner who is not a manager cannot take the catch-all, a role name or the email name of a user: those
         // addresses get the mail of the domain or of another user.
         create: (row) => and(managerOrSharedOwnerWrites(row), exactlyOne(row.mailbox, row.group_id)),
-        // The rows of coverage (`rule`) are the reconciler's (ruling 11): no client changes or deletes one.
+        // The rows of coverage (`rule`) are the reconciler's (ruling 11): no client changes or deletes one. "Remove
+        // address" is this update with `closed = true`; `closed = false` reopens the row.
         update: (row) => and(eq(row.source, 'manual'), managerOrSharedOwnerWrites(row), exactlyOne(row.mailbox, row.group_id)),
-        delete: (row) => and(eq(row.source, 'manual'), or(manager(), sharedOwner(row.mailbox))),
+        // A delete of an address that a message names is refused: it would rewrite `delivered_to` of each such message
+        // (G226). Such an address is closed instead; an address that no message names (a typo) deletes. [5]
+        delete: (row) =>
+            and(
+                eq(row.source, 'manual'),
+                or(manager(), sharedOwner(row.mailbox)),
+                not(exists(messages, (m) => eq(m.delivered_to, row.id)))
+            ),
     },
     fieldRules: {
         // Only the reconciler writes `rule` (ruling 11).
@@ -277,11 +300,12 @@ const profiles = collection({
     },
 })
 
-/** The user writes for themself, the address belongs to `mailbox`, and the user is a writer of it (not a guest). [7] */
+/** The user writes for themself, the address belongs to `mailbox` and is not closed, and the user is a writer of it (not
+ * a guest). [7] */
 function ownIdentity(row: { user: Operand; address: Operand; mailbox: Operand }) {
     return and(
         eq(row.user, user.id),
-        exists(addresses, (a) => and(eq(a.id, row.address), eq(a.mailbox, row.mailbox))),
+        exists(addresses, (a) => and(eq(a.id, row.address), eq(a.mailbox, row.mailbox), eq(a.closed, false))),
         writer(row.mailbox)
     )
 }
@@ -412,6 +436,8 @@ const messages = collection({
         { fields: ['thread', 'date'] },
         { fields: ['mailbox', 'received_at'] },
         { fields: ['raw'] },
+        // The `exists` of the address and domain delete rules, and the set-null cascade of an address delete.
+        { fields: ['delivered_to'] },
     ],
     search: { fields: ['subject', 'from_address', 'from_name', 'to_text', 'body_text', 'attachment_text'], analyzer: 'words' },
     rules: {

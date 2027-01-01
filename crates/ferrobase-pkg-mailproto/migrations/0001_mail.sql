@@ -2,6 +2,7 @@
 -- up
 CREATE TABLE "mailproto_addresses" (
     "id" TEXT PRIMARY KEY NOT NULL,
+    "closed" INTEGER NOT NULL DEFAULT 0 CONSTRAINT "ck_mailproto_addresses_closed" CHECK ("closed" IN (0, 1)),
     "domain" TEXT NOT NULL REFERENCES "mailproto_domains"("id") ON DELETE CASCADE,
     "group_id" TEXT REFERENCES "user_groups"("id") ON DELETE CASCADE,
     "local_part" TEXT NOT NULL,
@@ -145,6 +146,7 @@ CREATE INDEX "ix_mailproto_messages:mailbox,message_id" ON "mailproto_messages" 
 CREATE INDEX "ix_mailproto_messages:thread,date" ON "mailproto_messages" ("thread", "date");
 CREATE INDEX "ix_mailproto_messages:mailbox,received_at" ON "mailproto_messages" ("mailbox", "received_at");
 CREATE INDEX "ix_mailproto_messages:raw" ON "mailproto_messages" ("raw");
+CREATE INDEX "ix_mailproto_messages:delivered_to" ON "mailproto_messages" ("delivered_to");
 CREATE INDEX "ix_mailproto_messages:_seq" ON "mailproto_messages" ("_seq");
 CREATE VIRTUAL TABLE "_mailproto_messages:fts" USING fts5(
     "subject", "from_address", "from_name", "to_text", "body_text", "attachment_text",

@@ -235,7 +235,8 @@ pub const DECL: PackageDecl = PackageDecl {
         // Each field of the row, also the `rule` rows that the reconciler writes (by `system`).
         AuditDecl {
             collection: "addresses",
-            fields: &["local_part", "domain", "mailbox", "group_id", "source"],
+            // `closed` (G226): the log records who closed or reopened an address, and when.
+            fields: &["local_part", "domain", "mailbox", "group_id", "source", "closed"],
             redact: &[],
             parent: Some("domain"),
             readers: AuditReaders::Managers,
