@@ -1036,8 +1036,8 @@ impl PackageContext {
         self
     }
 
-    /// The changes of the package's collections and of `user_groups` and `group_members` after `after` (ruling 11); not of
-    /// `users`. `None` when the binary gave no database.
+    /// The changes of the package's collections and of `user_groups`, `group_members` and `users` after `after` (ruling
+    /// 11; G203). `None` when the binary gave no database.
     #[must_use]
     pub fn follow(&self, after: u64) -> Option<Follow> {
         self.follow.as_ref().map(|database| Follow::new(database.clone(), &self.package, after))

@@ -3,8 +3,8 @@
 //! old address of a user whose `email_name` changed as a `manual` address, and it logs each shared mailbox with no owner.
 //! It makes the six special folders of each mailbox, personal and shared. It deletes no draft: a draft is shared by the
 //! members of its mailbox, so a draft whose author left the mailbox, or has no author, stays. Each run does these steps:
-//! the start, the hourly run, a follow batch and the route. At the route `POST /api/mailproto/reconcile` it also
-//! computes the counters of each mailbox again.
+//! the start, the hourly run, a follow batch (also after a change of `users`) and the route. At the route
+//! `POST /api/mailproto/reconcile` it also computes the counters of each mailbox again.
 //!
 //! At most one run is in progress for an instance at one time. A request that comes during a run waits for one more run,
 //! which starts after the run in progress ends; each request that comes during that same run waits for that run too, so
@@ -59,7 +59,7 @@ pub enum ReconcileReason {
     Start,
     /// The hourly run (the database clock).
     Hourly,
-    /// A follow batch of mail or group rows (Task 8b).
+    /// A follow batch of mail, group or user rows (Task 8b; G203).
     Changes,
     /// The route `POST /api/mailproto/reconcile` of a manager.
     Route,

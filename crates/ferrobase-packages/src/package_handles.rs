@@ -301,9 +301,9 @@ impl PackagePush {
     }
 }
 
-/// The core collections that a follow covers next to the package's own collections (ruling 11): the groups and their
-/// members. `users` is not in the list: a package does not see the changes of the accounts.
-pub const FOLLOWED_CORE: [&str; 2] = ["user_groups", "group_members"];
+/// The core collections that a follow covers next to the package's own collections (ruling 11; G203): the groups, their
+/// members and `users`. The rows hold no secret, and a Rust package reads them with full authority already.
+pub const FOLLOWED_CORE: [&str; 3] = ["user_groups", "group_members", "users"];
 
 /// The changes of one [`Follow::next`].
 #[derive(Debug, Clone, PartialEq)]
