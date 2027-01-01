@@ -72,6 +72,9 @@ export type CompiledField =
           onDelete: OnDelete
           required: boolean
           offboard?: 'reassign'
+          // `drain: true`: only with `onDelete: 'setNull'`. A delete of the target row with many such rows nulls them in
+          // separate commits before it deletes the row.
+          drain?: true
           default?: unknown
           read?: Condition
           write?: Condition
@@ -530,6 +533,15 @@ type RelationOptions<T extends string> = FieldOptions<string> & {
     onDelete?: OnDelete
     /** A user delete with a transfer writes the new user into the field of each row that names the deleted user. */
     offboard?: T extends CoreUsers ? 'reassign' : never
+    /**
+     * Only with `onDelete: 'setNull'` (any other action is refused when the schema is built). For a relation that very
+     * many rows can have to one target row. With `drain: true`, a delete of the target row that more rows point to than
+     * one chunk (`writes.drainChunkRows`) is not one transaction: the server answers the delete at once, then sets the
+     * field of those rows to null in separate commits, and deletes the target row last. Until then the target row
+     * stays, and other clients see the rows change before it goes. A delete with fewer rows is one transaction, as
+     * with no `drain`.
+     */
+    drain?: boolean
 }
 
 /** A link to a row of `target`: a collection of this schema by its name, else a core collection (`'users'`). */
@@ -545,6 +557,9 @@ export function relation<const T extends string, O extends RelationOptions<T> = 
     }
     if (options?.offboard !== undefined) {
         compiled.offboard = options.offboard
+    }
+    if (options?.drain === true) {
+        compiled.drain = true
     }
     // `spec` gives the same plain object as for every field: the target is a phantom type, as the value type is.
     return spec(withDefault(compiled, options), options?.unique) as FieldSpec<string, IsRequired<O>, HasDefault<O>, 'equality'> & RelationSpec<T>
@@ -1151,6 +1166,19 @@ function refuseOffboardOnLocalUsers(compiled: CompiledSchema): void {
 const MAX_VALUE_FIELD_BYTES = 16 * 1_048_576
 
 /** Refuses, as the server does, a `maxBytes` of a text or json field that is not an integer from 1 to 16 MiB. */
+/**
+ * Refuses, as the server does and with its text, `drain: true` on a field that is not a relation with
+ * `onDelete: 'setNull'`. The types refuse it too, but a JS schema skips them.
+ */
+function refuseBadDrain(collectionName: string, fieldName: string, field: CompiledField): void {
+    if ((field as { drain?: unknown }).drain !== true) {
+        return
+    }
+    if (field.type !== 'relation' || field.onDelete !== 'setNull') {
+        throw new Error(`collection "${collectionName}", field "${fieldName}": drain is only for a relation with onDelete setNull`)
+    }
+}
+
 function refuseBadMaxBytes(collectionName: string, fieldName: string, field: CompiledField): void {
     if ((field.type !== 'text' && field.type !== 'json') || field.maxBytes === undefined) {
         return
@@ -1228,6 +1256,7 @@ export function collection<F extends FieldMap, R = {}, const X extends TextField
             refuseUncarriable(`collection "${name}": the field name`, fieldName)
             fields[fieldName] = { ...field.compiled }
             refuseBadOffboard(name, fieldName, fields[fieldName])
+            refuseBadDrain(name, fieldName, fields[fieldName])
             refuseBadMaxBytes(name, fieldName, fields[fieldName])
             if (field.unique) {
                 indexes.push({ fields: [fieldName], unique: true })

@@ -1560,6 +1560,109 @@ fn offboard_fields_are_listed_in_package_table_field_order() {
     assert_eq!(listed, expected);
 }
 
+/// A relation field with `onDelete` and, for `drain`, the key.
+fn relation_to(target: &str, on_delete: &str, drain: bool) -> String {
+    let drain = if drain { r#","drain":true"# } else { "" };
+    format!(r#"{{"type":"relation","target":"{target}","onDelete":"{on_delete}","required":false{drain}}}"#)
+}
+
+/// The drain paths of `target` as text: `child.field` and the cascade chain from the target down, `collection.field`.
+fn drains_of(schema: &Schema, target: &str) -> Vec<(String, Vec<String>)> {
+    let target = CollectionName::parse(target).unwrap();
+    schema
+        .drains(&target)
+        .into_iter()
+        .map(|path| (format!("{}.{}", path.child, path.field), path.via.iter().map(|(c, f)| format!("{c}.{f}")).collect()))
+        .collect()
+}
+
+/// `domains` <- `addresses.domain` (cascade) <- `messages.delivered_to` (set-null, drain): a delete of a domain drains
+/// the messages of its addresses, and a delete of an address its own messages.
+#[test]
+fn the_drain_paths_follow_the_cascade_relations_down_from_the_target() {
+    let json = collections(&[
+        ("domains", ""),
+        ("addresses", &format!(r#""domain":{}"#, relation_to("domains", "cascade", false))),
+        (
+            "messages",
+            &format!(
+                r#""delivered_to":{},"first_domain":{},"plain":{}"#,
+                relation_to("addresses", "setNull", true),
+                relation_to("domains", "setNull", true),
+                relation_to("addresses", "setNull", false)
+            ),
+        ),
+    ]);
+    let schema = Schema::from_compiled(&package("mail"), &json).unwrap();
+    assert_eq!(drains_of(&schema, "mail/addresses"), vec![("mail/messages.delivered_to".to_string(), vec![])]);
+    assert_eq!(
+        drains_of(&schema, "mail/domains"),
+        vec![
+            ("mail/messages.first_domain".to_string(), vec![]),
+            ("mail/messages.delivered_to".to_string(), vec!["mail/addresses.domain".to_string()]),
+        ],
+        "a level before the levels below it; a field with no drain key is left out"
+    );
+    assert_eq!(drains_of(&schema, "mail/messages"), vec![]);
+}
+
+/// A cascade chain that comes back to a collection of the chain ends there.
+#[test]
+fn a_cascade_cycle_ends_a_drain_path() {
+    let json = collections(&[
+        ("xs", &format!(r#""y":{}"#, relation_to("ys", "cascade", false))),
+        ("ys", &format!(r#""x":{}"#, relation_to("xs", "cascade", false))),
+        ("nodes", &format!(r#""parent":{}"#, relation_to("nodes", "cascade", false))),
+        (
+            "notes",
+            &format!(
+                r#""x":{},"y":{},"node":{}"#,
+                relation_to("xs", "setNull", true),
+                relation_to("ys", "setNull", true),
+                relation_to("nodes", "setNull", true)
+            ),
+        ),
+    ]);
+    let schema = Schema::from_compiled(&package("demo"), &json).unwrap();
+    assert_eq!(
+        drains_of(&schema, "demo/xs"),
+        vec![("demo/notes.x".to_string(), vec![]), ("demo/notes.y".to_string(), vec!["demo/ys.x".to_string()])]
+    );
+    assert_eq!(drains_of(&schema, "demo/nodes"), vec![("demo/notes.node".to_string(), vec![])]);
+}
+
+/// The drain fields of a merged schema stay with their collections, also across packages.
+#[test]
+fn the_drain_paths_cross_a_package() {
+    let mut schema = Schema::from_compiled(&package("mail"), &collections(&[("addresses", "")])).unwrap();
+    let crm = collections(&[("leads", &format!(r#""address":{}"#, relation_to("mail/addresses", "setNull", true)))]);
+    let peers = ferrobase_data::Peers { required: [package("mail")].into(), ..Default::default() };
+    schema.merge(Schema::from_compiled_with_peers(&package("crm"), &crm, &peers).unwrap()).unwrap();
+    assert_eq!(drains_of(&schema, "mail/addresses"), vec![("crm/leads.address".to_string(), vec![])]);
+}
+
+#[test]
+fn drain_needs_a_relation_with_on_delete_set_null() {
+    let cases = [
+        ("a cascade relation", relation_to("notes", "cascade", true)),
+        ("a restrict relation", relation_to("notes", "restrict", true)),
+        ("a text field", r#"{"type":"text","required":false,"drain":true}"#.to_string()),
+    ];
+    for (case, field) in cases {
+        let json = collections(&[("notes", ""), ("things", &format!(r#""note":{field}"#))]);
+        let error = match Schema::from_compiled(&package("notes"), &json) {
+            Ok(schema) => panic!("{case}: accepted: {schema:?}"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), "schema_invalid", "{case}: {error}");
+        assert!(error.to_string().contains("drain is only for a relation with onDelete setNull"), "{case}: {error}");
+    }
+    // `drain: false` is the same as no key.
+    let off = r#"{"type":"relation","target":"notes","onDelete":"cascade","required":false,"drain":false}"#;
+    let schema = Schema::from_compiled(&package("notes"), &collections(&[("notes", ""), ("things", &format!(r#""note":{off}"#))])).unwrap();
+    assert_eq!(drains_of(&schema, "notes/notes"), vec![]);
+}
+
 #[test]
 fn offboard_needs_a_relation_to_core_users() {
     let cases = [

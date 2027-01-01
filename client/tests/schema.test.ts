@@ -226,6 +226,51 @@ describe('compiled schema', () => {
         expect(Object.keys(compiled.collections.all?.fields.f ?? {})).toEqual(['type', 'values', 'required'])
     })
 
+    it('relation drain compiles to the key, and is left out when it is not true', () => {
+        const { compiled } = defineSchema({
+            folders: collection({ fields: {} }),
+            links: collection({
+                fields: {
+                    folder: relation('folders', { onDelete: 'setNull', drain: true }),
+                    other: relation('folders', { onDelete: 'setNull', drain: false }),
+                    plain: relation('folders', { onDelete: 'setNull' }),
+                },
+            }),
+        })
+        expect(compiled.collections.links?.fields.folder).toEqual({
+            type: 'relation',
+            target: 'folders',
+            onDelete: 'setNull',
+            required: false,
+            drain: true,
+        })
+        for (const name of ['other', 'plain']) {
+            expect(new Set(Object.keys(compiled.collections.links?.fields[name] ?? {}))).toEqual(new Set(['type', 'target', 'onDelete', 'required']))
+        }
+    })
+
+    it('drain on a relation that is not setNull, or on another field, throws with the text of the server', () => {
+        const refusal = /^collection "links", field "folder": drain is only for a relation with onDelete setNull$/
+        for (const onDelete of ['cascade', 'restrict'] as const) {
+            const build = () =>
+                defineSchema({
+                    folders: collection({ fields: {} }),
+                    links: collection({ fields: { folder: relation('folders', { onDelete, drain: true } as never) } }),
+                })
+            expect(build, onDelete).toThrow(refusal)
+        }
+        // The default of `onDelete` is `restrict`.
+        expect(() =>
+            defineSchema({
+                folders: collection({ fields: {} }),
+                links: collection({ fields: { folder: relation('folders', { drain: true } as never) } }),
+            })
+        ).toThrow(refusal)
+        // A JS schema skips the types: the key on a field that is not a relation.
+        const handMade = { compiled: { type: 'text', required: false, drain: true }, unique: false } as never
+        expect(() => defineSchema({ links: collection({ fields: { folder: handMade } }) })).toThrow(refusal)
+    })
+
     it('relation offboard reassign compiles to the key', () => {
         const { compiled } = defineSchema({
             tasks: collection({

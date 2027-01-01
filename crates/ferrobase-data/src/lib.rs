@@ -137,8 +137,8 @@ pub use scalar::{
     MAX_DATE, MAX_INT, MAX_JSON_DEPTH, NotAScalar, Row, Scalar, SessionKindValue, SessionValues, StoredJson, StoredValueError, User, Value,
 };
 pub use schema::{
-    Collection, Extractor, Field, FieldType, FileOptions, FilterSql, Index, OnDelete, Peers, Rules, Schema, SchemaError, YjsOptions,
-    YjsText, index_name,
+    Collection, DrainPath, Extractor, Field, FieldType, FileOptions, FilterSql, Index, OnDelete, Peers, Rules, Schema, SchemaError,
+    YjsOptions, YjsText, index_name,
 };
 pub use search::{
     Analyzer, CheckedSearch, IndexNames, IndexObjects, MAX_SEARCH_FIELDS, MAX_SEARCH_OPS, MAX_SEARCH_TERMS, MAX_SEARCH_TEXT_BYTES,

@@ -177,7 +177,7 @@ Expected: PASS.
 **Files:**
 - Modify: `client/src/schema.ts` (the relation options at :528-547, the compiled field at :72-74, a refusal next to `offboardRefusal` at :1104)
 - Modify: `crates/ferrobase-data/src/schema.rs` (`FieldType::Relation` at :222, the parse at :1285-1300, the field check at :1370)
-- Modify: `crates/ferrobase-pkg-mailproto/schema.ts` (:387 `delivered_to`, :388 `sent_by`) and its `schema.compiled.json`
+- Not changed: the mailproto schema. Mailproto keeps `delivered_to` and `sent_by` with no `drain` (owner decision for G226, 2027-01-01: lane mail-gaps builds the closed address). No package of this repository sets `drain` yet.
 - Test: the schema tests of the client and of `ferrobase-data` that hold the `offboard` option tests
 
 **Interfaces:**
@@ -196,8 +196,8 @@ Expected: PASS.
 
 - [ ] **Step 1: Write the failing tests:** `drain` compiles to the key; it is refused with `cascade` and with `restrict` (client and server, same text); `drains` of the example above gives the one path; a direct relation gives an empty `via`; a cascade cycle ends.
 - [ ] **Step 2: Run them; they fail** (`cargo test -p ferrobase-data --lib schema::` and the client schema test).
-- [ ] **Step 3: Build it.** Set `drain: true` on `messages.delivered_to` and `messages.sent_by` of mailproto and compile its schema again.
-- [ ] **Step 4: Run the tests of Step 2, and `cargo test -p ferrobase-pkg-mailproto`.** Expected: PASS.
+- [ ] **Step 3: Build it.** The set of drain fields is kept in the `Schema`, apart from `FieldType`, as the `offboard` fields are.
+- [ ] **Step 4: Run the tests of Step 2.** Expected: PASS.
 - [ ] **Step 5: Commit** (`feat(schema): the relation option drain for onDelete setNull`)
 
 ### Task 5: The table `_drains`, the accept and the steps
@@ -270,13 +270,11 @@ Expected: PASS.
 
 **Files:**
 - Test: a client test next to the delete tests of `client/tests` (server fixture with a `drain` relation and `--writes-drain-chunk-rows 2`)
-- Test: `crates/ferrobase-pkg-mailproto/tests` (the file that holds the address delete tests)
+- No mailproto test: mailproto does not set `drain`. The nested path (domain, addresses, messages) is a test of Task 5 on a fixture schema.
 - Modify: the README of `ferrobase-data` (section "What bounds the memory of one write"), the design spec section of the relations, the TypeScript doc comment of `drain`
 
 - [ ] **Step 1: Write the tests.**
   - Client, `a_delete_that_drains_shows_the_row_until_its_delete_event`: the `delete` promise resolves; the row is in the live list after the answer; the row leaves the list when the delete event comes; no error is raised.
-  - Mailproto, `a_delete_of_an_address_with_many_messages_drains` (chunk 10, 25 messages of 2 kB): the answer is success; after the steps the address is gone and each message has `delivered_to` null.
-  - Mailproto, `a_delete_of_a_domain_drains_the_messages_of_its_addresses`: the nested path.
 - [ ] **Step 2: Run them.** If the client test fails, fix the client at the cause (the row must come back from the server state with no error).
 - [ ] **Step 3: Write the documents:** what `drain` does, the 3 accepted costs of the Global Constraints, the unique-value case (Review Focus 9), the setting `writes.drainChunkRows`, and that the user delete of the offboard does not drain.
 - [ ] **Step 4: Run the full checks one time**
@@ -284,4 +282,4 @@ Expected: PASS.
 Run: `cargo fmt --check`, `cargo clippy --workspace --all-targets`, `cargo test --workspace`, and the client test suite
 Expected: no warning, no failure.
 
-- [ ] **Step 5: Commit** (`test: the drain in the client and in mailproto; docs`), push, open the PR with a short description.
+- [ ] **Step 5: Commit** (`test: the drain in the client; docs`), push, open the PR with a short description.
