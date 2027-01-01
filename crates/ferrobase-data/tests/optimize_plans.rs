@@ -560,7 +560,9 @@ fn a_reader_with_older_statistics_is_not_reused() {
     // a reader in use keeps its snapshot through an optimize, and is closed when it comes back
     assert_eq!(db.idle_readers_for_tests(), 1);
     db.read_for_tests(|_| {
-        add_pairs(&db, (0..100_000).map(|n| (format!("r{n:06}"), format!("c{n}"), format!("d{n}"))).collect());
+        // 10,200 rows grow about 30 times: SQLite's 10x rule reads a rough size estimate, and a growth just past 10
+        // times did not analyze `t_pairs` again
+        add_pairs(&db, (0..300_000).map(|n| (format!("r{n:06}"), format!("c{n}"), format!("d{n}"))).collect());
         let report = db.optimize_now().unwrap();
         assert!(report.tables_analyzed >= 1, "{report:?}");
         Ok(())
@@ -682,7 +684,7 @@ fn a_small_write_runs_no_optimize() {
 }
 
 /// SQLite writes no statistics for an empty table, so each debug pass lists it again. A growth check that changed no
-/// statistics must not flush the pooled readers, and logs at `debug` only.
+/// statistics must not flush the pooled readers, logs at `debug` only, and counts no analyzed table.
 #[test]
 fn a_growth_check_with_no_new_statistics_is_quiet() {
     let dir = ferrobase_testlog::private_tempdir();
@@ -694,14 +696,18 @@ fn a_growth_check_with_no_new_statistics_is_quiet() {
         let events = log.events_named("sql_optimize");
         assert_eq!(events.len(), 1, "{:#?}", log.events);
         assert_eq!(events[0].field("reason"), Some("growth"));
-        events[0].level
+        (events[0].level, events[0].field("tables_analyzed").map(str::to_string))
     };
-    assert_eq!(growth(0), tracing::Level::INFO, "the table got its first statistics");
+    let (level, analyzed) = growth(0);
+    assert_eq!(level, tracing::Level::INFO, "the table got its first statistics");
+    assert_eq!(analyzed.as_deref(), Some("1"), "only `t_items` got statistics");
     // the reader of the pool after this read is of the newest statistics
     parent_plan(&db);
     let opened = db.readers_opened_for_tests();
 
-    assert_eq!(growth(1_000), tracing::Level::DEBUG, "the table did not grow 10 times");
+    let (level, analyzed) = growth(1_000);
+    assert_eq!(level, tracing::Level::DEBUG, "the table did not grow 10 times");
+    assert_eq!(analyzed.as_deref(), Some("0"), "the empty table that each pass lists is not counted");
     parent_plan(&db);
     assert_eq!(db.readers_opened_for_tests(), opened, "the check closed the pooled reader");
 }

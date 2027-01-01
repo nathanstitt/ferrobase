@@ -208,8 +208,8 @@ pub const TRIM_INTERVAL: Duration = Duration::from_secs(3600);
 pub const OPTIMIZE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 
 /// The writer checks the statistics after the write that brings the changed rows since its last check to this number
-/// (write batches, transactions, raw writes, system writes and offboard writes; not `with_writer` closures). Without it, a table that a large import fills on its first day keeps
-/// the plans of a small table until the daily run.
+/// (write batches, transactions, raw writes, system writes and offboard writes; not `with_writer` closures). Without
+/// it, a table that a large import fills on its first day keeps the plans of a small table until the daily run.
 pub const OPTIMIZE_GROWTH_ROWS: usize = 1_000;
 
 /// The time of the writer: for the `at` of tombstones and write keys, for the trim, and for the job runner (plan 2, E1).
@@ -637,7 +637,8 @@ pub struct OptimizeReport {
     pub stat_rows_before: u64,
     /// The rows of `sqlite_stat1` after the run.
     pub stat_rows_after: u64,
-    /// The tables that the run analyzed: the `ANALYZE` statements of its debug pass.
+    /// The tables whose rows of `sqlite_stat1` the run added, changed or removed. A table that the debug pass lists but
+    /// whose statistics stay the same (an empty table gets no statistics) is not counted.
     pub tables_analyzed: usize,
     /// The time of the run.
     pub duration: Duration,
@@ -5673,14 +5674,22 @@ fn statistics(conn: &Connection) -> rusqlite::Result<Vec<StatRow>> {
     rows.collect()
 }
 
+/// The tables that have a row in one of the two contents of `sqlite_stat1` and not in the other.
+fn changed_tables(before: &[StatRow], after: &[StatRow]) -> usize {
+    let before: BTreeSet<&StatRow> = before.iter().collect();
+    let after: BTreeSet<&StatRow> = after.iter().collect();
+    before.symmetric_difference(&after).map(|(table, _, _)| table).collect::<BTreeSet<_>>().len()
+}
+
 /// `PRAGMA optimize` on the writer (design 9 of plan user-sql-read), outside a write batch: it writes only
 /// `sqlite_stat1`, which the change capture does not see (no preupdate hook and no trigger runs on it), so it makes no
 /// change row, no sequence number and no commit. `analysis_limit` bounds the rows that `ANALYZE` reads per index.
 ///
 /// The mask `0x10002` checks every table, not only those that this connection's planner marked: the writer seldom plans
 /// the reads, so the default mask would re-analyze almost nothing after the first run. A debug pass (`0x10003`) first
-/// lists the `ANALYZE` statements that the run would make; when it lists one, the run follows and `generation` goes up, so
-/// that no pooled reader plans with the statistics of before (`Database::take_reader`).
+/// lists the `ANALYZE` statements that the run would make; when it lists one, the run follows. When the run changed
+/// `sqlite_stat1`, `generation` goes up, so that no pooled reader plans with the statistics of before
+/// (`Database::take_reader`).
 ///
 /// It runs in the auth scope: it is the writer's own work, not server code, and the guard refuses a pragma that sets a
 /// value and an `ANALYZE` of a private table. No statement is cached, so nothing that the scope let pass is found again
@@ -5689,29 +5698,29 @@ fn optimize(conn: &Connection, scope: &ScopeFlag, generation: &AtomicU64, reason
     let started = Instant::now();
     let stat_rows_before = stat_rows(conn)?;
     let growth = matches!(reason, OptimizeReason::Growth);
-    let (tables_analyzed, changed) = {
+    let tables_analyzed = {
         let _scope = scope.enter();
         conn.execute_batch("PRAGMA analysis_limit = 1000")?;
-        let planned: Vec<String> = {
+        let planned = {
             let mut debug = conn.prepare("PRAGMA optimize = 0x10003")?;
-            let rows = debug.query_map([], |row| row.get::<_, String>(0))?;
-            rows.collect::<rusqlite::Result<_>>()?
+            let mut rows = debug.query([])?;
+            rows.next()?.is_some()
         };
-        let mut changed = !planned.is_empty();
-        if changed {
-            // SQLite writes no statistics for an empty table, so each pass lists it again. A growth check comes often:
-            // it compares the statistics, so that such a table does not close the pooled readers each time.
-            let before = if growth { Some(statistics(conn)?) } else { None };
+        if planned {
+            // SQLite writes no statistics for an empty table, so each pass lists it again. The run compares the
+            // statistics, so that such a table does not close the pooled readers each time and is not counted.
+            let before = statistics(conn)?;
             conn.execute_batch("PRAGMA optimize = 0x10002")?;
-            if let Some(before) = before {
-                changed = statistics(conn)? != before;
-            }
-            if changed {
+            let changed = changed_tables(&before, &statistics(conn)?);
+            if changed > 0 {
                 generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
+            changed
+        } else {
+            0
         }
-        (planned.len(), changed)
     };
+    let changed = tables_analyzed > 0;
     let stat_rows_after = stat_rows(conn)?;
     let duration = started.elapsed();
     macro_rules! log_optimize {
