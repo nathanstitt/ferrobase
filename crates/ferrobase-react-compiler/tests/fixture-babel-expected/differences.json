@@ -98,8 +98,8 @@
     "example/app/index.tsx": {
         "reason": "In `useQueue`, a `useMemo` with the dependency `writeQueue` makes `run = latestOnly(...)` and returns a callback over it. The plugin gives the `latestOnly(...)` call a scope of its own with no dependency (made one time, a sentinel check), and then the callback a scope that depends on `writeQueue`; the crate keeps the call and the callback in one scope that depends on `writeQueue`, as the source's `useMemo` says. So the plugin has one slot more (16 and 15), and every later slot index is one higher. At run time the crate makes `run` again when the queue changes, and the plugin keeps the first `run`; the example's queue does not change while the page is mounted. Not a version gap: not checked whether a later plugin revision merges the scopes.",
         "text": {
-            "rust": [15, 18, 5, 20, 38, 9, 2, 4, 2, 5, 46, 3, 6, 4, 4, 17, 2, 3, 3, 2, 4, 4, 2, 2, 5, 4, 2, 110],
-            "babel": [16, 18, 5, 20, 38, 9, 2, 4, 2, 5, 46, 3, 6, 4, 4, 17, 2, 3, 3, 2, 4, 4, 2, 2, 5, 4, 2, 110],
+            "rust": [15, 18, 5, 20, 38, 9, 2, 4, 2, 5, 46, 3, 6, 4, 4, 17, 2, 3, 3, 2, 4, 4, 2, 2, 5, 4, 2, 114],
+            "babel": [16, 18, 5, 20, 38, 9, 2, 4, 2, 5, 46, 3, 6, 4, 4, 17, 2, 3, 3, 2, 4, 4, 2, 2, 5, 4, 2, 114],
             "lines": [
                 "rust: const $ = _c(15);",
                 "babel: const $ = _c(16);",
@@ -177,19 +177,19 @@
                 "rust: return t5;",
                 "babel: return t6;"
             ],
-            "rust_hash": "e5629f25644ee008"
+            "rust_hash": "5f9a0b0c9529b2d1"
         }
     },
     "example/app/_layout.tsx": {
         "reason": "In a compiled function with no memo cache (the compiler only moves its callbacks out), the crate keeps the return type annotation and Babel removes it; the type has no effect at run time. Not a version gap.",
         "text": {
-            "rust": [1, 7, 7],
-            "babel": [1, 7, 7],
+            "rust": [1, 4, 2, 7],
+            "babel": [1, 4, 2, 7],
             "lines": [
                 "rust: function useShownUser(): string | null {",
                 "babel: function useShownUser() {"
             ],
-            "rust_hash": "b7ee6c47a42a3f07"
+            "rust_hash": "6b30269ba09b8ce8"
         }
     },
     "example/lib/db.ts": {

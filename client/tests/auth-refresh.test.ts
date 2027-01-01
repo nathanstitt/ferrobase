@@ -3,7 +3,7 @@
 // server's access tokens live 60 s (the least), so each `accessToken()` must get a new one: 60 s is never 60 s more.
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { type Auth, type CreateAuthOptions, createAuth, REFRESH_LOCK } from '../src/auth/index.ts'
+import { type Auth, type CreateAuthOptions, createAuth, RENEW_NOW_GAP_MS } from '../src/auth/index.ts'
 import { type Connection, connect, FerrobaseError } from '../src/index.ts'
 import { type AuthServer, memoryStorage, PASSWORD, recordingFetch, startAuthServer } from './auth-server.ts'
 import { untilEvent } from './helpers.ts'
@@ -16,6 +16,7 @@ const connections: Connection[] = []
 beforeAll(async () => {
     server = await startAuthServer({ set: ['auth.accessTokenSeconds=60'] })
     alice = await server.createUser('alice')
+    await server.createUser('bob')
 })
 
 afterAll(async () => {
@@ -283,8 +284,8 @@ describe('a refresh that loses an answer (G114)', () => {
     })
 
     // A browser applies `Set-Cookie` of each answer that it gets, so a late R3 of the session before could write over the
-    // cookie of the new sign-in. The requests that change the cookie wait for that R3.
-    it('web: a sign-out and a sign-in wait for the R3 of another tab, and the jar keeps the new cookie', async () => {
+    // cookie of the new sign-in. A sign-in aborts that R3 (G175): the browser drops the answer of an aborted request.
+    it('web: a sign-in aborts the R3 of another tab, and the jar keeps the new cookie', async () => {
         vi.stubGlobal('document', {})
         const proxy = newProxy({ browser: server.url })
         const { auth: oldTab, plainStorage } = await client({}, proxy)
@@ -294,31 +295,22 @@ describe('a refresh that loses an answer (G114)', () => {
         const late = proxy.delayNext(REFRESH)
         const call = outcomeOf(oldTab.accessToken())
         await late.held
-        const request = navigator.locks.request.bind(navigator.locks)
-        let asked = 0
-        let bothWait = () => {}
-        const waiting = new Promise<void>((resolve) => {
-            bothWait = resolve
-        })
-        vi.spyOn(navigator.locks, 'request').mockImplementation(((name: string, work: LockGrantedCallback<unknown>) => {
-            if (name === REFRESH_LOCK) asked += 1
-            if (asked === 2) bothWait()
-            return request(name, work)
-        }) as LockManager['request'])
-        const left = await tab.signOut()
-        const entering = tab.signIn('alice@example.test', PASSWORD)
-        // Without the lock the sign-in ends here, while the R3 has no answer.
-        await Promise.race([waiting, entering])
+        const entered = await tab.signIn('alice@example.test', PASSWORD)
+        if (!('session' in entered)) throw new Error('the sign-in gave a pending step')
+        const error = await call
+        expect(error).toBeInstanceOf(TypeError)
+        expect(error).not.toBeInstanceOf(FerrobaseError)
+        expect(proxy.r3.at(-1)?.status).toBe('lost')
+        const cookie = proxy.cookie()
         late.release()
-        await entering
-        await call
-        expect(await left.server).toEqual({ serverEnded: true, error: null })
+        expect(proxy.cookie()).toBe(cookie)
         const response = await realFetch(`${server.url}${REFRESH}`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json', origin: server.url, cookie: proxy.cookie() ?? '' },
+            headers: { 'content-type': 'application/json', origin: server.url, cookie: cookie ?? '' },
             body: '{}',
         })
         expect(response.status).toBe(200)
+        expect(((await response.json()) as { session: { id: string } }).session.id).toBe(entered.session.session.id)
     })
 
     it('stays signed in after four cycles with no network, and the next call works', async () => {
@@ -540,5 +532,271 @@ describe('a refresh that loses an answer (G114)', () => {
         expect([first.state, second.state]).toEqual(['signedIn', 'signedIn'])
         expect(await nextToken(first)).toEqual(expect.any(String))
         expect(await nextToken(second)).toEqual(expect.any(String))
+    })
+
+    /** The status and error code of R3 of another process: a 401 shows that the session ended on the server. */
+    async function refreshAnswer(sent: { refreshToken?: string; cookie?: string }): Promise<[number, string | undefined]> {
+        const headers: Record<string, string> = { 'content-type': 'application/json' }
+        if (sent.cookie !== undefined) Object.assign(headers, { origin: server.url, cookie: sent.cookie })
+        const response = await realFetch(`${server.url}${REFRESH}`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(sent.refreshToken === undefined ? {} : { refreshToken: sent.refreshToken }),
+        })
+        const answer = (await response.json()) as { error?: { code?: string } }
+        return [response.status, answer.error?.code]
+    }
+
+    /** A client that was not started, with no access token, whose stored refresh token another process superseded. */
+    async function supersededClient(): Promise<{ auth: Auth; paths: string[]; newer: string }> {
+        const { storage, plainStorage, proxy } = await client()
+        const [, token] = stored(storage)
+        const newer = (await otherProcess({ refreshToken: token })).refreshToken!
+        const recorded = recordPaths(proxy.fetch)
+        const auth = createAuth({ url: server.url, storage, plainStorage, fetch: recorded.fetch })
+        return { auth, paths: recorded.paths, newer }
+    }
+
+    /**
+     * A `fetch` that records the path of each request in `paths`, and the path and the body of each one in `sent`, in
+     * order. Then it sends the request with `fetcher`.
+     */
+    function recordPaths(fetcher: typeof fetch): { fetch: typeof fetch; paths: string[]; sent: { path: string; body: string }[] } {
+        const paths: string[] = []
+        const sent: { path: string; body: string }[] = []
+        const recording = ((input: string | URL | Request, init?: RequestInit) => {
+            const path = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url).pathname
+            paths.push(path)
+            sent.push({ path, body: typeof init?.body === 'string' ? init.body : '' })
+            return fetcher(input, init)
+        }) as typeof fetch
+        return { fetch: recording, paths, sent }
+    }
+
+    const SIGN_OUT = '/api/auth/sign-out'
+
+    /** A session of bob in a store of its own: his refresh token, and the newer one after another process used it. */
+    async function bobSession(): Promise<{ storage: Client['storage']; token: string; newer: string }> {
+        const storage = memoryStorage()
+        await createAuth({ url: server.url, storage, plainStorage: memoryStorage() }).signIn('bob@example.test', PASSWORD)
+        const [, token] = stored(storage)
+        const newer = (await otherProcess({ refreshToken: token })).refreshToken!
+        return { storage, token, newer }
+    }
+
+    /** The bodies of the R4 requests that `sent` holds. */
+    const signOutBodies = (sent: { path: string; body: string }[]) => sent.filter((each) => each.path === SIGN_OUT).map((each) => each.body)
+
+    it('a sign-out with a live bearer sends no stored token of another user in R4', async () => {
+        const bob = await bobSession()
+        const proxy = newProxy()
+        const recorded = recordPaths(proxy.fetch)
+        const { auth, storage } = await client({ fetch: recorded.fetch }, proxy)
+        const [key, own] = stored(storage)
+        // Another process of this browser wrote the superseded token of bob.
+        await storage.set(key, bob.token)
+        recorded.sent.length = 0
+        expect(await (await auth.signOut()).server).toEqual({ serverEnded: true, error: null })
+        expect(signOutBodies(recorded.sent)).toEqual([JSON.stringify({ refreshToken: own })])
+        expect(await refreshAnswer({ refreshToken: own })).toEqual([401, 'invalid_refresh'])
+        expect((await refreshAnswer({ refreshToken: bob.newer }))[0]).toBe(200)
+    })
+
+    it('a sign-out with no known user ends the session of the stored token, its only credential (G141)', async () => {
+        const bob = await bobSession()
+        const proxy = newProxy()
+        const recorded = recordPaths(proxy.fetch)
+        // Not started, with no last user: the stored token is the only credential of this client.
+        const auth = createAuth({ url: server.url, storage: bob.storage, plainStorage: memoryStorage(), fetch: recorded.fetch })
+        expect(await (await auth.signOut()).server).toEqual({ serverEnded: true, error: null })
+        expect(signOutBodies(recorded.sent)).toEqual([JSON.stringify({ refreshToken: bob.token })])
+        expect(await refreshAnswer({ refreshToken: bob.newer })).toEqual([401, 'invalid_refresh'])
+    })
+
+    it('a sign-out of a process that wrote no refresh token sends no R4 after refresh_superseded, and reports it', async () => {
+        // Not started: the stored token is of another process, which can be of another user.
+        const { auth, paths, newer } = await supersededClient()
+        const outcome = await (await auth.signOut()).server
+        expect([outcome.serverEnded, outcome.error?.code]).toEqual([false, 'refresh_superseded'])
+        expect(paths).toEqual([REFRESH])
+        expect((await refreshAnswer({ refreshToken: newer }))[0]).toBe(200)
+    })
+
+    it('signOutAll after refresh_superseded ends this session with its own token, and not the session of a stored token of another user', async () => {
+        const { token: bobToken, newer: bobNewer } = await bobSession()
+        const proxy = newProxy()
+        const recorded = recordPaths(proxy.fetch)
+        const { auth, storage } = await client({ fetch: recorded.fetch }, proxy)
+        const [key, own] = stored(storage)
+        // Another process of this browser wrote the superseded token of bob.
+        await storage.set(key, bobToken)
+        recorded.paths.length = 0
+        const outcome = await (await auth.signOutAll({ apiTokens: true })).server
+        expect([outcome.serverEnded, outcome.error?.code]).toEqual([false, 'refresh_superseded'])
+        expect(outcome.error?.message).toContain('no API token was revoked')
+        expect(recorded.paths).toEqual([REFRESH, SIGN_OUT])
+        expect(await refreshAnswer({ refreshToken: own })).toEqual([401, 'invalid_refresh'])
+        expect((await refreshAnswer({ refreshToken: bobNewer }))[0]).toBe(200)
+    })
+
+    it('a sign-out after a superseded R3 does not use the stored token of a later sign-in', async () => {
+        const { auth, proxy, storage } = await client()
+        const [, sent] = stored(storage)
+        const request = proxy.holdNext(REFRESH)
+        const result = await auth.signOutAll()
+        await request.held
+        await result.storage
+        const newer = (await otherProcess({ refreshToken: sent })).refreshToken!
+        await auth.signIn('alice@example.test', PASSWORD)
+        request.release()
+        expect((await result.server).error?.code).toBe('refresh_superseded')
+        expect(proxy.r3.map((each) => each.status)).toEqual([409])
+        expect(await refreshAnswer({ refreshToken: newer })).toEqual([401, 'invalid_refresh'])
+        expect(await nextToken(auth)).toEqual(expect.any(String))
+        expect(auth.state).toBe('signedIn')
+    })
+
+    /** A web tab that was not started, so it has no access token, and the newer cookie of another process. */
+    async function supersededTab(): Promise<{ tab: Auth; proxy: RefreshProxy; newer: string }> {
+        vi.stubGlobal('document', {})
+        const proxy = newProxy({ browser: server.url })
+        const { plainStorage } = await client({}, proxy)
+        const tab = createAuth({ url: server.url, storage: memoryStorage(), plainStorage, fetch: proxy.fetch })
+        const newer = (await otherProcess({ cookie: proxy.cookie()! })).cookie!
+        return { tab, proxy, newer }
+    }
+
+    it('web: a sign-out whose R3 is superseded sends R3 one time more with the cookie, and ends the session', async () => {
+        const { tab, proxy, newer } = await supersededTab()
+        const answer = proxy.delayNext(REFRESH)
+        const result = await tab.signOutAll()
+        await answer.held
+        proxy.setCookie(newer)
+        answer.release()
+        expect(await result.server).toEqual({ serverEnded: true, error: null })
+        expect(proxy.r3.map((each) => each.status)).toEqual([409, 200])
+        expect(await refreshAnswer({ cookie: newer })).toEqual([401, 'invalid_refresh'])
+    })
+
+    it('web: a sign-out whose two R3 are superseded sends no R4 with the cookie', async () => {
+        const { tab, proxy, newer } = await supersededTab()
+        const outcome = await (await tab.signOut()).server
+        expect([outcome.serverEnded, outcome.error?.code]).toEqual([false, 'refresh_superseded'])
+        expect(proxy.r3.map((each) => each.status)).toEqual([409, 409])
+        expect((await refreshAnswer({ cookie: newer }))[0]).toBe(200)
+    })
+
+    /** A wait of 6 s after a first failed cycle: longer than `RENEW_NOW_GAP_MS`, so that only an ended wait renews at 5 s. */
+    const longWait = () => vi.spyOn(Math, 'random').mockReturnValue(0.999_999)
+
+    async function failedCycle({ auth, proxy }: Pick<Client, 'auth' | 'proxy'>): Promise<void> {
+        proxy.offlineNext(REFRESH, 2)
+        await expectNetworkFailure(auth.accessToken())
+    }
+
+    it('renewNow ends the wait after a failed cycle and renews', async () => {
+        const each = await client()
+        const { auth, proxy } = each
+        await failedCycle(each)
+        await step(6000)
+        await failedCycle(each)
+        await step(RENEW_NOW_GAP_MS)
+        await expectNetworkFailure(auth.accessToken())
+        expect(proxy.r3).toHaveLength(4)
+        await expect(auth.renewNow()).resolves.toEqual(expect.any(String))
+        expect(proxy.r3).toHaveLength(5)
+    })
+
+    it('renewNow sooner than RENEW_NOW_GAP_MS after a failed cycle renews at the end of the gap', async () => {
+        longWait()
+        const each = await client()
+        const { auth, proxy } = each
+        await failedCycle(each)
+        const call = auth.renewNow()
+        call.catch(() => undefined)
+        await step(RENEW_NOW_GAP_MS - 1)
+        expect(proxy.r3).toHaveLength(2)
+        await step(1)
+        await expect(call).resolves.toEqual(expect.any(String))
+        expect(proxy.r3).toHaveLength(3)
+    })
+
+    it('a loop of renewNow sends at most one cycle in each gap and keeps the count of failed cycles', async () => {
+        longWait()
+        const each = await client()
+        const { auth, proxy } = each
+        proxy.offlineNext(REFRESH, 6)
+        await expectNetworkFailure(auth.accessToken())
+        const calls = Array.from({ length: 20 }, () => outcomeOf(auth.renewNow()))
+        await step(RENEW_NOW_GAP_MS)
+        const errors = await Promise.all(calls)
+        expect(proxy.r3).toHaveLength(4)
+        expect(errors[0]).toBeInstanceOf(TypeError)
+        expect(new Set(errors).size).toBe(1)
+        // The second wait of the back-off, not the first one again.
+        await step(15_000 * 0.8 - 1)
+        await expectNetworkFailure(auth.accessToken())
+        expect(proxy.r3).toHaveLength(4)
+    })
+
+    /** The listeners that the next `createAuth` adds to the page, by their type. */
+    function pageListeners(document?: { visibilityState: string }): Map<string, () => void> {
+        const listeners = new Map<string, () => void>()
+        const add = (type: string, listener: () => void) => {
+            listeners.set(type, listener)
+        }
+        vi.stubGlobal('addEventListener', add)
+        if (document !== undefined) vi.stubGlobal('document', Object.assign(document, { addEventListener: add }))
+        return listeners
+    }
+
+    it('the online event ends the wait', async () => {
+        longWait()
+        const listeners = pageListeners()
+        const each = await client()
+        const { auth, proxy } = each
+        await failedCycle(each)
+        await step(RENEW_NOW_GAP_MS)
+        const online = listeners.get('online')
+        expect(online).toBeDefined()
+        online?.()
+        await proxy.sent(3)
+        await expect(auth.accessToken()).resolves.toEqual(expect.any(String))
+        expect(auth.state).toBe('signedIn')
+        expect(proxy.r3).toHaveLength(3)
+    })
+
+    it('a return to visible ends the wait', async () => {
+        longWait()
+        const page = { visibilityState: 'hidden' }
+        const listeners = pageListeners(page)
+        const each = await client()
+        const { auth, proxy } = each
+        await failedCycle(each)
+        await step(RENEW_NOW_GAP_MS)
+        const visibility = listeners.get('visibilitychange')
+        expect(visibility).toBeDefined()
+        // Control: a page that goes away ends no wait.
+        visibility?.()
+        await expectNetworkFailure(auth.accessToken())
+        expect(proxy.r3).toHaveLength(2)
+        page.visibilityState = 'visible'
+        visibility?.()
+        await proxy.sent(3)
+        await expect(auth.accessToken()).resolves.toEqual(expect.any(String))
+        expect(proxy.r3).toHaveLength(3)
+    })
+
+    it('start() again after an offline start ends the wait', async () => {
+        longWait()
+        const { storage, plainStorage, proxy } = await client()
+        const again = createAuth({ url: server.url, storage, plainStorage, fetch: proxy.fetch })
+        proxy.offlineNext(REFRESH, 2)
+        await again.start()
+        expect(again.state).toBe('unknown')
+        await step(RENEW_NOW_GAP_MS)
+        await again.start()
+        expect(again.state).toBe('signedIn')
+        expect(proxy.r3).toHaveLength(3)
     })
 })

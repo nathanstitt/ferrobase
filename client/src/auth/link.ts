@@ -1,8 +1,11 @@
 // What a connection needs of an `Auth` beyond its public members (1c spec section 25): a token for a `hello`, and the
 // news of a close 4003. In its own module, so that the connection does not load the auth module.
 
-/** Why the connection asks for a token: before a `hello`, or after the server refused the last one (close 4002). */
-export type TokenReason = 'connect' | 'refused'
+/**
+ * Why the connection asks for a token: before a `hello`, after the server refused the last one (close 4002), or before
+ * the `hello` of an attempt that `reconnectNow` started.
+ */
+export type TokenReason = 'connect' | 'refused' | 'now'
 
 /** The private side of an `Auth`, for `connect`. */
 export interface AuthLink {

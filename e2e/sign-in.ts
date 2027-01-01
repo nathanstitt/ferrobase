@@ -26,11 +26,16 @@ export async function signIn(page: Page, name: UserName, base = ''): Promise<voi
 
 /** Signs in as `name` with the sign-in form that `page` shows, and resolves when the form is gone. */
 export async function signInOnForm(page: Page, name: UserName): Promise<void> {
+    await submitSignInForm(page, name)
+    await expect(page.getByTestId('sign-in')).toHaveCount(0)
+}
+
+/** Fills the sign-in form that `page` shows with the email and the password of `name`, and submits it. */
+export async function submitSignInForm(page: Page, name: UserName): Promise<void> {
     const user = userNamed(name)
     await page.getByTestId('sign-in-name').fill(user.email)
     await page.getByTestId('sign-in-password').fill(user.password)
     await page.getByTestId('sign-in-submit').click()
-    await expect(page.getByTestId('sign-in')).toHaveCount(0)
 }
 
 /**

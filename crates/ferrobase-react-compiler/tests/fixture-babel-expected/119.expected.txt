@@ -38,7 +38,7 @@ function SigningOut() {
   return t0;
 }
 export default function Layout() {
-  const $ = _c(7);
+  const $ = _c(4);
   const pathname = usePathname();
   const userId = useShownUser();
   const signingOut = useSyncExternalStore(auth.subscribe, isSigningOut);
@@ -73,22 +73,36 @@ export default function Layout() {
     return t0;
   }
   let t0;
-  if ($[3] !== userId) {
-    t0 = dbFor(userId);
-    $[3] = userId;
-    $[4] = t0;
+  if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = <ShownDb />;
+    $[3] = t0;
   } else {
-    t0 = $[4];
+    t0 = $[3];
   }
-  let t1;
-  if ($[5] !== t0) {
-    t1 = <SignedIn db={t0} />;
-    $[5] = t0;
-    $[6] = t1;
+  return t0;
+}
+
+// The `Db` of the shown user, or null when no user is shown. It reads `auth` at each call, so that a notification after a
+// sign-out opens no `Db`.
+function shownDb(): Db | null {
+  const userId = shownUser();
+  return userId === null ? null : dbFor(userId);
+}
+
+// The `Db` is an external value, not a value of the render: after a sign-out and a sign-in, the same user has a new `Db`,
+// and React Compiler would keep the closed one if a render made it from the user id.
+function ShownDb() {
+  const $ = _c(2);
+  const db = useSyncExternalStore(auth.subscribe, shownDb);
+  let t0;
+  if ($[0] !== db) {
+    t0 = db === null ? null : <SignedIn db={db} />;
+    $[0] = db;
+    $[1] = t0;
   } else {
-    t1 = $[6];
+    t0 = $[1];
   }
-  return t1;
+  return t0;
 }
 
 // The pages of a signed-in user: the shell's pages read the `Db`; the routes and screens of the packages read the
