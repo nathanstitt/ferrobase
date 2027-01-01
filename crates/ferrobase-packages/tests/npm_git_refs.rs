@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use ferrobase_packages::npm::git::{
-    Advertisement, Committish, MAX_REFS, MAX_REFS_BYTES, Picked, PickedKind, Selector, parse_advertisement, pick,
+    Advertisement, Committish, MAX_REFS, MAX_REFS_BYTES, Picked, PickedKind, Selector, Sha40, parse_advertisement, pick,
 };
 
 const TYPE: &str = "application/x-git-upload-pack-advertisement";
@@ -182,6 +182,16 @@ fn the_pick_rules() {
         let warnings = picked(&adv, stranger).map_or_default(|picked| picked.warnings);
         assert_eq!(warnings.len(), 1, "{stranger}");
         assert!(warnings.iter().all(|warning| warning.starts_with("git_sha_unadvertised: ")), "{warnings:?}");
+    }
+    // The reader takes a peeled line only after its tag; an advertisement that is built in code can have another, and
+    // only the peeled commit of a tag counts.
+    let mut built = read(&body(CAPS, &[(&a, "HEAD"), (&a, "refs/heads/main"), (&d, "refs/pull/1/head")]));
+    for (name, digit) in [("refs/pull/1/head", '4'), ("refs/heads/main", '3')] {
+        built.peeled.extend(Sha40::parse(&sha(digit)).ok().map(|peeled| (name.to_owned(), peeled)));
+    }
+    assert_eq!(built.peeled.len(), 2);
+    for stranger in [sha('4'), sha('3')] {
+        assert_eq!(picked(&built, &stranger).map_or_default(|picked| picked.warnings).len(), 1, "{stranger}");
     }
 
     // A committish that was not parsed cannot reach a stranger ref either.
