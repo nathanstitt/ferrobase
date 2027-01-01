@@ -722,12 +722,9 @@ fn plan_blocking(
         .filter(|each| work.git_moves.get(each.npm.as_str()).is_some_and(|moved| moved.same_version))
         .map(|each| each.package.as_str().to_owned())
         .collect();
-    // The trusted git roots of the new set: the chosen trees that a trusted fetch gave, and the rows that stay.
-    let staying_trusted = staying.iter().filter(|row| git_of(row).is_some_and(|git| git.trusted)).map(|row| row.name.clone());
-    let fresh = roots.iter().filter(|root| root.git.as_ref().is_some_and(|tree| tree.trust == Trust::Trusted));
-    let trusted_git = staying_trusted.chain(fresh.map(|root| root.package.as_str().to_owned())).collect();
     Ok(Some(NpmPlan {
-        trusted_git,
+        // The rule of the trusted roots is the resolver's (`Resolved::trusted_roots`).
+        trusted_git: resolved.trusted_roots.clone(),
         chosen: solution.chosen,
         rust: solution.rust,
         rows: resolved.rows,

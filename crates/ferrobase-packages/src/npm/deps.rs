@@ -111,6 +111,9 @@ pub struct Resolved {
     /// Each git row of the result that this resolve fetched (the git roots too; a reused locked git row is not
     /// fetched): `(name, <host>/<repo>, sha, token)`, with `token` true when the fetch sent a token (R6). Sorted.
     pub git_fetches: Vec<(String, String, String, bool)>,
+    /// The trusted git roots of the new set (R6): the kept packages that are recorded as trusted, and the roots whose
+    /// tree a trusted fetch gave. The apply fetches by this set, so it has one rule, here.
+    pub trusted_roots: BTreeSet<String>,
 }
 
 /// A refusal of the resolver: a public code and each failed edge.
@@ -1236,7 +1239,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
         let mut warnings = self.warnings;
         warnings.extend(self.retry.dropped);
         git_fetches.sort();
-        Ok(Pass::Done(Resolved { rows, warnings: warnings.into_iter().collect(), git_fetches }))
+        Ok(Pass::Done(Resolved { rows, warnings: warnings.into_iter().collect(), git_fetches, trusted_roots }))
     }
 
     /// True when the trusted set of this pass (`found`, the `git_trust` of its rows, RL11) is not the set that the pass

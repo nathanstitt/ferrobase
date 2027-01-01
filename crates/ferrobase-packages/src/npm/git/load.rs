@@ -120,7 +120,7 @@ impl GitWork {
         if spent.repos.len() >= MAX_REPOS {
             return Err(NpmError::new(
                 "git_too_many",
-                format!("one resolve reads at most {MAX_REPOS} git repos; {} is one more", clip(label)),
+                format!("one operation reads at most {MAX_REPOS} git repos; {} is one more", clip(label)),
             ));
         }
         spent.repos.insert(label.to_owned());
