@@ -207,8 +207,14 @@ fn a_token_never_shows_in_debug() {
 
 /// `ferrobase config secret <args>` on `data` with `stdin` as its input.
 fn secret(data: &Path, args: &[&str], stdin: &str) -> Output {
+    secret_with_env(data, args, stdin, &[])
+}
+
+/// [`secret`] with `env` in the environment of the command.
+fn secret_with_env(data: &Path, args: &[&str], stdin: &str, env: &[(&str, &str)]) -> Output {
     let mut command = common::ferrobase(&["config", "secret"]);
     command.args(args).args(["--public-url", "https://a.example", "--json", "--data", data.to_str().expect("path")]);
+    command.envs(env.iter().copied());
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn");
     child.stdin.take().expect("stdin").write_all(stdin.as_bytes()).expect("write");
     child.wait_with_output().expect("output")
@@ -302,7 +308,7 @@ fn git_settings_read_from_env_and_store() {
     assert_eq!(git_host(&env, "github.com"), (ForgeKind::Github, None));
 
     for item in ["127.0.0.1:1=s1\n", "github.com=s2\n"] {
-        let set = secret(data.path(), &["set", "packages.gitTokens", "--value-stdin"], item);
+        let set = secret_with_env(data.path(), &["set", "packages.gitTokens", "--value-stdin"], item, &[hosts]);
         assert_eq!(set.status.code(), Some(0), "{}", String::from_utf8_lossy(&set.stdout));
     }
     let stored = read(&[hosts]);

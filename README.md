@@ -2415,7 +2415,7 @@ A value of `peerSources` can be a git spec in a form of the command line (a pref
 
 | Key | What it is | Environment |
 |---|---|---|
-| `packages.gitTokens` | A secret: one item for each forge host, `<host>[:<port>]=<token>`. For `bitbucket.org`, the token is an access token, or `<user>:<secret>` for an app password or an API token. A host that is not built in and has no item of `packages.gitHosts`, or a host that is given twice, is `invalid_config`. A loopback host has the default port 80 and any other host 443, so `localhost:443` and `localhost` are two hosts | `FERROBASE_PACKAGES_GIT_TOKENS` (items split on `,`) |
+| `packages.gitTokens` | A secret: one item for each forge host, `<host>[:<port>]=<token>`. For `bitbucket.org`, the token is an access token, or `<user>:<secret>` for an app password or an API token. A host that is not built in and has no item of `packages.gitHosts`, or a host that is given twice, is `invalid_config`. `config secret set` refuses an item of such a host with the same text: it reads `packages.gitHosts` from its own env, `.env` file, configuration file and stored settings, so give the command the hosts that the server has. A loopback host has the default port 80 and any other host 443, so `localhost:443` and `localhost` are two hosts | `FERROBASE_PACKAGES_GIT_TOKENS` (items split on `,`) |
 | `packages.gitHosts` | One item for each host that is not built in, `<host>[:<port>]=<kind>`. The kind is `github-enterprise`, `gitlab` or `gitea`. A host that is given twice, a built-in host, or another kind is `invalid_config` | `FERROBASE_PACKAGES_GIT_HOSTS` (items split on `,`) |
 
 ```toml

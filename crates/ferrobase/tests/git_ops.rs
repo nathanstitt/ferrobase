@@ -252,10 +252,12 @@ pub(crate) fn crm_spec(forge: &FakeForge, committish: &str) -> String {
     format!("git+http://{}/acme/crm#{committish}", forge.host_item())
 }
 
-/// `config secret set packages.gitTokens` of the item `<host of forge>=<token>`, with no server running.
+/// `config secret set packages.gitTokens` of the item `<host of forge>=<token>`, with no server running. The command
+/// has the forge in `packages.gitHosts`, as the server does: it refuses a token of a host that a start would refuse.
 pub(crate) fn store_git_token(data: &std::path::Path, forge: &FakeForge, token: &str) {
     let mut set = common::ferrobase(&["config", "secret", "set", "packages.gitTokens", "--value-stdin"]);
     set.arg("--data").arg(data).arg("--public-url").arg("http://127.0.0.1:1");
+    set.env("FERROBASE_PACKAGES_GIT_HOSTS", format!("{}=gitea", forge.host_item()));
     set.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let mut child = set.spawn().unwrap();
     child.stdin.take().unwrap().write_all(format!("{}={token}\n", forge.host_item()).as_bytes()).unwrap();

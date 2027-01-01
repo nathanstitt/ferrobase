@@ -156,6 +156,37 @@ impl NpmSettings {
 
 /// The hosts of `packages.gitHosts` and the tokens of `packages.gitTokens`.
 fn git_settings(layers: &Layers, registry: &Registry, tokens: &[Zeroizing<String>], max_bytes: u64) -> anyhow::Result<GitSettings> {
+    let mut git = git_hosts(layers, registry, max_bytes)?;
+    for (index, host, token) in git_host_tokens(tokens)? {
+        git = git.with_token(host, Zeroizing::new(token.to_string())).map_err(|error| git_token_refusal(index, host, &error))?;
+    }
+    Ok(git)
+}
+
+/// Refuses an item `<host>=<token>` of `packages.gitTokens` (`config secret set`) whose host a start with `layers` would
+/// refuse, with the text of that start: a host that is not built in and has no item of `packages.gitHosts`, or any
+/// host while `packages.gitHosts` does not read. An item that is not `<git host>=<token>` is left to the secret store,
+/// which refuses it with its own text. No message holds the token.
+///
+/// # Errors
+/// `invalid_config`.
+pub(crate) fn check_git_token_item(layers: &Layers, registry: &Registry, item: &str) -> anyhow::Result<()> {
+    let Some((host, token)) = item.split_once('=') else { return Ok(()) };
+    if ferrobase_packages::npm::git::git_token_key(host).is_none() || token.is_empty() || token.contains(char::is_control) {
+        return Ok(());
+    }
+    // The archive limit plays no part in the check of a host.
+    let git = git_hosts(layers, registry, 0)?;
+    git.with_token(host, Zeroizing::new(token.to_string())).map(drop).map_err(|error| git_token_refusal(0, host, &error))
+}
+
+/// The refusal of the item `index` (from 0) of `packages.gitTokens`, whose host is `host`.
+fn git_token_refusal(index: usize, host: &str, error: &NpmError) -> anyhow::Error {
+    crate::invalid_config(format!("the setting packages.gitTokens: {}: {}", item_name(index, host), error.message))
+}
+
+/// The hosts of `packages.gitHosts`, with no token.
+fn git_hosts(layers: &Layers, registry: &Registry, max_bytes: u64) -> anyhow::Result<GitSettings> {
     let mut git = GitSettings::new(max_bytes);
     for (index, (item, from)) in list_items(layers, registry, "packages.gitHosts")?.into_iter().enumerate() {
         // As for a token item: an item with no `=` can hold a token by mistake, so nothing of it is printed.
@@ -168,11 +199,6 @@ fn git_settings(layers: &Layers, registry: &Registry, tokens: &[Zeroizing<String
         git = git.with_host(host, kind.trim()).map_err(|error| {
             let name = item_name(index, host);
             crate::invalid_config(format!("the setting packages.gitHosts ({from}): {name}: {}", error.message))
-        })?;
-    }
-    for (index, host, token) in git_host_tokens(tokens)? {
-        git = git.with_token(host, Zeroizing::new(token.to_string())).map_err(|error| {
-            crate::invalid_config(format!("the setting packages.gitTokens: {}: {}", item_name(index, host), error.message))
         })?;
     }
     Ok(git)
