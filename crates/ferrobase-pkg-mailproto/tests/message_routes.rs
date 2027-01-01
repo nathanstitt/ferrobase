@@ -1,10 +1,12 @@
-//! The permanent delete of a message and the empty of Trash and Junk (lane mail-gaps, G206; rulings 8, 9, 10 and 13).
+//! The permanent delete of a message and the empty of Trash and Junk (lane mail-gaps, G206; rulings 8, 9, 10 and 13), and
+//! the import of a raw message (G205; rulings 11 to 14).
 //!
 //! Each test starts a `MailHarness` with the signed users `bob` (the owner of his personal mailbox and of the shared
 //! mailbox `box-shared`), `cat` (a `reader` of `box-shared`) and `dan` (no mailbox), and sends requests to the router of
-//! the package with `oneshot` (no listener). The messages are stored with `store_copy`.
+//! the package with `oneshot` (no listener). The messages are stored with `store_copy` or with the import route.
 //!
 //! Test rules: no sleep, no poll, no random input, no time bound. Each "refused" case has a twin that passes.
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
@@ -13,7 +15,8 @@ use axum::http::{Method, Request, Response, StatusCode, header};
 use bytes::Bytes;
 use ferrobase_data::{Expr, Row, Scalar, Value, test_id};
 use ferrobase_packages::package_data::PackageFiles;
-use ferrobase_pkg_mailproto::folders::ensure_special;
+use ferrobase_pkg_mailproto::folders::{SpecialIds, ensure_special};
+use ferrobase_pkg_mailproto::http::import::IMPORT_CONCURRENCY;
 use ferrobase_pkg_mailproto::http::{EMPTY_PAGE, routes};
 use ferrobase_pkg_mailproto::ids::ClockIds;
 use ferrobase_pkg_mailproto::model::{Direction, SpecialFolder, Verdict};
@@ -62,6 +65,7 @@ fn raw_of(n: usize) -> Vec<u8> {
 
 struct Fx {
     h: MailHarness,
+    inst: Arc<MailInstance>,
     router: Router,
     settings: MailSettings,
     files: PackageFiles,
@@ -76,14 +80,19 @@ struct Fx {
 }
 
 async fn fixture() -> Fx {
-    let h = MailHarness::start(&[]).await;
+    fixture_with(&[]).await
+}
+
+async fn fixture_with(settings: &[(&str, &str)]) -> Fx {
+    let h = MailHarness::start(settings).await;
     h.clock().set(T0);
     let (bob, bob_bearer) = h.signed_user("member").await;
     let (cat, cat_bearer) = h.signed_user("member").await;
     let (_dan, dan_bearer) = h.signed_user("member").await;
     let inst: Arc<MailInstance> = MailInstance::of_context(h.cx()).expect("an instance");
     let fx = Fx {
-        router: routes(inst),
+        router: routes(Arc::clone(&inst)),
+        inst,
         settings: MailSettings::from_context(h.cx()).expect("the settings"),
         files: h.cx().files().expect("the files service"),
         ids: ClockIds::new(h.cx().clock()),
@@ -212,6 +221,72 @@ impl Fx {
 
     async fn empty(&self, mailbox: &str, bearer: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
         answer_of(self.send(Method::POST, &format!("/api/mailproto/mailboxes/{mailbox}/empty"), Some(bearer), Some(body)).await).await
+    }
+
+    /// The answer of an import of `raw` into `mailbox` with the query `query` (with no `?`) and the type `kind`.
+    async fn import_as(&self, mailbox: &str, query: &str, bearer: Option<&str>, kind: &str, raw: &[u8]) -> Response<Body> {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/mailproto/mailboxes/{mailbox}/import?{query}"))
+            .header(header::CONTENT_TYPE, kind);
+        if let Some(bearer) = bearer {
+            request = request.header(header::AUTHORIZATION, bearer);
+        }
+        let request = request.body(Body::from(raw.to_vec())).expect("a request");
+        self.router.clone().oneshot(request).await.expect("an answer")
+    }
+
+    /// An import of `raw` into `mailbox` by bob, as `message/rfc822`.
+    async fn import(&self, mailbox: &str, query: &str, raw: &[u8]) -> (StatusCode, serde_json::Value) {
+        answer_of(self.import_as(mailbox, query, Some(&self.bob_bearer), "message/rfc822", raw).await).await
+    }
+
+    /// The id of the message of a 200 answer of an import.
+    async fn imported(&self, mailbox: &str, query: &str, raw: &[u8]) -> String {
+        let (status, body) = self.import(mailbox, query, raw).await;
+        assert_eq!((status, &body["duplicate"]), (StatusCode::OK, &json!(false)), "{body}");
+        body["message"].as_str().expect("a message id").to_string()
+    }
+
+    /// The raw bytes of `message`, read by bob.
+    async fn raw(&self, message: &str) -> Vec<u8> {
+        let answer = self.send(Method::GET, &format!("/api/mailproto/messages/{message}/raw"), Some(&self.bob_bearer), None).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        axum::body::to_bytes(answer.into_body(), usize::MAX).await.expect("the body").to_vec()
+    }
+
+    /// The count of the static query `sql`.
+    fn private_rows(&self, sql: &'static str) -> i64 {
+        let count = self.h.database().with_writer(|conn| conn.query_row(sql, [], |row| row.get::<_, i64>(0)));
+        count.expect("the writer").expect("the count")
+    }
+
+    /// The messages of `mailbox`.
+    fn messages_of(&self, mailbox: &str) -> Vec<Row> {
+        self.h.system().find(MESSAGES, Some(&field_eq("mailbox", mailbox)), &[], None).expect("the messages")
+    }
+
+    fn specials(&self, mailbox: &str) -> SpecialIds {
+        ensure_special(&self.h.system(), &self.ids, mailbox).expect("the special folders")
+    }
+}
+
+fn fixture_bytes(name: &str) -> Vec<u8> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+    std::fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+}
+
+fn text_of<'a>(row: &'a Row, name: &str) -> &'a str {
+    match row.get(name) {
+        Some(Value::Text(value)) => value,
+        other => panic!("a text {name}: {other:?}"),
+    }
+}
+
+fn bool_of(row: &Row, name: &str) -> bool {
+    match row.get(name) {
+        Some(Value::Bool(value)) => *value,
+        other => panic!("a bool {name}: {other:?}"),
     }
 }
 
@@ -395,4 +470,217 @@ async fn a_client_cannot_delete_a_state_row() {
     fx.h.system().update(STATES, &state, row(&[("deleted", Value::Bool(true))]), None).expect("the flag on");
     bob.delete(STATES, &state, None).expect("server code of a writer deletes a row with deleted true");
     assert!(fx.state_of(&message).is_none(), "the row is gone");
+}
+
+/// The number of `_mailproto_after_commit` rows.
+const AFTER_COMMIT_ROWS: &str = "SELECT count(*) FROM _mailproto_after_commit";
+
+/// The number of `_files` rows.
+const FILE_ROWS: &str = "SELECT count(*) FROM _files";
+
+const DELIVERIES: &str = "mailproto/deliveries";
+
+/// Bob imports a fixture: 200 with a new id; the index row has the parse of the same bytes, as the delivery path stores
+/// them; one state row in the inbox, not seen; the quota counts the size; the raw read gives the same bytes.
+#[tokio::test]
+async fn an_import_stores_the_message_as_delivery_does() {
+    let fx = fixture().await;
+    let raw = fixture_bytes("related.eml");
+    let before = fx.counters(&fx.bob_box);
+
+    let message = fx.imported(&fx.bob_box, "", &raw).await;
+    let row = fx.message(&message).expect("the message row");
+    let parsed = parse_message(&raw, &fx.limits());
+    assert_eq!(text_of(&row, "subject"), parsed.subject);
+    assert_eq!(text_of(&row, "from_address"), parsed.from_address);
+    assert_eq!(row.get("parts"), Some(&Value::Json(serde_json::to_value(&parsed.parts).expect("the parts"))));
+    assert_eq!((text_of(&row, "direction"), text_of(&row, "verdict")), ("in", "accept"));
+    assert_eq!(row.get("auth"), Some(&Value::Null));
+    let state = fx.state_of(&message).expect("the state row");
+    assert_eq!(text_of(&state, "folder"), fx.specials(&fx.bob_box).inbox);
+    assert!(!bool_of(&state, "seen") && !bool_of(&state, "flagged"));
+    let size = fx.size(&message);
+    assert_eq!(size, i64::try_from(raw.len()).expect("a small size"));
+    assert_eq!(fx.counters(&fx.bob_box), (before.0 + size, before.1 + 1));
+    assert_eq!(fx.raw(&message).await, raw);
+}
+
+/// Our own `Authentication-Results` header goes before the store; the twin: the header of another host stays.
+#[tokio::test]
+async fn an_import_strips_our_authentication_results() {
+    let fx = fixture().await;
+    let own = [format!("Authentication-Results: {}; dkim=pass\r\n", fx.settings.hostname).into_bytes(), raw_of(1)].concat();
+    let other = [b"Authentication-Results: other.example; dkim=pass\r\n".to_vec(), raw_of(2)].concat();
+
+    let message = fx.imported(&fx.bob_box, "", &own).await;
+    assert_eq!(fx.raw(&message).await, raw_of(1), "our header is gone");
+    let message = fx.imported(&fx.bob_box, "", &other).await;
+    assert_eq!(fx.raw(&message).await, other, "the header of another host stays");
+}
+
+/// The same bytes again: 200 with `duplicate` and the same id; one row; the quota counts the size one time.
+#[tokio::test]
+async fn an_import_again_is_a_duplicate() {
+    let fx = fixture().await;
+    let raw = raw_of(1);
+    let message = fx.imported(&fx.bob_box, "", &raw).await;
+    let after = fx.counters(&fx.bob_box);
+
+    let (status, body) = fx.import(&fx.bob_box, "", &raw).await;
+    assert_eq!((status, body), (StatusCode::OK, json!({"message": message, "duplicate": true})));
+    assert_eq!(fx.messages_of(&fx.bob_box).len(), 1);
+    assert_eq!(fx.counters(&fx.bob_box), after);
+}
+
+/// A body of one byte above `maxMessageBytes`: 413 `mail_too_large`, no row and no file. The twin: the limit itself
+/// passes.
+#[tokio::test]
+async fn an_import_above_the_limit_is_refused() {
+    let fx = fixture_with(&[("maxMessageBytes", "8192")]).await;
+    let sized = |n: usize, size: usize| {
+        let mut raw = raw_of(n);
+        raw.resize(size, b'x');
+        raw
+    };
+    let files = fx.private_rows(FILE_ROWS);
+
+    let (status, body) = fx.import(&fx.bob_box, "", &sized(1, 8193)).await;
+    assert_eq!((status, code_of(&body)), (StatusCode::PAYLOAD_TOO_LARGE, "mail_too_large"), "{body}");
+    assert!(fx.messages_of(&fx.bob_box).is_empty(), "no row");
+    assert_eq!(fx.private_rows(FILE_ROWS), files, "no file row");
+    // A declared length above the limit is refused before the body is read (here the body itself is small).
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/mailproto/mailboxes/{}/import", fx.bob_box))
+        .header(header::CONTENT_TYPE, "message/rfc822")
+        .header(header::CONTENT_LENGTH, "8193")
+        .header(header::AUTHORIZATION, &fx.bob_bearer)
+        .body(Body::from(raw_of(3)))
+        .expect("a request");
+    let (status, body) = answer_of(fx.router.clone().oneshot(request).await.expect("an answer")).await;
+    assert_eq!((status, code_of(&body)), (StatusCode::PAYLOAD_TOO_LARGE, "mail_too_large"), "{body}");
+    assert!(fx.messages_of(&fx.bob_box).is_empty(), "no row");
+
+    let message = fx.imported(&fx.bob_box, "", &sized(2, 8192)).await;
+    assert_eq!(fx.size(&message), 8192);
+}
+
+/// A mailbox with a quota of 100 bytes: 507 `mail_over_quota`, no row. The twin: with no quota the same bytes pass.
+#[tokio::test]
+async fn an_import_over_the_quota_is_refused() {
+    let fx = fixture().await;
+    let system = fx.h.system();
+    system.update(MAILBOXES, &fx.bob_box, row(&[("quota_bytes", Value::Int(100))]), None).expect("the quota");
+
+    let (status, body) = fx.import(&fx.bob_box, "", &raw_of(1)).await;
+    assert_eq!((status, code_of(&body)), (StatusCode::INSUFFICIENT_STORAGE, "mail_over_quota"), "{body}");
+    assert!(fx.messages_of(&fx.bob_box).is_empty(), "no row");
+
+    system.update(MAILBOXES, &fx.bob_box, row(&[("quota_bytes", Value::Null)]), None).expect("no quota");
+    fx.imported(&fx.bob_box, "", &raw_of(1)).await;
+}
+
+/// Cat, a reader, gets 403; dan gets the same 404 as for no mailbox; no bearer is 401; an impersonation session is 403
+/// `mail_impersonation_refused`; another type is 415 `mail_bad_type`. No row. The twin: bob imports into the shared mailbox.
+#[tokio::test]
+async fn a_reader_and_a_stranger_import_nothing() {
+    let fx = fixture().await;
+    let raw = raw_of(1);
+    let rfc = "message/rfc822";
+
+    let (status, body) = answer_of(fx.import_as(&fx.shared_box, "", Some(&fx.cat_bearer), rfc, &raw).await).await;
+    assert_eq!((status, code_of(&body)), (StatusCode::FORBIDDEN, "forbidden"), "{body}");
+    let stranger = answer_of(fx.import_as(&fx.shared_box, "", Some(&fx.dan_bearer), rfc, &raw).await).await;
+    let missing = answer_of(fx.import_as("nosuchmailbox1", "", Some(&fx.dan_bearer), rfc, &raw).await).await;
+    assert_eq!(stranger.0, StatusCode::NOT_FOUND, "{}", stranger.1);
+    assert_eq!(stranger, missing, "no access is the same answer as no row");
+    let (status, _) = answer_of(fx.import_as(&fx.shared_box, "", None, rfc, &raw).await).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let acting = fx.h.impersonation_bearer(&fx.bob).await;
+    let (status, body) = answer_of(fx.import_as(&fx.shared_box, "", Some(&acting), rfc, &raw).await).await;
+    assert_eq!((status, code_of(&body)), (StatusCode::FORBIDDEN, "mail_impersonation_refused"), "{body}");
+    let (status, body) = answer_of(fx.import_as(&fx.shared_box, "", Some(&fx.bob_bearer), "text/plain", &raw).await).await;
+    assert_eq!((status, code_of(&body)), (StatusCode::UNSUPPORTED_MEDIA_TYPE, "mail_bad_type"), "{body}");
+    assert!(fx.messages_of(&fx.shared_box).is_empty(), "no row");
+
+    let kind = "Message/RFC822; charset=utf-8";
+    let (status, body) = answer_of(fx.import_as(&fx.shared_box, "", Some(&fx.bob_bearer), kind, &raw).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// An import writes no after-commit row, pushes nothing and writes no delivery row.
+#[tokio::test]
+async fn an_import_sends_nothing() {
+    let fx = fixture().await;
+    let before = fx.private_rows(AFTER_COMMIT_ROWS);
+    fx.imported(&fx.bob_box, "", &raw_of(1)).await;
+    fx.imported(&fx.bob_box, "folder=sent", &raw_of(2)).await;
+
+    assert_eq!(fx.private_rows(AFTER_COMMIT_ROWS), before, "no after-commit row");
+    assert!(fx.h.push().requests().is_empty(), "no push");
+    assert!(fx.h.system().find(DELIVERIES, None, &[], None).expect("the deliveries").is_empty(), "no delivery row");
+}
+
+/// The query: the folder, the two flags and the time of the receipt; `sent` is an outbound copy of bob. Each bad value
+/// is refused with no row.
+#[tokio::test]
+async fn the_folder_flags_and_time() {
+    let fx = fixture().await;
+    let specials = fx.specials(&fx.bob_box);
+
+    let archived = fx.imported(&fx.bob_box, "folder=archive&seen=true&flagged=true", &raw_of(1)).await;
+    let state = fx.state_of(&archived).expect("the state row");
+    assert_eq!(text_of(&state, "folder"), specials.archive);
+    assert!(bool_of(&state, "seen") && bool_of(&state, "flagged"));
+
+    let sent = fx.imported(&fx.bob_box, "folder=sent", &raw_of(2)).await;
+    let row = fx.message(&sent).expect("the sent row");
+    assert_eq!((text_of(&row, "direction"), text_of(&row, "sent_by")), ("out", fx.bob.as_str()));
+    assert_eq!(text_of(&fx.state_of(&sent).expect("the state row"), "folder"), specials.sent);
+    let inbound = fx.message(&archived).expect("the archived row");
+    assert_eq!((text_of(&inbound, "direction"), inbound.get("sent_by")), ("in", Some(&Value::Null)));
+
+    let count = fx.messages_of(&fx.bob_box).len();
+    for (query, code) in [
+        ("folder=drafts", "mail_bad_folder"),
+        ("folder=x", "mail_bad_folder"),
+        ("folder=Inbox", "mail_bad_folder"),
+        ("seen=yes", "mail_bad_flag"),
+        ("flagged=1", "mail_bad_flag"),
+        ("receivedAt=0", "mail_bad_time"),
+        ("receivedAt=soon", "mail_bad_time"),
+        ("receivedAt=1800086400001", "mail_bad_time"),
+    ] {
+        let (status, body) = fx.import(&fx.bob_box, query, &raw_of(3)).await;
+        assert_eq!((status, code_of(&body)), (StatusCode::BAD_REQUEST, code), "{query}: {body}");
+    }
+    assert_eq!(fx.messages_of(&fx.bob_box).len(), count, "no row");
+
+    let raw = fixture_bytes("related.eml");
+    let dated = fx.imported(&fx.bob_box, "", &raw).await;
+    let date = parse_message(&raw, &fx.limits()).date.expect("the fixture has a Date");
+    assert!(date < T0, "the Date is before now");
+    assert_eq!(int_of(&fx.message(&dated).expect("the row"), "received_at"), date);
+    let undated = fx.message(&archived).expect("the row");
+    assert_eq!(int_of(&undated, "received_at"), T0, "no Date: now");
+    let given = fx.imported(&fx.bob_box, "receivedAt=1800086400000", &raw_of(4)).await;
+    assert_eq!(int_of(&fx.message(&given).expect("the row"), "received_at"), T0 + 86_400_000, "a day ahead is the last time");
+}
+
+/// While each place of an import is held, an import gets 503 `server_busy` with `Retry-After: 1`; after the drop it
+/// passes.
+#[tokio::test]
+async fn a_fifth_import_at_once_is_busy() {
+    let fx = fixture().await;
+    let held = fx.inst.hold_imports_for_tests();
+    assert_eq!(held.len(), IMPORT_CONCURRENCY);
+
+    let answer = fx.import_as(&fx.bob_box, "", Some(&fx.bob_bearer), "message/rfc822", &raw_of(1)).await;
+    assert_eq!(answer.headers().get(header::RETRY_AFTER).and_then(|value| value.to_str().ok()), Some("1"));
+    let (status, body) = answer_of(answer).await;
+    assert_eq!((status, code_of(&body)), (StatusCode::SERVICE_UNAVAILABLE, "server_busy"), "{body}");
+    assert!(fx.messages_of(&fx.bob_box).is_empty(), "no row");
+
+    drop(held);
+    fx.imported(&fx.bob_box, "", &raw_of(1)).await;
 }

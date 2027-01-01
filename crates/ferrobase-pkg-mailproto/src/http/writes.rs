@@ -190,11 +190,11 @@ async fn empty_answer(inst: &Arc<MailInstance>, headers: &HeaderMap, id: &str, b
     }
 }
 
-/// The read check of the empty route: the caller reads the mailbox `id` by its rule.
+/// The read check of the empty and import routes: the caller reads the mailbox `id` by its rule.
 ///
 /// # Errors
 /// 404 for no row or no access, 503 or 500 for a fault.
-async fn read_mailbox(inst: &MailInstance, caller: &BearerCaller, id: &str) -> Result<(), Refused> {
+pub(crate) async fn read_mailbox(inst: &MailInstance, caller: &BearerCaller, id: &str) -> Result<(), Refused> {
     let Some(data) = inst.cx.as_caller(caller) else {
         return Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, "mail_no_data"));
     };

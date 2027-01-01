@@ -1,11 +1,13 @@
 //! The HTTP routes of the package (spec 24): `POST /api/mailproto/reconcile` (spec 11.3, ruling 48); the part, raw and
 //! HTML reads of a message (spec 10.3, 10.5); the permanent delete of a message and the empty of Trash and Junk (lane
-//! mail-gaps, G206: `DELETE /api/mailproto/messages/{id}`, `POST /api/mailproto/mailboxes/{id}/empty`); and the five declared top-level paths, which answer
+//! mail-gaps, G206: `DELETE /api/mailproto/messages/{id}`, `POST /api/mailproto/mailboxes/{id}/empty`); the import of a
+//! raw message (G205: `POST /api/mailproto/mailboxes/{id}/import`, [`import`]); and the five declared top-level paths, which answer
 //! `404 {"error": {"code": "mailproto_not_served"}}` until mail-8 adds the client setup routes (ruling 62). The core gives
 //! the package only a request below a declared path, so each other path below `/mail/` goes to the app.
 
 pub(crate) mod decode;
 pub mod html;
+pub mod import;
 pub mod parts;
 #[cfg(feature = "test-support")]
 mod test_routes;
@@ -40,7 +42,8 @@ pub fn routes(inst: Arc<MailInstance>) -> Router {
         .route("/api/mailproto/messages/{id}/raw", get(parts::raw_route).layer(map_response(sandbox_headers)))
         .route("/api/mailproto/messages/{id}/html", get(html::html_route).layer(map_response(html_headers)))
         .route("/api/mailproto/messages/{id}", delete(writes::delete_route))
-        .route("/api/mailproto/mailboxes/{id}/empty", post(writes::empty_route));
+        .route("/api/mailproto/mailboxes/{id}/empty", post(writes::empty_route))
+        .route("/api/mailproto/mailboxes/{id}/import", post(import::import_route));
     for path in DECL.top_level_paths {
         router = router.route(path, any(not_served));
         // Core gives only the path itself of an exact path to the package (ruling 62); each other declared path also
