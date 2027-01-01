@@ -62,13 +62,13 @@ struct Touched {
 
 /// The value of a scope column of a row: the bytes of a text value; `None` for any other value. Raw SQL can write text
 /// that is not UTF-8, so the bytes are kept as SQLite has them.
-type Scope = Option<Vec<u8>>;
+type Scope = Option<std::sync::Arc<[u8]>>;
 
 /// One departure (ruling 14): a row that left a scope of a watched column.
 struct Departure {
     collection: CollectionName,
     column: String,
-    scope: Vec<u8>,
+    scope: std::sync::Arc<[u8]>,
     id: String,
 }
 

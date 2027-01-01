@@ -364,7 +364,9 @@ pub struct Options {
     pub hook_limits: HookLimits,
     /// The most bytes of the old and new values of the row changes of one transaction
     /// ([`DEFAULT_MAX_CHANGE_BYTES`], `writes.maxChangeBytes`): text and blob lengths, 8 for a number, 0 for null.
-    /// A transaction over it rolls back with `write_too_large`.
+    /// A value counts when the change capture copies it. A value that a row keeps through a change, and through each
+    /// later change of the transaction, is copied and counted one time: an update counts the row before it and the
+    /// values that it changes. A transaction over it rolls back with `write_too_large`.
     pub max_change_bytes: u64,
     /// The timer that measures the hook time of a transaction ([`SystemTimer`]); a test gives its own.
     pub hook_timer: Arc<dyn HookTimer>,

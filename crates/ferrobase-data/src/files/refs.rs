@@ -170,7 +170,7 @@ fn moves(feed: &Feed<'_>) -> Result<Vec<(String, Move)>, WriteError> {
             if old == new {
                 continue;
             }
-            let place = |values: &Option<Vec<Stored>>| {
+            let place = |values: &Option<crate::capture::Image>| {
                 values.as_deref().and_then(|values| id_in(values, names)).map(|record| Place {
                     collection: collection.clone(),
                     record: record.to_string(),
