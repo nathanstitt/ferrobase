@@ -139,9 +139,16 @@ impl DepsRefusal {
 /// `git_spec`, `git_spec_unsupported` (also a git peer spec), `git_name_mismatch`, and a `FetchError` code of a
 /// required dependency (of a git tree too: `git_not_found`, `git_too_many`, `git_too_large`, ...).
 pub fn resolve_deps(input: &DepsInput<'_>, meta: &mut dyn Metadata) -> Result<Resolved, DepsRefusal> {
-    let mut retry = Retry::default();
-    // Each pass that ends in `Again` adds an optional edge to drop or a peer name to pick again, so the passes end; the
-    // pass budget bounds the work that a crafted registry can cause (ruling 29).
+    // The first pass starts from the trusted git rows of the kept trusted packages: each pass adds the whole locked
+    // closure of a kept package, so each of those rows is in the set that the pass finds, and a resolve with no git root
+    // (an npm-only command) needs no second pass for them.
+    let kept_trusted: BTreeSet<String> =
+        input.kept.iter().map(|package| package.as_str().to_owned()).filter(|name| input.trusted.contains(name)).collect();
+    let mut retry = Retry { trusted: git_trust(input.locked, &kept_trusted), ..Retry::default() };
+    // A pass ends in `Again` when it adds an optional edge to drop or a peer name to pick again (each only once, so those
+    // passes end), or when the trusted git rows of its graph are not the set that it used (`raise`, `trust_moved`; that
+    // set can grow and shrink, so only the budget bounds it). The pass budget bounds the work that a crafted registry or forge
+    // can cause (ruling 29); past it the resolve fails closed with `npm_too_large`.
     for _ in 0..MAX_PASSES {
         let mut resolver = Resolver::new(input, &mut *meta, retry);
         resolver.add_kept()?;
@@ -1255,6 +1262,11 @@ impl<'a, 'm> Resolver<'a, 'm> {
             self.retry.trusted = found.clone();
             return Ok(true);
         }
+        // No resolve reaches this refusal today, so no test does: every root is a row before the walk, and a fresh git
+        // row below the roots is fetched trusted only by an edge of a trusted fresh row (an edge of that row in `rows`,
+        // which `git_trust` follows) or by the raise of an id of `retry.trusted`, which here is `found`. It stays as a
+        // hard error, not a debug assertion: if a change breaks that rule, a row fetched with a token and reached by no
+        // trusted package must refuse the resolve in a release build too (R6).
         let stale = self.rows.iter().find(|(id, node)| {
             matches!(node, Node::Fresh { git: Some(_), trust: Trust::Trusted, package: None, .. }) && !found.contains(*id)
         });

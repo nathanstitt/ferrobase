@@ -708,6 +708,29 @@ async fn the_locked_rows_of_an_untrusted_root_are_not_trusted() {
     assert!(meta.asked.is_empty(), "{:?}", meta.asked);
 }
 
+/// A kept trusted git package reaches its locked rows in each pass, so the first pass starts with them trusted: an
+/// untrusted edge of a registry root reuses the locked mid and fetches nothing, not even in a first pass that is thrown
+/// away.
+#[tokio::test]
+async fn the_first_pass_knows_the_trusted_rows_of_a_kept_package() {
+    let world = World::new().await;
+    let (mid_spec, lib_spec) = (world.spec("mid", ""), world.spec("lib", "#main"));
+    let trees = vec![(mid_spec.clone(), world.tree(&mid_spec).await), (lib_spec.clone(), world.tree(&lib_spec).await)];
+    let (_, locked) = trusted_lock(&world, &trees).await;
+
+    let mut meta = GitMeta::new(Vec::new(), trees);
+    let mut work = run(vec![registry_root_of("reg", "reg", &deps("dependencies", &[("mid", &mid_spec)]))], &mut meta);
+    work.locked = locked.clone();
+    work.kept = vec![PackageName::parse("crm").expect("package")];
+    work.package_npm_names.insert(name("@acme/crm"));
+    let resolved = work.resolve().expect("resolved");
+    assert!(meta.asked.is_empty(), "{:?}", meta.asked);
+    assert!(resolved.git_fetches.is_empty(), "{:?}", resolved.git_fetches);
+    let unchanged: Vec<&LockRow> = locked.iter().filter(|row| row.name == "mid" || row.name == "lib").collect();
+    let reused: Vec<&LockRow> = resolved.rows.iter().filter(|row| row.name == "mid" || row.name == "lib").collect();
+    assert_eq!(reused, unchanged, "mid and lib are the locked rows");
+}
+
 /// With a lock, a registry root and the git root reach the locked mid. Both orders of the roots give the same rows
 /// and fetches: the trusted edge reaches mid, so the untrusted edge may use its locked row (RL11).
 #[tokio::test]
