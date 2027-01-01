@@ -1,10 +1,10 @@
 //! The convert service: it starts one worker process for each conversion and gives its answer to the caller. The
 //! service holds a fixed number of places (`convert.workers`); a call that gets no place within `convert.waitMs` is
 //! `server_busy`. A `*_within` call gives a shorter wait (server code gives the rest of its call less a margin, ruling
-//! 27 of lane mail-gaps); a wait of zero is one try. A second pool (`convert.backgroundWorkers`) runs the background calls of the Rust packages (ruling 24
-//! of plan mail-2): such a call never waits, and one org runs one of them at a time (its `BackgroundGate`). The worker
-//! gets an empty environment, a private temp directory, its limits on the command line, and
-//! a wall time: at `convert.timeoutMs` the service kills it. Each failure of the worker is `convert_failed`, with a log
+//! 27 of lane mail-gaps); a wait of zero is one try. A second pool (`convert.backgroundWorkers`) runs the background
+//! calls of the Rust packages (ruling 24 of plan mail-2): such a call never waits, and one org runs one of them at a time
+//! (its `BackgroundGate`). The worker gets an empty environment, a private temp directory, its limits on the command
+//! line, and a wall time: at `convert.timeoutMs` the service kills it. Each failure of the worker is `convert_failed`, with a log
 //! line that has the cause and the exit status (ruling 12).
 use crate::frame::{FrameError, MAX_HEADER_BYTES, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, read_frame_async, write_frame_async};
 use crate::model_depth::{MAX_MODEL_DEPTH, depth_within};

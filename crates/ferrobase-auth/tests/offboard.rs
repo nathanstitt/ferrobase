@@ -51,6 +51,8 @@ enum Outcome {
     Counts(OffboardCounts),
     Refuse(&'static str, &'static str),
     Fail(&'static str),
+    /// The step inserts a note whose title has 70,000 bytes: over a `writes.maxChangeBytes` of 64 KiB.
+    WriteBig,
 }
 
 /// A source with one Rust step of `demo` (the main phase): it keeps each input and gives `outcome`.
@@ -64,9 +66,15 @@ impl OffboardSource for Scripted {
         let (seen, outcome) = (self.seen.clone(), self.outcome.clone());
         let access = Arc::new(PackageAccess::new(BTreeMap::from([(demo(), Peers::default())])));
         let scope = Arc::new(PackageScope { package: demo(), private_tables: BTreeSet::new(), access });
-        let run = Box::new(move |_: &mut ferrobase_data::OffboardTx<'_>, input: &OffboardInput| {
+        let run = Box::new(move |tx: &mut ferrobase_data::OffboardTx<'_>, input: &OffboardInput| {
             seen.lock().expect("the steps").push(input.clone());
             match outcome {
+                Outcome::WriteBig => {
+                    let title = "x".repeat(70_000);
+                    let big = row(&[("id", &ferrobase_data::test_id("big note")), ("title", &title)]);
+                    tx.write(vec![Op::Insert { collection: collection("notes"), row: big }])?;
+                    Ok(OffboardCounts::new())
+                }
                 Outcome::Counts(counts) => Ok(counts),
                 Outcome::Refuse(code, message) => Err(OffboardError::Refused { code: code.into(), message: message.into() }),
                 Outcome::Fail(cause) => Err(OffboardError::Failed(cause.into())),
@@ -285,6 +293,22 @@ async fn a_failure_is_500_with_no_cause() {
         "{socket}"
     );
     assert!(!socket.to_string().contains("secret cause"), "{socket}");
+    assert!(!is_deleted(&auth, &leaver.id));
+    assert_eq!(owner_of(&auth, &ferrobase_data::test_id("note one")), leaver.id);
+    assert!(deleted_events(&auth, &leaver.id).is_empty());
+}
+
+/// Ruling 26 (G226): a step whose write goes over `writes.maxChangeBytes` gives `write_too_large` (413), as a too-large
+/// delete itself, on R44 and on the socket op; the user stays and no event is written.
+#[tokio::test]
+async fn a_step_over_the_change_cap_is_413_write_too_large() {
+    let auth = TestAuth::start(settings().max_change_bytes(65_536)).await;
+    script(&auth, Outcome::WriteBig);
+    let (signed, leaver, heir) = fixture(&auth).await;
+    let reply = r44(&auth, &signed.access_token, &leaver.id, &format!("transferTo={}", heir.id), None).await;
+    assert_eq!((reply.status, code(&reply).as_str()), (413, "write_too_large"), "{reply:?}");
+    let socket = auth.control(&json!({"v": 1, "op": "user.delete", "args": {"user": leaver.id}})).await;
+    assert_eq!(socket["error"]["code"], "write_too_large", "{socket}");
     assert!(!is_deleted(&auth, &leaver.id));
     assert_eq!(owner_of(&auth, &ferrobase_data::test_id("note one")), leaver.id);
     assert!(deleted_events(&auth, &leaver.id).is_empty());

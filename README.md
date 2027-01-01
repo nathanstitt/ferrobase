@@ -299,11 +299,11 @@ The codes:
 | `not_allowed` | 403 | An impersonation session or an API token; server code with no user of the call, or with no right over the target |
 | `reauth_required` | 403 | R57 and `auth.removeSelf` with no fresh step-up proof |
 | `conflict` | 409 | A reassign clashes with a unique index. `error.detail` is `{ field, index, package }` |
-| `write_too_large` | 413 | The rows that the delete changes are over `writes.maxChangeBytes` (see "What bounds the memory of one write") |
+| `write_too_large` | 413 | The rows that the delete changes, or that an offboard step changes, are over `writes.maxChangeBytes` (see "What bounds the memory of one write") |
 | `offboard_refused` | 409 | A package refused. `error.detail` is `{ package, reason, message }` |
 | `last_owner`, `last_superuser` | 409 | The delete would remove the last owner or the last enabled superuser |
 | `user_referenced` | 409 | `ctx.users.delete` or `ctx.users.create` of a seed only: a row points to the deleted user with a relation of `onDelete: 'restrict'`, so the purge cannot remove the user. The seed error has the code and the message only. SQLite does not name the table or the field of that row |
-| `offboard_failed` | 500 | A hook threw, timed out, hit the memory limit or gave bad counts; a Rust step failed. `error.detail` is `{ package }`; the cause goes to the server log only |
+| `offboard_failed` | 500 | A hook threw, timed out, hit the memory limit or gave bad counts; a Rust step failed. A write over `writes.maxChangeBytes` is not this error but `write_too_large`. `error.detail` is `{ package }`; the cause goes to the server log only |
 | `server_busy` | 503 | No runtime of the server code is free for the hooks; send the request again |
 | `offboard_unavailable` | 503 | The CLI with no server |
 
@@ -2893,7 +2893,7 @@ A Rust package gets a narrow handle to the server pool. The handle cannot replac
 - `OffboardContext` gives `user()`, `to()` (`None` in Keep mode), `actor()`, `options()`, `dry_run()`, `self_delete()`, `read(work)` (bound SQL under the layer of the package) and `write(ops)` (validated ops, only on collections that the package can address).
 - Use only the context for data. Each other handle (`PackageData`, `PackageDb`, `Database`, `PackageContext::system`) sends a command to the writer, which runs the step, so the call waits for itself and the writer stops forever.
 - Cause no effect outside the transaction (a mail, a request, a file): a dry run and a failed delete roll it back.
-- `OffboardError::Refused { code, message }` refuses the delete (`offboard_refused`). `OffboardError::Failed` and each refused read or write fail it (`offboard_failed`; the cause goes to the log only). Core checks the counts as for a JS hook (at most 32 keys). A Rust step has no time limit: it is trusted code.
+- `OffboardError::Refused { code, message }` refuses the delete (`offboard_refused`). `OffboardError::Failed` and each refused read or write fail it (`offboard_failed`; the cause goes to the log only). A write over `writes.maxChangeBytes` fails it with `write_too_large` (413), also when the step ignores the error. Core checks the counts as for a JS hook (at most 32 keys). A Rust step has no time limit: it is trusted code.
 
 **Write guards.** A Rust package can refuse a user's write of a collection, as a JS `hooks.guard` does. It implements `RustPackage::guard(&self, cx) -> Option<Arc<dyn RustGuard>>` (module `ferrobase_packages::package_guard`); the default gives none. The binary calls it one time after a successful `start`, and takes the guard away before the package stops.
 
@@ -6158,7 +6158,7 @@ A call takes one of the 8 places of a call for requests in flight (fetches, mail
 |---|---|
 | `invalid_request` | An option that the function does not have; a model that is not JSON (a getter, a function, a cycle, a value that is not finite), or that is nested deeper than 512 levels |
 | `unsupported_format` | omnidoc does not know the format or does not convert the pair |
-| `server_busy` | No worker was free within `convert.waitMs`, or at least 1 s before the wall limit of the call |
+| `server_busy` | No worker was free within `convert.waitMs`, or by 1 s before the wall limit of the call |
 | `convert_failed` | Each other failure: a damaged file, a limit of the worker (memory, CPU time, wall time), a size limit of omnidoc (such as the cell budget), an input or an output over 256 MiB, a model over 8 MiB in server code |
 | `limit_exceeded` | More than 8 requests in flight in the call |
 | `unavailable_here` | Not allowed in this place, or the server has no convert service |
@@ -7310,7 +7310,7 @@ hooks.offboard(async (ctx) => {
 
 - `ctx` is `{ user, to, actor, options, dryRun, self, db }`. `user` is the leaver as the row was before the delete (`id`, `name`, `email`, `username`, `role`); the row is still live. `to` is the new owner (`id`, `name`, `role`), or `null` in Keep mode (always for a self-delete). `actor` is the `Caller` who deletes, or `null` for the CLI and a seed; for `auth.admin.remove` it is the user of the call with the session kind `server`. `options` is the frozen `options` of the request (`{}` when absent). `self` is true for a self-delete. `db` is the `Tx` of the delete transaction, with full authority, as a `before` hook gets. Both phases get the same values.
 - The hook returns nothing or a record of counts, such as `{ addressesMoved: 2 }`: at most 32 keys, each key matches `^[a-z][a-zA-Z0-9_]{0,31}$`, each value is a whole number from 0 to `Number.MAX_SAFE_INTEGER`. The answer of the delete and the event carry the counts of each package under `packages`.
-- `throw reject(code, message)` refuses the delete: the caller gets `offboard_refused` with `{ package, reason: code, message }`. A `reject` of a `before` hook of a write of `ctx.db` that the hook does not catch refuses in the same way. Each other throw, a timeout (`--transaction-hook-limit-ms`, `--hook-wall-limit-ms`), the memory limit and bad counts give `offboard_failed`; the cause goes to the log only. Nothing of the delete commits.
+- `throw reject(code, message)` refuses the delete: the caller gets `offboard_refused` with `{ package, reason: code, message }`. A `reject` of a `before` hook of a write of `ctx.db` that the hook does not catch refuses in the same way. Each other throw, a timeout (`--transaction-hook-limit-ms`, `--hook-wall-limit-ms`), the memory limit and bad counts give `offboard_failed`; the cause goes to the log only. A write of `ctx.db` over `writes.maxChangeBytes` gives `write_too_large` (413), also when the hook catches its error. Nothing of the delete commits.
 - A write of `ctx.db` runs its guards and its `before` hooks. The delete runs no `beforeCommit` hook. Its `after` hooks run after the commit for each row of the commit, with `origin` `offboard`: the users row, each reassigned row, each write of `hooks.offboard.before` and `hooks.offboard` and of the `before` hooks of those writes, and each removed row of `group_members`. Their `user` is the signed-in caller of R44, and null for the CLI, a seed, `auth.admin.remove` and a self-delete. A package can also follow `users` (`deleted` true) for work after the commit. `ctx.db` cannot change the guarded `users` columns or read the private auth tables; such a write fails the delete, also when the hook catches the error.
 - `fetch`, `mail`, the timers and the other side requests throw `unavailable_here`. `jobs.enqueue` is held to the commit, so a dry run or a failed delete drops it.
 

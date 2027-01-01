@@ -99,3 +99,18 @@ impl AppAuthDelete for AuthDeleteService {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ruling 26 (G226): an offboard step over the change cap is `write_too_large` (413); server code gets that code and
+    /// its message, not `server_error`.
+    #[test]
+    fn a_write_too_large_keeps_its_code() {
+        let refusal = refusal_of(AuthError::new("write_too_large", 413, "the rows are too large"));
+        assert_eq!(refusal.code, "write_too_large");
+        assert_eq!(refusal.message, "the rows are too large");
+        assert_eq!(refusal.reason, None);
+    }
+}

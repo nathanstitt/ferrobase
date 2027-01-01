@@ -152,7 +152,8 @@ pub(crate) fn last_owner() -> AuthError {
 /// 6a become `user_deleted` (409) and `user_delete_refused` (403). The offboard of a user delete (plan offboard, D3, C3):
 /// a refusal of a package is `offboard_refused` (409) with the detail `{package, reason, message}`, a failure is
 /// `offboard_failed` (500) with the detail `{package}` and no cause, and a unique clash of the reassign is `conflict` with
-/// the detail `{field, index, package}`. A delete of a `users` row that a relation of `onDelete` restrict blocks is
+/// the detail `{field, index, package}`. A delete whose changes, those of an offboard step too, go over
+/// `writes.maxChangeBytes` is `write_too_large` (413; ruling 26, G226). A delete of a `users` row that a relation of `onDelete` restrict blocks is
 /// `user_referenced` (409) with the detail `{id}`.
 pub(crate) fn map_guard(error: WriteError) -> AuthError {
     // First: the app's message of a seat refusal is free text, which the text matches below must not read.
@@ -1238,7 +1239,7 @@ impl Auth {
 /// # Errors
 ///
 /// `not_found`, `forbidden` (a user actor, spec 6), `last_superuser`, `last_owner`, `offboard_unavailable`,
-/// `server_busy`, `offboard_refused`, `offboard_failed`, `storage`.
+/// `server_busy`, `offboard_refused`, `offboard_failed`, `write_too_large`, `storage`.
 pub fn user_delete(auth: &Auth, actor: &Actor, user: &str) -> AuthResult<()> {
     user_delete_to(auth, actor, user, &DeleteRequest::default()).map(drop)
 }

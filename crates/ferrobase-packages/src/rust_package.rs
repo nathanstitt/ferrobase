@@ -765,7 +765,8 @@ pub trait RustPackage: Send + Sync + 'static {
     ///
     /// [`OffboardError::Refused`] refuses the delete (`offboard_refused` with the code and the message);
     /// [`OffboardError::Failed`] fails it (`offboard_failed`; the cause goes to the log only). Each refused read or write
-    /// of `cx` also fails the delete. Nothing of the delete commits.
+    /// of `cx` also fails the delete; a write over `writes.maxChangeBytes` fails it with `write_too_large` (413). Nothing
+    /// of the delete commits.
     fn offboard(&self, _cx: &mut OffboardContext<'_, '_>) -> Result<OffboardCounts, OffboardError> {
         Ok(OffboardCounts::new())
     }

@@ -152,7 +152,8 @@ pub enum OffboardError {
         /// The package's message.
         message: String,
     },
-    /// The step failed. The text goes to the log only.
+    /// The step failed. The text goes to the log only. The delete fails with `offboard_failed`, but a step whose write went
+    /// over `writes.maxChangeBytes` fails it with that [`WriteError::TooLarge`] (`write_too_large`; ruling 26, G226).
     #[error("the offboard step failed: {0}")]
     Failed(String),
 }
@@ -311,10 +312,20 @@ fn op_collection(op: &Op) -> &CollectionName {
     }
 }
 
-/// The failure of the step of `package`: the cause goes to the log; the error names the package only.
+/// The failure of the step of `package`: the cause goes to the log; the error names the package only. A write that
+/// [`kept`] keeps has its own error.
 fn failed(package: &PackageName, cause: &str) -> WriteError {
     tracing::error!(event = "offboard_failed", package = %package, cause = %cause, "an offboard step failed; the user delete rolls back");
     WriteError::Offboard { package: package.clone(), refusal: None }
+}
+
+/// The error of the delete when the write `error` of the step of `package` failed it. A write over
+/// `writes.maxChangeBytes` stays `write_too_large`, as a too-large delete itself (ruling 26, G226): the caller sees the
+/// same code and the package goes to the log. Each other error is [`failed`].
+fn kept(package: &PackageName, error: WriteError) -> WriteError {
+    let cause = format!("{}: {error}", error.code());
+    let failure = failed(package, &cause);
+    if matches!(error, WriteError::TooLarge { .. }) { error } else { failure }
 }
 
 /// Why `counts` is not a valid record of counts (ruling C2), or `None` when it is.
@@ -471,13 +482,13 @@ fn run_rust(w: &mut Writing<'_, '_>, origin: &Origin, input: &OffboardInput, ste
         (result, tx.spoiled)
     };
     if let Some(fatal) = w.batch.fatal.clone() {
-        return Err(failed(&package, &fatal.to_string()));
+        return Err(kept(&package, fatal));
     }
     match (result, spoiled) {
         (Err(payload), _) => Err(failed(&package, &format!("the step panicked: {}", panic_message(payload)))),
         (Ok(Err(OffboardError::Refused { code, message })), None) => Err(WriteError::Offboard { package, refusal: Some((code, message)) }),
         (Ok(Err(OffboardError::Failed(cause))), None) => Err(failed(&package, &cause)),
-        (Ok(_), Some(spoiled)) => Err(failed(&package, &format!("{}: {spoiled}", spoiled.code()))),
+        (Ok(_), Some(spoiled)) => Err(kept(&package, spoiled)),
         (Ok(Ok(counts)), None) => Ok(counts),
     }
 }
@@ -515,12 +526,7 @@ fn run_js(
         Err(WriteError::Rejected { reason, message, .. }) => {
             Err(WriteError::Offboard { package: package.clone(), refusal: Some((reason, message)) })
         }
-        Err(error) => {
-            let cause = match &error {
-                WriteError::ServerError(detail) => detail.clone(),
-                other => format!("{}: {other}", other.code()),
-            };
-            Err(failed(package, &cause))
-        }
+        Err(WriteError::ServerError(detail)) => Err(failed(package, &detail)),
+        Err(error) => Err(kept(package, error)),
     }
 }

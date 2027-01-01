@@ -1255,7 +1255,8 @@ pub enum WriteError {
     ReadOnly,
     /// An offboard step of a user delete ([`Database::offboard_write`]) refused or failed: the delete rolled back. Its code
     /// is `offboard_refused` with the package's code and message, else `offboard_failed`. The text never holds the cause
-    /// of a failure: the log has it.
+    /// of a failure: the log has it. A step whose write went over `writes.maxChangeBytes` is not this error but
+    /// [`WriteError::TooLarge`] (ruling 26, G226).
     #[error("{}", offboard_text(package, refusal.as_ref()))]
     Offboard {
         /// The package of the step.
