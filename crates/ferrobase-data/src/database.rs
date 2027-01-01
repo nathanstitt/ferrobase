@@ -3103,7 +3103,7 @@ fn accept_drain(w: &mut Writing<'_, '_>, place: &Place<'_>, collection: &Collect
     }
     let now = w.clock.now_ms();
     let drain = crate::jobs::new_job_id(now, w.seed, w.next_job);
-    if crate::drain::add(w.conn, &drain, collection, id, place.origin, now).map_err(write_storage)? {
+    if crate::drain::add(w.conn, &drain, (collection, id), place.origin, (now, w.batch.seq)).map_err(write_storage)? {
         w.batch.drains_added = w.batch.drains_added.saturating_add(1);
         w.drain_mark.store(true, std::sync::atomic::Ordering::SeqCst);
         tracing::info!(event = "drain_started", collection = %collection, id = %id, request_id = %place.origin.request_id, "a delete was accepted as a drain: its rows are nulled in chunks, then the row is deleted");
@@ -3129,7 +3129,8 @@ struct DrainRun {
 /// Each commit runs the `beforeCommit` hooks of `session`, and the delete its `before` hooks, with full authority and
 /// the origin of the accepted delete. A step that fails rolls back; its drain is removed (`Failed`), unless the
 /// error is `storage`, `server_busy` or `read_only`, which a later step can pass: the step then gives the error, and
-/// the drain stays.
+/// the drain stays. The storage errors of one drain are counted (`_drains.tries`): the step with the error number
+/// `DRAIN_STEP_TRIES` removes the drain (`Failed`), so that an error that does not pass does not hold the later drains.
 fn drain_batch(
     conn: &mut Connection,
     schema: &Schema,
@@ -3149,9 +3150,13 @@ fn drain_batch(
         return done(DrainStep::Dropped);
     };
     let row = RowId::from(waiting.row.as_str());
-    if read_row(conn, &collection, unknown(schema, &collection)?, &row)?.is_none() {
+    // A row that another write deleted after the accept (a later delete with at most one chunk left, a cascade from
+    // its parent) is done, also when a row with its id is there again: that is a new row, which no one asked to delete.
+    let gone = read_row(conn, &collection, unknown(schema, &collection)?, &row)?.is_none()
+        || crate::drain::deleted_since(conn, &collection, row.as_str(), waiting.seq).map_err(write_storage)?;
+    if gone {
         crate::drain::remove(conn, id).map_err(write_storage)?;
-        tracing::info!(event = "drain_done", collection = %collection, id = %row, "the row of a drain is gone; the drain is done");
+        tracing::info!(event = "drain_done", collection = %collection, id = %row, "another write deleted the row of a drain; the drain is done");
         return done(DrainStep::Deleted);
     }
     let origin = crate::drain::step_origin(waiting.origin.as_deref());
@@ -3171,7 +3176,14 @@ fn drain_batch(
             }
             Ok(DrainRun { step, commit: Some((seq, origin)) })
         }
-        Err(error @ (WriteError::Storage(_) | WriteError::Busy | WriteError::ReadOnly)) => Err(error),
+        Err(error @ (WriteError::Busy | WriteError::ReadOnly)) => Err(error),
+        // A storage error can pass, so the drain stays; one that comes at each step must not hold the later drains.
+        // When the count itself fails, the storage is not usable now: the drain stays.
+        Err(error @ WriteError::Storage(_))
+            if !crate::drain::tried(conn, id).is_ok_and(|tries| tries >= crate::drain::DRAIN_STEP_TRIES) =>
+        {
+            Err(error)
+        }
         Err(error) => {
             // The transaction of the step rolled back at its drop.
             crate::drain::remove(conn, id).map_err(write_storage)?;
@@ -6471,7 +6483,15 @@ fn writer_loop(
                         capture.clear();
                         let message = panic_message(payload);
                         tracing::error!(panic = %message, "a drain step panicked; it rolled back");
-                        Err(WriteError::Storage(format!("the drain step panicked: {message}")))
+                        // Counted as a storage error of the step: a step that panics each time must not stay for ever.
+                        if crate::drain::tried(&conn, &id).is_ok_and(|tries| tries >= crate::drain::DRAIN_STEP_TRIES)
+                            && crate::drain::remove(&conn, &id).is_ok()
+                        {
+                            tracing::error!(event = "drain_failed", id = %id, code = "storage", "a drain step panicked at each try; the drain is removed, and the row stays");
+                            Ok(DrainStep::Failed { code: "storage".to_string() })
+                        } else {
+                            Err(WriteError::Storage(format!("the drain step panicked: {message}")))
+                        }
                     }
                 };
                 changes_after(&conn, auth, changes_from, &*on_user_changes);
@@ -8469,13 +8489,6 @@ impl Database {
             .map_err(OpenError::Spawn)?;
         let writer_thread_id = writer_thread.thread().id();
         ready_rx.recv().map_err(|_| OpenError::WriterStopped)??;
-        if with_drain_runner {
-            // The thread ends when the database and its writer are gone (`drain_runner`); no one joins it.
-            let (runner_writer, runner_code) = (writer.clone(), seat_code.clone());
-            ferrobase_spawn::thread("ferrobase-drain")
-                .spawn(move || drain_runner(&runner_writer, &runner_code, &drain_woken))
-                .map_err(OpenError::Spawn)?;
-        }
         #[cfg(any(test, feature = "test-support"))]
         let autocheckpoint_read_back = read_back_rx.recv().map_err(|_| OpenError::WriterStopped)?;
         #[cfg(not(any(test, feature = "test-support")))]
@@ -8485,6 +8498,16 @@ impl Database {
         let checkpoint =
             if controlled { Some(crate::checkpoint::CheckpointTask::start(&db_path(dir), asks, task_settings)?) } else { None };
         let readers = (0..reader_sizes.open).map(|_| open_reader(dir, 0)).collect::<Result<Vec<_>, _>>()?;
+        if with_drain_runner {
+            // The last step of the open that can fail: the runner holds a sender of the writer, and the writer ends
+            // only when each sender is gone. An open that failed after this start would leave both threads and the
+            // writer connection. The thread ends when the database and its writer are gone (`drain_runner`); no one
+            // joins it.
+            let (runner_writer, runner_code) = (writer.clone(), seat_code.clone());
+            ferrobase_spawn::thread("ferrobase-drain")
+                .spawn(move || drain_runner(&runner_writer, &runner_code, &drain_woken))
+                .map_err(OpenError::Spawn)?;
+        }
         Ok(Database {
             dir: dir.to_path_buf(),
             served,

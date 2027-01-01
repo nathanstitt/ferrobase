@@ -12,8 +12,8 @@ use std::{
 };
 
 use ferrobase_data::{
-    Authority, Busy, CollectionName, Commit, Database, DrainStep, HookCall, HookInput, HookReply, HookSession, HookTable, Op, Options,
-    Origin, PackageName, Row, RowId, Schema, ServerCode, User, Value, WriteError, test_id,
+    Authority, Busy, CollectionName, Commit, DRAIN_STEP_TRIES, Database, DrainStep, HookCall, HookError, HookInput, HookReply, HookSession,
+    HookTable, Op, Options, Origin, PackageName, Row, RowId, Schema, ServerCode, User, Value, WriteError, test_id,
 };
 use scripted::{Script, Scripted, Seen};
 
@@ -525,4 +525,123 @@ fn a_delete_of_a_user_does_not_drain() {
     assert_eq!(waiting(&db), 0);
     let pet = db.get_record(&Authority::Full, &pets, &id("p0")).unwrap().expect("the pet stays");
     assert!(matches!(pet.get("owner"), None | Some(Value::Null)), "{pet:?}");
+}
+
+/// A drain whose row another write deleted is done: a row that is made again with the same id is a new row, which the
+/// stale drain must not delete.
+#[test]
+fn a_stale_drain_does_not_delete_a_row_that_is_made_again() {
+    let fx = open();
+    add_links(&fx, 0, 25);
+    fx.db.write_as(&Authority::Full, vec![delete_folder()]).unwrap();
+    assert_eq!(fx.db.drain_step().unwrap(), DrainStep::Nulled { rows: CHUNK });
+    assert_eq!(fx.db.drain_step().unwrap(), DrainStep::Nulled { rows: CHUNK });
+    // At most one chunk is left, so this delete is one transaction. The drain still waits.
+    fx.db.write_as(&Authority::Full, vec![delete_folder()]).unwrap();
+    assert!(stored(&fx.db, "folders", "f1").is_none());
+    fx.db.write_as(&Authority::Full, vec![add("folders", "f1", None)]).unwrap();
+    assert_eq!(fx.db.drain_step().unwrap(), DrainStep::Deleted, "the drain is done: its row was deleted");
+    assert!(stored(&fx.db, "folders", "f1").is_some(), "the new folder stays");
+    assert_eq!(waiting(&fx.db), 0);
+    assert_eq!(fx.db.drain_step().unwrap(), DrainStep::Idle);
+}
+
+/// A step that fails with a storage error keeps the drain, so that an error that passes does not lose the delete. An
+/// error that does not pass must not hold the later drains for ever: after [`DRAIN_STEP_TRIES`] such steps the drain
+/// fails.
+#[test]
+fn a_storage_error_of_each_step_fails_the_drain_after_the_tries() {
+    let fx = open();
+    add_links(&fx, 0, 25);
+    fx.db
+        .with_writer(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER links_stop BEFORE UPDATE ON demo_links BEGIN SELECT RAISE(ABORT, 'the test stops each update'); END;",
+            )
+        })
+        .unwrap()
+        .unwrap();
+    fx.db.write_as(&Authority::Full, vec![delete_folder()]).unwrap();
+    for attempt in 1..DRAIN_STEP_TRIES {
+        let step = fx.db.drain_step();
+        assert!(matches!(step, Err(WriteError::Storage(_))), "try {attempt}: {step:?}");
+        assert_eq!(waiting(&fx.db), 1, "try {attempt}: the drain stays");
+    }
+    assert_eq!(fx.db.drain_step().unwrap(), DrainStep::Failed { code: "storage".into() });
+    assert_eq!(waiting(&fx.db), 0);
+    assert!(stored(&fx.db, "folders", "f1").is_some(), "the folder stays");
+}
+
+/// In read-only mode no step runs and the drain stays; after it, the steps continue.
+#[test]
+fn a_step_in_read_only_mode_is_refused_and_the_drain_stays() {
+    let fx = open();
+    add_links(&fx, 0, 25);
+    fx.db.write_as(&Authority::Full, vec![delete_folder()]).unwrap();
+    tokio::runtime::Runtime::new().unwrap().block_on(fx.db.enter_read_only()).unwrap();
+    let step = fx.db.drain_step();
+    assert!(matches!(step, Err(WriteError::ReadOnly)), "{step:?}");
+    fx.db.leave_read_only();
+    assert_eq!(waiting(&fx.db), 1);
+    assert_eq!(run_steps(&fx.db).last(), Some(&DrainStep::Deleted));
+    assert!(stored(&fx.db, "folders", "f1").is_none());
+}
+
+/// A `beforeCommit` hook that refuses a step fails the drain with the code of the refusal.
+#[test]
+fn a_hook_refusal_of_a_step_fails_the_drain() {
+    let fx = open();
+    add_links(&fx, 0, 25);
+    fx.db.write_as(&Authority::Full, vec![delete_folder()]).unwrap();
+    let table = HookTable { before_commit: vec![(0, name("links"))], ..HookTable::default() };
+    let refuse: Script = Arc::new(|_, _, _, _| Err(HookError::Rejected { reason: "no".into(), message: "no".into(), field: None }));
+    let step = fx.db.drain_step_with(Some(Scripted::with_seen(table, vec![refuse], &Seen::default()))).unwrap();
+    assert!(matches!(step, DrainStep::Failed { .. }), "{step:?}");
+    assert_eq!(waiting(&fx.db), 0);
+    assert!(stored(&fx.db, "folders", "f1").is_some(), "the folder stays");
+    assert_eq!(nulled(&fx.db, "links", "l", "folder", 25).0, 0, "the step rolled back: no link is null");
+}
+
+/// The built-in `users` with a `setNull` relation to `teams`: `users` is the child of the one-statement set-null.
+const USERS_CHILD: &str = r#"{
+    "formatVersion": 7,
+    "collections": {
+        "teams": {
+            "fields": { "name": { "type": "text", "required": false } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        },
+        "users": {
+            "fields": {
+                "name": { "type": "text", "required": true, "default": "" },
+                "team": { "type": "relation", "target": "teams", "required": false, "onDelete": "setNull" }
+            },
+            "indexes": [],
+            "rules": { "read": {}, "create": null, "update": null, "delete": null }
+        }
+    }
+}"#;
+
+/// Review Focus 4: a delete of a row that a `setNull` field of `users` points to changes the user in the transaction
+/// of the delete: the field is null and the version is raised by 1.
+#[test]
+fn a_set_null_with_users_as_the_child_changes_the_user() {
+    let schema = Schema::from_compiled(&PackageName::builtin(), USERS_CHILD).unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let db = open_at(dir.path(), schema, options(false), &commits, true);
+    let (users, teams) = (CollectionName::parse("users").unwrap(), CollectionName::parse("teams").unwrap());
+    let team: Row = [("id".to_string(), text(&test_id("t1")))].into();
+    let user: Row = [("id".to_string(), text(&test_id("u1"))), ("team".to_string(), text(&test_id("t1")))].into();
+    db.write_as(
+        &Authority::Full,
+        vec![Op::Insert { collection: teams.clone(), row: team }, Op::Insert { collection: users.clone(), row: user }],
+    )
+    .unwrap();
+    db.write_as(&Authority::Full, vec![Op::Delete { collection: teams, id: id("t1") }]).unwrap();
+    let user = db.get_record(&Authority::Full, &users, &id("u1")).unwrap().expect("the user stays");
+    assert!(matches!(user.get("team"), None | Some(Value::Null)), "{user:?}");
+    assert_eq!(user.get("_version"), Some(&Value::Int(2)), "{user:?}");
+    let last = commits.lock().unwrap().last().cloned().expect("a commit");
+    assert_eq!(last.changes.len(), 2, "the delete of the team and the change of the user");
 }

@@ -22,14 +22,20 @@ use crate::{
 };
 
 /// The table of the deletes that drain. `origin` is the request and the caller of the delete, as JSON; the steps commit
-/// with them.
+/// with them. `seq` is the commit number of the accept: a tombstone of the row with a higher number says that another
+/// write deleted the row after it. `tries` counts the steps that failed with a storage error.
 pub(crate) const DRAINS_DDL: &str = "CREATE TABLE IF NOT EXISTS _drains (
     id TEXT PRIMARY KEY, collection TEXT NOT NULL, row TEXT NOT NULL, origin TEXT, created_at INTEGER NOT NULL,
+    seq INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0,
     UNIQUE (collection, row)
 ) STRICT;";
 
 /// The default of [`crate::Options::drain_chunk_rows`]: 1000 rows.
 pub const DEFAULT_DRAIN_CHUNK_ROWS: usize = 1000;
+
+/// The steps of one drain that can fail with a storage error before the drain fails. A storage error can pass (a full
+/// disk), so the drain stays for the next try; an error that does not pass must not hold the later drains for ever.
+pub const DRAIN_STEP_TRIES: i64 = 5;
 
 /// What one step of a drain did ([`crate::Database::drain_step`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,20 +67,37 @@ pub(crate) struct Waiting {
     pub(crate) collection: String,
     pub(crate) row: String,
     pub(crate) origin: Option<String>,
+    /// The commit number of the accept.
+    pub(crate) seq: i64,
 }
 
 fn waiting(row: &rusqlite::Row<'_>) -> rusqlite::Result<Waiting> {
-    Ok(Waiting { id: row.get(0)?, collection: row.get(1)?, row: row.get(2)?, origin: row.get(3)? })
+    Ok(Waiting { id: row.get(0)?, collection: row.get(1)?, row: row.get(2)?, origin: row.get(3)?, seq: row.get(4)? })
 }
 
 /// The oldest row of `_drains`.
 pub(crate) fn oldest(conn: &Connection) -> rusqlite::Result<Option<Waiting>> {
-    conn.query_row("SELECT id, collection, row, origin FROM _drains ORDER BY created_at, id LIMIT 1", [], waiting).optional()
+    conn.query_row("SELECT id, collection, row, origin, seq FROM _drains ORDER BY created_at, id LIMIT 1", [], waiting).optional()
 }
 
 /// The row `id` of `_drains`.
 pub(crate) fn by_id(conn: &Connection, id: &str) -> rusqlite::Result<Option<Waiting>> {
-    conn.query_row("SELECT id, collection, row, origin FROM _drains WHERE id = ?1", [id], waiting).optional()
+    conn.query_row("SELECT id, collection, row, origin, seq FROM _drains WHERE id = ?1", [id], waiting).optional()
+}
+
+/// Counts one step of the drain `id` that failed with a storage error, and gives the count.
+pub(crate) fn tried(conn: &Connection, id: &str) -> rusqlite::Result<i64> {
+    conn.query_row("UPDATE _drains SET tries = tries + 1 WHERE id = ?1 RETURNING tries", [id], |row| row.get(0))
+}
+
+/// True when a write deleted the row `row` of `collection` in a commit after the commit `seq`: the row has a
+/// tombstone with a higher number. A row with that id that is there now was made again; it is another row.
+pub(crate) fn deleted_since(conn: &Connection, collection: &CollectionName, row: &str, seq: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM _tombstones WHERE collection = ?1 AND id = ?2 AND seq > ?3)",
+        rusqlite::params![collection.to_string(), row, seq],
+        |found| found.get(0),
+    )
 }
 
 /// Removes the row `id` of `_drains`.
@@ -82,18 +105,19 @@ pub(crate) fn remove(conn: &Connection, id: &str) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM _drains WHERE id = ?1", [id]).map(|_| ())
 }
 
-/// Stores the delete of the row `row` of `collection`, when `_drains` does not have it. True when it stored a row.
+/// Stores the delete of the row `row` of `collection`, when `_drains` does not have it. `seq` is the commit number of
+/// the transaction. True when it stored a row.
 pub(crate) fn add(
     conn: &Connection,
     id: &str,
-    collection: &CollectionName,
-    row: &RowId,
+    (collection, row): (&CollectionName, &RowId),
     origin: &Origin,
-    now_ms: i64,
+    (now_ms, seq): (i64, i64),
 ) -> rusqlite::Result<bool> {
     conn.execute(
-        "INSERT INTO _drains (id, collection, row, origin, created_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (collection, row) DO NOTHING",
-        rusqlite::params![id, collection.to_string(), row.as_str(), origin_text(origin), now_ms],
+        "INSERT INTO _drains (id, collection, row, origin, created_at, seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT (collection, row) DO NOTHING",
+        rusqlite::params![id, collection.to_string(), row.as_str(), origin_text(origin), now_ms, seq],
     )
     .map(|added| added == 1)
 }
