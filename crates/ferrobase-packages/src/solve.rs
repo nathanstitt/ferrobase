@@ -12,7 +12,7 @@ use pubgrub::{
 };
 
 use crate::manifest::CompiledManifest;
-use crate::npm::git::{GitSpec, SubPath};
+use crate::npm::git::{GitRepo, GitSpec};
 use crate::npm::{NpmName, NpmVersion, Request, clip};
 use crate::version::{PackageVersion, VersionRange};
 
@@ -274,9 +274,20 @@ impl PeerSource {
     }
 }
 
-/// The repo and the directory of a git spec: two commits of them are one source.
-fn git_location(spec: &GitSpec) -> (String, Option<String>) {
-    (spec.without_committish(), spec.committish.path.as_ref().map(SubPath::as_text))
+/// The host, repo path and directory of a git spec, in any spelling.
+type GitLocation = (String, String, Option<String>);
+
+/// True when both specs name one repo and directory: two commits of them are one source. A spec of a host that no identity
+/// can hold is no source of another spec.
+fn same_location(left: Option<&GitLocation>, spec: &GitSpec) -> bool {
+    left.is_some_and(|left| GitRepo::spec_location(spec).as_ref() == Some(left))
+}
+
+/// The location and the committish of a `peerSources` value that is a git spec, both in one form for each spelling; `None`
+/// for any other text, so it names the source of no spec.
+fn git_target(source: &str) -> Option<(GitLocation, Option<String>)> {
+    let spec = GitSpec::parse_top(source).ok().flatten()?;
+    Some((GitRepo::spec_location(&spec)?, spec.committish.text()))
 }
 
 /// The state of one solve. pubgrub's methods take `&self`, so the provider keeps it in a `Mutex` (ruling 25).
@@ -288,8 +299,8 @@ struct State<'a, 'b> {
     loads: usize,
     /// The source of each package name that the solve knows.
     sources: BTreeMap<PackageName, Source>,
-    /// The repo and directory of each source that a git `peerSources` gave.
-    git_peers: BTreeMap<PackageName, (String, Option<String>)>,
+    /// The location of each source that a git `peerSources` gave.
+    git_peers: BTreeMap<PackageName, Option<GitLocation>>,
     /// The edge of the request to each asked package: its set and the text of the request.
     asked: BTreeMap<PackageName, (Set, String)>,
     /// The candidates of each node, in the order of ruling 10.
@@ -424,16 +435,19 @@ impl<'a, 'b> State<'a, 'b> {
     }
 
     /// True when `dependant` is trusted, or when a trusted package that the solve has read so far (a fixed manifest, or a
-    /// manifest that the solve loaded before this one) names the same source of `peer`. A trusted package of the command
+    /// manifest that the solve loaded before this one) names the same repo, directory and commit of `peer`, in any spelling:
+    /// trust for one commit is not trust for another one. A trusted package of the command
     /// whose manifest loads later does not count, so the order of the reads can make the fetch untrusted. That fails
     /// closed (a private origin is not reached), and the order is fixed, so the result is the same at each run.
     fn names_trusted(&self, peer: &PackageName, dependant: &PackageName, manifest: &CompiledManifest) -> bool {
-        let source = manifest.peer_sources.get(peer.as_str());
+        let target = |manifest: &CompiledManifest| manifest.peer_sources.get(peer.as_str()).and_then(|source| git_target(source));
+        let source = target(manifest);
         let fixed = self.input.fixed.iter().map(|fixed| &fixed.manifest);
         let asked = self.manifests.values();
         self.input.git_trusted.contains(dependant)
             || fixed.chain(asked).any(|other| {
-                other.peer_sources.get(peer.as_str()) == source
+                source.is_some()
+                    && target(other) == source
                     && PackageName::parse(&other.name).is_ok_and(|name| self.input.git_trusted.contains(&name))
             })
     }
@@ -452,7 +466,7 @@ impl<'a, 'b> State<'a, 'b> {
                         return Err(name_taken(peer, (by, npm), (&format!("peerSources of {dependant}"), other)));
                     }
                     PeerSource::Npm(_) => location.is_some(),
-                    PeerSource::Git(spec) => !asked && location != Some(&git_location(spec)),
+                    PeerSource::Git(spec) => !asked && !same_location(location.and_then(Option::as_ref), spec),
                 };
                 if differs {
                     return Err(SolveError {
@@ -486,7 +500,7 @@ impl<'a, 'b> State<'a, 'b> {
                             text: format!("{by} gives {} as the package {peer}, and it is the package {other}", npm.as_str()),
                         });
                     }
-                    self.git_peers.insert(peer.clone(), git_location(&spec));
+                    self.git_peers.insert(peer.clone(), GitRepo::spec_location(&spec));
                     npm
                 }
             };

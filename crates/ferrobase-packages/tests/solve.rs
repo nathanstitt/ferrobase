@@ -832,9 +832,50 @@ fn a_git_source_that_a_trusted_package_names_is_trusted_in_any_order() {
     }
 }
 
+/// One repo in two spellings is the same source for the trust of a fetch; another commit of the repo is not, so a registry
+/// dependant cannot get the token for a commit that no trusted package names.
+#[test]
+fn a_trusted_git_source_is_the_same_in_any_spelling_but_not_at_another_commit() {
+    let trust = |named: &str, by_trusted: &str| {
+        let mut index = Index::default();
+        index.add_all("@acme/calendar", "calendar", &["2.1.0"], &Spec::default());
+        index.git.insert(named.to_owned(), "@acme/calendar".to_owned());
+        index.git.insert(by_trusted.to_owned(), "@acme/calendar".to_owned());
+        let dependant = |package: &str, source: &str| {
+            let sources = [("calendar", source)];
+            manifest(package, "1.0.0", &Spec { peers: &[("calendar", "^2")], sources: &sources, ..Spec::default() })
+        };
+        // The solve reads the registry dependant `aaa` before the trusted installed `zzz` gives its source.
+        index.add("@acme/other", "1.0.0", dependant("aaa", named));
+        let fixed = [Fixed { manifest: dependant("zzz", by_trusted) }];
+        let (binary, trusted) = (version(BINARY), BTreeSet::from([name("zzz")]));
+        let asked = [asked("@acme/other", "^1")];
+        let input = SolveInput { binary: &binary, fixed: &fixed, available_rust: &[], asked: &asked, removed: &[], git_trusted: &trusted };
+        let solved = solve(&input, &mut index).is_ok();
+        (solved, index.git_asked.iter().map(|(_, trusted)| *trusted).collect::<Vec<_>>())
+    };
+    for (named, by_trusted) in [
+        ("github:acme/calendar", "GITHUB:Acme/Calendar"),
+        ("github:acme/calendar", "git+https://github.com/acme/calendar.git"),
+        ("github:acme/calendar#v2::path:pkg", "git+https://github.com/acme/calendar#path:pkg::v2"),
+        ("github:acme/calendar#", "github:acme/calendar"),
+    ] {
+        assert_eq!(trust(named, by_trusted), (true, vec![true]), "{named} and {by_trusted}");
+    }
+    // Another commit of one repo is the same source of the package, with no trust; another directory or repo is refused.
+    for (named, by_trusted, one_source) in [
+        ("github:acme/calendar#v2", "github:acme/calendar", true),
+        ("github:acme/calendar", "GITHUB:acme/calendar#v2", true),
+        ("github:acme/calendar#path:pkg", "github:acme/calendar", false),
+        ("github:acme/calendar", "gitlab:acme/calendar", false),
+    ] {
+        assert_eq!(trust(named, by_trusted), (one_source, vec![false]), "{named} and {by_trusted}");
+    }
+}
+
 /// A git repo is another source than the registry and than another repo: two `peerSources` that differ so are
 /// `package_name_taken` in both orders, and so is a tree with the npm name of another package of the solve. Two commits of
-/// one repo are one source.
+/// one repo, in any spelling, are one source.
 #[test]
 fn a_git_peer_source_does_not_hide_another_source() {
     let dependant = |package: &str, source: &str| {
@@ -844,19 +885,31 @@ fn a_git_peer_source_does_not_hide_another_source() {
     let solve_two = |first: &str, second: &str| {
         let mut index = Index::default();
         index.add_all("@acme/calendar", "calendar", &["2.1.0"], &Spec::default());
-        for spec in ["github:acme/calendar", "github:acme/calendar#v2", "github:a/b"] {
+        for spec in [
+            "github:acme/calendar",
+            "github:acme/calendar#v2",
+            "GITHUB:Acme/Calendar",
+            "git+https://github.com/acme/calendar.git#v2",
+            "github:acme/calendar#path:pkg",
+            "github:a/b",
+        ] {
             index.git.insert(spec.to_owned(), "@acme/calendar".to_owned());
         }
         index.add("@acme/crm", "1.0.0", dependant("crm", first)).add("@acme/todo", "1.0.0", dependant("todo", second));
         run(&mut index, &[], &[], &[asked("@acme/crm", "^1"), asked("@acme/todo", "^1")], &[])
     };
-    for (first, second) in
-        [("github:acme/calendar", "@acme/calendar"), ("@acme/calendar", "github:acme/calendar"), ("github:acme/calendar", "github:a/b")]
-    {
+    for (first, second) in [
+        ("github:acme/calendar", "@acme/calendar"),
+        ("@acme/calendar", "github:acme/calendar"),
+        ("github:acme/calendar", "github:a/b"),
+        ("github:acme/calendar", "github:acme/calendar#path:pkg"),
+    ] {
         let error = solve_two(first, second).unwrap_err();
         assert_eq!(error.code, "package_name_taken", "{first} and {second}: {error}");
     }
-    solve_two("github:acme/calendar", "github:acme/calendar#v2").unwrap();
+    for second in ["github:acme/calendar#v2", "GITHUB:Acme/Calendar", "git+https://github.com/acme/calendar.git#v2"] {
+        solve_two("github:acme/calendar", second).unwrap_or_else(|error| panic!("{second}: {error}"));
+    }
 
     // The tree of the git source of `calendar` names the npm package of the command.
     let mut index = git_peer_index();
