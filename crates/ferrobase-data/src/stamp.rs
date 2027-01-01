@@ -3,8 +3,9 @@
 //! deleted gets a tombstone with that number, in the batch's transaction. Each row of a watched collection that left a
 //! scope of a live watch gets a departure with that number, in the same transaction (`crate::departures`).
 //!
-//! The write path sets `_seq` in its own statements (an insert, an update, the version raise of a
-//! set-null row), so for those rows the pass runs no statement. It finds the other rows in the
+//! The write path sets `_seq` in its own statements (an insert, an update, the statement of a delete that
+//! nulls the rows of its set-null relations, the version raise of a row that a cascade nulled), so for
+//! those rows the pass runs no statement. It finds the other rows in the
 //! preupdate capture, which records every row change of the batch, the foreign-key actions of SQLite
 //! and the rows that raw SQL changes included. A row that raw SQL made or changed also gets its `_version`
 //! from the pass, whatever the statement wrote (spec sections 6.5 and 15.2). One exception: the audit writer
@@ -62,13 +63,13 @@ struct Touched {
 
 /// The value of a scope column of a row: the bytes of a text value; `None` for any other value. Raw SQL can write text
 /// that is not UTF-8, so the bytes are kept as SQLite has them.
-type Scope = Option<Vec<u8>>;
+type Scope = Option<std::sync::Arc<[u8]>>;
 
 /// One departure (ruling 14): a row that left a scope of a watched column.
 struct Departure {
     collection: CollectionName,
     column: String,
-    scope: Vec<u8>,
+    scope: std::sync::Arc<[u8]>,
     id: String,
 }
 

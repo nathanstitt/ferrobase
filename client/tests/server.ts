@@ -74,6 +74,11 @@ export interface ServerOptions {
      */
     rowLimit?: number
     /**
+     * The most rows of one step of a delete that drains (`--writes-drain-chunk-rows`). Left out: the server's own 1000.
+     * A test of a drain sets a small one, so that it writes a few rows and not thousands.
+     */
+    drainChunkRows?: number
+    /**
      * Roles to set, by user name, in addition to dave's `admin` (`ferrobase auth set-role` while the server is stopped).
      * A user that is not named keeps the role that it has. The role is part of the session fingerprint, so a restart
      * that changes the role of a user gives that user's next `ready` as not resumed.
@@ -125,6 +130,7 @@ async function setRoles(dataDir: string, options: ServerOptions): Promise<void> 
 function launch(dataDir: string, port: number, options: ServerOptions): Promise<Started> {
     const interval = options.aggregateIntervalMs === undefined ? [] : ['--aggregate-interval-ms', String(options.aggregateIntervalMs)]
     const rowLimit = options.rowLimit === undefined ? [] : ['--row-limit', String(options.rowLimit)]
+    const drainChunk = options.drainChunkRows === undefined ? [] : ['--writes-drain-chunk-rows', String(options.drainChunkRows)]
     // The first start is on port 0, so the URL has no port. The origin is local, which the sync server lets in anyway.
     const publicUrl = ['--public-url', 'http://localhost']
     // `--prebuilt`: the web build of the run, made once by tests/global-setup.ts. A server that built the web app at each
@@ -132,7 +138,7 @@ function launch(dataDir: string, port: number, options: ServerOptions): Promise<
     // run at the same time, and their tests ran past the time-out.
     const web = ['--prebuilt', fromSetup('FERROBASE_TEST_WEB')]
     const app = fromSetup('FERROBASE_TEST_APP')
-    const child = spawn(binary, ['serve', '--app', app, '--data', dataDir, '--port', String(port), ...publicUrl, ...web, ...interval, ...rowLimit], {
+    const child = spawn(binary, ['serve', '--app', app, '--data', dataDir, '--port', String(port), ...publicUrl, ...web, ...interval, ...rowLimit, ...drainChunk], {
         stdio: ['ignore', 'pipe', 'inherit'],
     })
     running.add(child)

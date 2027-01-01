@@ -137,6 +137,7 @@ pub const RESERVED_PACKAGE_NAMES: &[&str] = &[
     "cron",
     "departures",
     "dev",
+    "drains",
     "ferrobase",
     "file",
     "files",

@@ -37,6 +37,7 @@ use crate::{
     capture::{Capture, Stored, has_net_change, id_in, load_columns, raw_id, record_changes, table_names, to_changes},
     connection::MAX_STORED_VALUE_BYTES,
     departures::{DEPARTURES_DDL, HORIZONS_DDL, ScopeChanges, Watch, WatchError, WatchSet},
+    drain::DrainStep,
     expand::{ExpandError, ExpandLimits, ExpandPlan, ExpandedSnapshot, Link, NodeRows},
     expr::{Expr, ExprError, MAX_NODES},
     guard::{AuthGuard, Denied, OwnerRole, ScopeFlag},
@@ -50,7 +51,7 @@ use crate::{
     raw_sql::{RawFailure, SqlCommand, SqlRow, SqlScope, SqlValue, TriggerMap, prepare_raw, run_sql_command},
     rule::{ROW_ALIAS, RowRule},
     scalar::{Row, Scalar, User, Value, limit_problem, text_bytes, type_problem, value_problem},
-    schema::{Collection, FieldType, Schema, SchemaError, index_name},
+    schema::{Collection, DrainPath, FieldType, OnDelete, Schema, SchemaError, index_name},
     seed::SeedSource,
     server_read::{ByteStop, RowsWithin},
     session::{
@@ -364,8 +365,19 @@ pub struct Options {
     pub hook_limits: HookLimits,
     /// The most bytes of the old and new values of the row changes of one transaction
     /// ([`DEFAULT_MAX_CHANGE_BYTES`], `writes.maxChangeBytes`): text and blob lengths, 8 for a number, 0 for null.
-    /// A transaction over it rolls back with `write_too_large`.
+    /// A value counts when the change capture copies it. A value that a row keeps through a change, and through each
+    /// later change of the transaction, is copied and counted one time: an update counts the row before it and the
+    /// values that it changes. A transaction over it rolls back with `write_too_large`.
     pub max_change_bytes: u64,
+    /// The most rows of one step of a drain ([`crate::DEFAULT_DRAIN_CHUNK_ROWS`], `writes.drainChunkRows`; at least 1):
+    /// a delete of a row that more rows point to with a relation with `drain: true` is accepted and not run, and each
+    /// later step ([`Database::drain_step`]) is one commit that nulls at most this number of rows.
+    pub drain_chunk_rows: usize,
+    /// True (the default): a thread of the database runs the steps of its drains ([`Database::drain_step`]) until no
+    /// delete waits, from the first [`Database::attach_seat_code`] on (a database with no attached code source runs
+    /// no step by itself, so that no step skips the hooks of the app). False: only a call of
+    /// [`Database::drain_step`] runs a step.
+    pub drain_runner: bool,
     /// The timer that measures the hook time of a transaction ([`SystemTimer`]); a test gives its own.
     pub hook_timer: Arc<dyn HookTimer>,
     /// A failure point for tests: it runs before each request of server code on the open transaction, on the
@@ -557,6 +569,8 @@ impl Default for Options {
         Options {
             hook_limits: HookLimits::default(),
             max_change_bytes: DEFAULT_MAX_CHANGE_BYTES,
+            drain_chunk_rows: crate::drain::DEFAULT_DRAIN_CHUNK_ROWS,
+            drain_runner: true,
             hook_timer: Arc::new(SystemTimer),
             #[cfg(any(test, feature = "test-support"))]
             request_fault: None,
@@ -2329,16 +2343,19 @@ fn auth_triggers(guard: Option<AuthGuard>) -> &'static [&'static str] {
 /// and sets its `_seq` to the commit's number `seq`; SQLite's action does neither. `start` is the
 /// number of changes the capture had before the statement.
 ///
-/// The writer runs no update during a delete op, so each update recorded since `start` is a
+/// The rows that point to the named row are nulled before the statement, with their version and number
+/// (`null_direct_relations`, `direct` rows, for the log); SQLite's action finds none of them. So this pass
+/// raises the rows that a cascade below the named row nulls.
+///
+/// The writer runs no update between `start` and this pass, so each update recorded since `start` is a
 /// foreign-key action: the schema's relations have only `ON DELETE` actions, and only `SET NULL`
-/// updates a row. This also covers rows that a cascade below the named row nulls. A row with two
-/// such fields is raised once. A row that the same statement also deletes is not found, and the
+/// updates a row. A row with two such fields is raised once. A row that the same statement also deletes is not found, and the
 /// update changes nothing. Each version update is captured too, and `to_changes` merges it with the
 /// action's change into one change: the row before the action, and the row after the raise.
 ///
 /// Cost: one pass over the changes of this statement in memory, and one `UPDATE` by primary key per
 /// nulled row. A delete that nulls no row runs no extra statement.
-fn version_set_null_rows(conn: &Connection, feed: &Feed<'_>, start: usize, seq: i64) -> Result<(), WriteError> {
+fn version_set_null_rows(conn: &Connection, feed: &Feed<'_>, start: usize, seq: i64, direct: usize) -> Result<(), WriteError> {
     let mut deleted = 0_usize;
     let mut nulled: BTreeSet<(CollectionName, String)> = BTreeSet::new();
     feed.capture.visit_since(start, |change| match (&change.old, &change.new) {
@@ -2363,8 +2380,59 @@ fn version_set_null_rows(conn: &Connection, feed: &Feed<'_>, start: usize, seq: 
             .map_err(|e| sqlite_error(name, &RowId::from(id.as_str()), None, Statement::Update, e))?;
     }
     // The named row is one of the deletes.
-    tracing::debug!(cascaded = deleted.saturating_sub(1), set_null = nulled.len(), "a delete ran its relations' actions");
+    tracing::debug!(cascaded = deleted.saturating_sub(1), direct, set_null = nulled.len(), "a delete ran its relations' actions");
     Ok(())
+}
+
+/// Nulls each field that points to the row `id` of `target` with a `setNull` relation, before the delete of that row:
+/// one statement for each collection with such a field. The statement also raises the `_version` of each row that it
+/// changes by one and sets its `_seq` to the commit's number, so each row has one change, and no row is left for
+/// `version_set_null_rows`. Returns the number of rows changed.
+///
+/// A row with two such fields is changed once. The statement is a record write of the child's table: it runs in the
+/// layer of the child's package (`RecordLayer`), and its changes are record changes, as those of SQLite's action are.
+/// SQLite's own action still runs at the delete and finds no row; it nulls the rows below a cascade, which this
+/// function does not reach.
+///
+/// Cost: one `UPDATE` for each collection with such a field, which finds its rows as SQLite's action does (by the
+/// index of the field, when it has one).
+fn null_direct_relations(w: &Writing<'_, '_>, target: &CollectionName, id: &RowId) -> Result<usize, WriteError> {
+    let mut changed = 0_usize;
+    for (child, spec) in &w.schema.collections {
+        let fields: Vec<&String> = spec
+            .fields
+            .iter()
+            .filter(
+                |(_, field)| matches!(&field.field_type, FieldType::Relation { target: to, on_delete: OnDelete::SetNull } if to == target),
+            )
+            .map(|(name, _)| name)
+            .collect();
+        // A collection with no table yet (not migrated) has no row to null.
+        if fields.is_empty() || !w.feed.columns.contains_key(child) {
+            continue;
+        }
+        // The names come from a validated schema, so they are safe as quoted identifiers.
+        let assignments: Vec<String> = match fields.as_slice() {
+            [field] => vec![format!("\"{field}\" = NULL")],
+            fields => {
+                fields.iter().map(|field| format!("\"{field}\" = CASE WHEN \"{field}\" = ?2 THEN NULL ELSE \"{field}\" END")).collect()
+            }
+        };
+        let conditions: Vec<String> = fields.iter().map(|field| format!("\"{field}\" = ?2")).collect();
+        let text = format!(
+            "UPDATE \"{}\" SET {}, \"_version\" = \"_version\" + 1, \"{SEQ}\" = ?1 WHERE {}",
+            child.table(),
+            assignments.join(", "),
+            conditions.join(" OR ")
+        );
+        let layer = RecordLayer::push(w.conn, w.feed, child)?;
+        let done = w
+            .conn
+            .execute(&text, rusqlite::params![w.batch.seq, id.as_str()])
+            .map_err(|e| sqlite_error(child, id, Some(spec), Statement::Update, e));
+        changed = changed.saturating_add(finish_record(w.feed, layer.finish(done))?);
+    }
+    Ok(changed)
 }
 
 /// What the ops of one batch share: the commit's number, the versions of the rows that it deleted, the hook
@@ -2380,6 +2448,9 @@ pub(crate) struct Batch {
     /// The rows that the enqueues of the transaction added to `_jobs`: the transaction commits when it is above 0 (an
     /// enqueue is a change, plan 2 E10), and after its commit the writer wakes the job runner.
     pub(crate) jobs_added: usize,
+    /// The deletes that the transaction accepted as drains (rows of `_drains`, `accept_drain`): it commits when it is
+    /// above 0, as for an enqueue.
+    pub(crate) drains_added: usize,
     /// The KV writes (a set or a delete) of the transaction: it commits when it is above 0, as for an enqueue.
     pub(crate) kv_written: usize,
     /// The marks of the record of seeding that the transaction wrote (`seed.mark`): it commits when it is above 0, as for a
@@ -2411,6 +2482,7 @@ impl Batch {
             clock: HookClock::default(),
             fatal: None,
             jobs_added: 0,
+            drains_added: 0,
             kv_written: 0,
             seeded_written: 0,
             yjs_appended: Vec::new(),
@@ -2652,6 +2724,12 @@ pub(crate) struct Writing<'a, 'f> {
     pub(crate) ends: std::rc::Rc<crate::progress::Ends>,
     /// The write guards of the Rust packages: the guards of a user's op inside the transaction (`Place::guards_in_tx`).
     pub(crate) guards: &'a crate::WriteGuards,
+    /// The chunk of a drain (`Options::drain_chunk_rows`): a delete with more rows to null is accepted and not run.
+    pub(crate) drain_chunk: usize,
+    /// Set when the transaction accepted a delete (`Tools::drain_mark`).
+    pub(crate) drain_mark: &'a AtomicBool,
+    /// The row that the last step of its drain deletes in this transaction: its delete runs, with no accept.
+    pub(crate) draining: Option<(CollectionName, RowId)>,
 }
 
 /// What the writer gives each transaction from its options: the hook limits, the hook timer, the failure point of
@@ -2674,6 +2752,11 @@ pub(crate) struct Tools<'t> {
     pub(crate) marks: MarksTable<'t>,
     /// The write guards of the Rust packages (`Database::write_guards`).
     pub(crate) guards: &'t crate::WriteGuards,
+    /// The chunk of a drain (`Options::drain_chunk_rows`).
+    pub(crate) drain_chunk: usize,
+    /// Set when a transaction accepted a delete (`accept_drain`): after the command, the writer wakes the drain runner.
+    /// A transaction that rolled back leaves it set; the runner then finds no row.
+    pub(crate) drain_mark: &'t AtomicBool,
 }
 
 impl Tools<'_> {
@@ -2779,6 +2862,9 @@ impl<'t> Tools<'t> {
             seat_cause: None,
             ends: std::rc::Rc::default(),
             guards: self.guards,
+            drain_chunk: self.drain_chunk,
+            drain_mark: self.drain_mark,
+            draining: None,
         }
     }
 }
@@ -2962,17 +3048,230 @@ pub(crate) fn apply(
             check_version(&collection, &id, &old, expect)?;
             // Only the named row's rule, on the stored row before the delete and before its cascades: see `Op::Delete`.
             authorize_delete(w.conn, w.schema, &collection, spec, authority, &old)?;
+            // After the guards, the version check and the rule: a delete that drains is stored and not run.
+            if accept_drain(w, place, &collection, &id)? {
+                return Ok(None);
+            }
             if let Some(session) = session {
                 run_before_hooks(w, session, (place, hook_authority), &mut time, &collection, Operation::Delete, old, None)?;
             }
+            let direct = null_direct_relations(w, &collection, &id)?;
+            // After the statements above: the pass sees only the changes of the `DELETE`, the rows below a cascade.
             let start = w.feed.capture.recorded();
-            // A `restrict` failure ends the batch here; its rollback undoes the statement's actions.
+            // A `restrict` failure ends the batch here; its rollback undoes the statement's actions and the nulls above.
             let layer = RecordLayer::push(w.conn, w.feed, &collection)?;
             finish_record(w.feed, layer.finish(delete_row(w.conn, &collection, &id)))?;
-            finish_record(w.feed, version_set_null_rows(w.conn, w.feed, start, w.batch.seq))?;
+            finish_record(w.feed, version_set_null_rows(w.conn, w.feed, start, w.batch.seq, direct))?;
             Ok(None)
         }
     }
+}
+
+/// The drain paths of `collection` (`Schema::drains`) whose tables are there: a collection with no table yet (not
+/// migrated) has no row.
+fn drain_paths(schema: &Schema, feed: &Feed<'_>, collection: &CollectionName) -> Vec<DrainPath> {
+    let has_table = |name: &CollectionName| feed.columns.contains_key(name);
+    schema
+        .drains(collection)
+        .into_iter()
+        .filter(|path| has_table(&path.child) && path.via.iter().all(|(name, _)| has_table(name)))
+        .collect()
+}
+
+/// The accept of a drain (`crate::drain`): true when the delete of the row `id` of `collection` would null more rows
+/// of the relations with `drain: true` than one chunk. The delete is then stored in `_drains` and not run: no hook, no
+/// statement of the delete. A row that `_drains` has already is not stored again. The rule, the guards and the version
+/// of the delete were checked before this point; the last step of the drain runs with full authority.
+///
+/// Cost: for a collection with no drain path, one walk of the schema; else one count for each path, which stops at
+/// one chunk plus one row.
+fn accept_drain(w: &mut Writing<'_, '_>, place: &Place<'_>, collection: &CollectionName, id: &RowId) -> Result<bool, WriteError> {
+    if w.draining.as_ref().is_some_and(|(draining, row)| draining == collection && row == id) {
+        return Ok(false);
+    }
+    // The delete of a user is one transaction with its offboard (the sessions, the reassign, the steps of the packages).
+    if crate::seat::is_users(collection) {
+        return Ok(false);
+    }
+    let paths = drain_paths(w.schema, w.feed, collection);
+    if paths.is_empty() {
+        return Ok(false);
+    }
+    let chunk = w.drain_chunk.max(1);
+    if crate::drain::count(w.conn, &paths, id.as_str(), chunk.saturating_add(1)).map_err(write_storage)? <= chunk {
+        return Ok(false);
+    }
+    let now = w.clock.now_ms();
+    let drain = crate::jobs::new_job_id(now, w.seed, w.next_job);
+    if crate::drain::add(w.conn, &drain, (collection, id), place.origin, (now, w.batch.seq)).map_err(write_storage)? {
+        w.batch.drains_added = w.batch.drains_added.saturating_add(1);
+        w.drain_mark.store(true, std::sync::atomic::Ordering::SeqCst);
+        tracing::info!(event = "drain_started", collection = %collection, id = %id, request_id = %place.origin.request_id, "a delete was accepted as a drain: its rows are nulled in chunks, then the row is deleted");
+    }
+    Ok(true)
+}
+
+/// What a step of a drain gives the writer: what it did, and the number and the origin of its commit when it made
+/// one.
+struct DrainRun {
+    step: DrainStep,
+    commit: Option<(u64, Origin)>,
+}
+
+/// Runs one step of the drain `id` (`crate::drain`), each in one transaction:
+///
+/// - the row of `_drains` is gone: `Deleted`, as for a row that is deleted;
+/// - the schema has the collection no more, or its table is not there: the drain is removed (`Dropped`);
+/// - the row is gone: the drain is removed (`Deleted`);
+/// - more rows than one chunk are left: one commit nulls one chunk of the first path that has rows (`Nulled`);
+/// - else one commit deletes the row as `Op::Delete` does, and removes the drain (`Deleted`).
+///
+/// Each commit runs the `beforeCommit` hooks of `session`, and the delete its `before` hooks, with full authority and
+/// the origin of the accepted delete. A step that fails rolls back; its drain is removed (`Failed`), unless the
+/// error is `storage`, `server_busy` or `read_only`, which a later step can pass: the step then gives the error, and
+/// the drain stays. The storage errors of one drain are counted (`_drains.tries`): the step with the error number
+/// `DRAIN_STEP_TRIES` removes the drain (`Failed`), so that an error that does not pass does not hold the later drains.
+fn drain_batch(
+    conn: &mut Connection,
+    schema: &Schema,
+    feed: &Feed<'_>,
+    tools: Tools<'_>,
+    (id, at): (&str, i64),
+    session: Option<&mut (dyn HookSession + 'static)>,
+) -> Result<DrainRun, WriteError> {
+    let done = |step| Ok(DrainRun { step, commit: None });
+    let Some(waiting) = crate::drain::by_id(conn, id).map_err(write_storage)? else { return done(DrainStep::Deleted) };
+    let known = CollectionName::parse(&waiting.collection)
+        .ok()
+        .filter(|name| schema.collections.contains_key(name) && feed.columns.contains_key(name));
+    let Some(collection) = known else {
+        crate::drain::remove(conn, id).map_err(write_storage)?;
+        tracing::warn!(event = "drain_dropped", collection = %waiting.collection, id = %waiting.row, "the collection of a drain is not in the schema, or has no table; the drain is removed");
+        return done(DrainStep::Dropped);
+    };
+    let row = RowId::from(waiting.row.as_str());
+    // A row that another write deleted after the accept (a later delete with at most one chunk left, a cascade from
+    // its parent) is done, also when a row with its id is there again: that is a new row, which no one asked to delete.
+    let gone = read_row(conn, &collection, unknown(schema, &collection)?, &row)?.is_none()
+        || crate::drain::deleted_since(conn, &collection, row.as_str(), waiting.seq).map_err(write_storage)?;
+    if gone {
+        crate::drain::remove(conn, id).map_err(write_storage)?;
+        tracing::info!(event = "drain_done", collection = %collection, id = %row, "another write deleted the row of a drain; the drain is done");
+        return done(DrainStep::Deleted);
+    }
+    let origin = crate::drain::step_origin(waiting.origin.as_deref());
+    let paths = drain_paths(schema, feed, &collection);
+    let chunk = tools.drain_chunk.max(1);
+    let left = crate::drain::count(conn, &paths, row.as_str(), chunk.saturating_add(1)).map_err(write_storage)?;
+    let work = if left > chunk { DrainWork::Null(&paths) } else { DrainWork::Delete(id) };
+    match drain_transaction(conn, schema, feed, tools, (work, &collection, &row), (&origin, at), session) {
+        Ok((step, seq)) => {
+            match &step {
+                DrainStep::Nulled { rows } => {
+                    tracing::debug!(event = "drain_step", collection = %collection, id = %row, rows, seq, "a drain step nulled one chunk");
+                }
+                _ => {
+                    tracing::info!(event = "drain_done", collection = %collection, id = %row, seq, "the last step of a drain deleted the row");
+                }
+            }
+            Ok(DrainRun { step, commit: Some((seq, origin)) })
+        }
+        Err(error @ (WriteError::Busy | WriteError::ReadOnly)) => Err(error),
+        // A storage error can pass, so the drain stays; one that comes at each step must not hold the later drains.
+        // When the count itself fails, the storage is not usable now: the drain stays.
+        Err(error @ WriteError::Storage(_))
+            if !crate::drain::tried(conn, id).is_ok_and(|tries| tries >= crate::drain::DRAIN_STEP_TRIES) =>
+        {
+            Err(error)
+        }
+        Err(error) => {
+            // The transaction of the step rolled back at its drop.
+            crate::drain::remove(conn, id).map_err(write_storage)?;
+            tracing::error!(event = "drain_failed", collection = %collection, id = %row, code = error.code(), error = %error, "a drain step failed; the drain is removed, the row stays, and the rows that earlier steps nulled stay null");
+            done(DrainStep::Failed { code: error.code().to_string() })
+        }
+    }
+}
+
+/// The work of the transaction of a drain step.
+#[derive(Clone, Copy)]
+enum DrainWork<'a> {
+    /// Null one chunk of the first of these paths that has rows.
+    Null(&'a [DrainPath]),
+    /// Delete the row, and remove the drain with this id.
+    Delete(&'a str),
+}
+
+/// The transaction of one drain step for the row `row` of `collection`: the work, the `beforeCommit` hooks, and the
+/// commit (`finish_batch`), as `write_batch` for a write with full authority. Returns the step and the number of its
+/// commit.
+fn drain_transaction(
+    conn: &mut Connection,
+    schema: &Schema,
+    feed: &Feed<'_>,
+    tools: Tools<'_>,
+    (work, collection, row): (DrainWork<'_>, &CollectionName, &RowId),
+    (origin, at): (&Origin, i64),
+    mut session: Option<&mut (dyn HookSession + 'static)>,
+) -> Result<(DrainStep, u64), WriteError> {
+    let (tx, seq) = match begin_batch(conn, None)? {
+        Begun::Open(tx, seq) => (tx, seq),
+        // A batch with no key is never a replay.
+        Begun::Replayed(_) => return Err(WriteError::Storage("a drain step with no key was taken as a replay".into())),
+    };
+    let mut w = tools.writing(&tx, schema, feed, Batch::new(seq), None);
+    let step = match work {
+        DrainWork::Null(paths) => {
+            let limit = i64::try_from(tools.drain_chunk.max(1)).unwrap_or(i64::MAX);
+            let mut rows = 0_usize;
+            for path in paths {
+                // A record write of the child's table, as `null_direct_relations`.
+                let layer = RecordLayer::push(w.conn, w.feed, &path.child)?;
+                let done = w
+                    .conn
+                    .execute(&crate::drain::null_statement(path), rusqlite::params![seq, row.as_str(), limit])
+                    .map_err(|e| sqlite_error(&path.child, row, None, Statement::Update, e));
+                rows = finish_record(w.feed, layer.finish(done))?;
+                if rows > 0 {
+                    break;
+                }
+            }
+            if rows == 0 {
+                return Err(WriteError::Storage(format!("collection \"{collection}\", id \"{row}\": a drain step found no row to null")));
+            }
+            DrainStep::Nulled { rows }
+        }
+        DrainWork::Delete(_) => {
+            w.draining = Some((collection.clone(), row.clone()));
+            let place = Place { origin, outer: None, chain: &[], guards_in_tx: false, records: false };
+            let current: Option<&mut dyn HookSession> = match session.as_mut() {
+                Some(session) => Some(&mut **session),
+                None => None,
+            };
+            apply(&mut w, current, &Authority::Full, &place, Op::Delete { collection: collection.clone(), id: row.clone() }, None)?;
+            DrainStep::Deleted
+        }
+    };
+    let mut failure = w.batch.fatal.clone().or_else(|| transaction_gone(&tx));
+    if failure.is_none() && has_net_change(feed) {
+        let current: Option<&mut dyn HookSession> = match session.as_mut() {
+            Some(session) => Some(&mut **session),
+            None => None,
+        };
+        failure = run_before_commit(&mut w, current, origin, HookAuthority::Full).err();
+    }
+    let Writing { batch, .. } = w;
+    log_slow(&batch.clock, &tools.limits, origin);
+    if let Some(error) = failure.or_else(|| batch.fatal.clone()).or_else(|| transaction_gone(&tx)) {
+        return Err(error);
+    }
+    if let DrainWork::Delete(id) = work {
+        crate::drain::remove(&tx, id).map_err(write_storage)?;
+    }
+    let actor = AuditActor::of(origin);
+    let audit = tools.audit(schema, &actor).with_jobs(batch.jobs_added).with_events(&batch.events);
+    let seq = finish_batch(tx, feed, batch.seq, at, None, StoredAnswer::default(), None, None, audit, origin, HookAuthority::Full)?;
+    Ok((step, seq))
 }
 
 /// The result of a record statement: `write_too_large` when its changes put the transaction over the cap, before the
@@ -4160,7 +4459,7 @@ fn offboard_batch(
         return Ok(OffboardEnd::DryRun);
     }
     let changed_rows = feed.capture.recorded() > 0;
-    if !changed_rows && batch.jobs_added == 0 && batch.kv_written == 0 && batch.seeded_written == 0 {
+    if !changed_rows && batch.jobs_added == 0 && batch.drains_added == 0 && batch.kv_written == 0 && batch.seeded_written == 0 {
         audit_refused()?;
         // Only private tables changed: they are not collections, so no new number and no commit event.
         tx.commit().map_err(write_storage)?;
@@ -4525,6 +4824,17 @@ pub(crate) enum WriterCommand {
         span: crate::TraceContext,
         reply: Sender<Result<Written, WriteError>>,
     },
+    /// The oldest row of `_drains` (`Database::drain_step`): the caller takes the session of its step before the step.
+    DrainNext {
+        reply: Sender<Result<Option<crate::drain::Waiting>, WriteError>>,
+    },
+    /// One step of the drain `id` (`drain_batch`), with the session of its hooks.
+    DrainStep {
+        id: String,
+        session: Option<Box<dyn HookSession>>,
+        span: crate::TraceContext,
+        reply: Sender<Result<DrainStep, WriteError>>,
+    },
     /// The orderly stop: the writer removes the mark of an open database (`mark_closed`), closes its connection, and
     /// then answers `reply`.
     Shutdown {
@@ -4683,8 +4993,10 @@ impl WriterCommand {
             | WriterCommand::Cron { .. }
             | WriterCommand::Files { .. }
             | WriterCommand::Yjs { .. }
+            | WriterCommand::DrainStep { .. }
             | WriterCommand::Watch { .. } => true,
             WriterCommand::Guard { .. }
+            | WriterCommand::DrainNext { .. }
             | WriterCommand::Shutdown { .. }
             | WriterCommand::EnterReadOnly { .. }
             | WriterCommand::Audit { .. }
@@ -4716,6 +5028,8 @@ impl WriterCommand {
             WriterCommand::Files { .. } => "files",
             WriterCommand::Yjs { .. } => "yjs",
             WriterCommand::Watch { .. } => "watch",
+            WriterCommand::DrainNext { .. } => "drain_next",
+            WriterCommand::DrainStep { .. } => "drain_step",
             WriterCommand::Audit { .. } => "audit",
             WriterCommand::AfterHooks { .. } => "after_hooks",
             WriterCommand::Guard { .. } => "guard",
@@ -4790,7 +5104,12 @@ impl WriterCommand {
             WriterCommand::Watch { reply, .. } => {
                 let _ = reply.send(Err(WatchError::ReadOnly));
             }
+            WriterCommand::DrainStep { session, reply, .. } => {
+                drop(session);
+                let _ = reply.send(Err(WriteError::ReadOnly));
+            }
             command @ (WriterCommand::Guard { .. }
+            | WriterCommand::DrainNext { .. }
             | WriterCommand::Shutdown { .. }
             | WriterCommand::EnterReadOnly { .. }
             | WriterCommand::Audit { .. }
@@ -5092,8 +5411,11 @@ pub struct Database {
     /// [`Database::refuse_job_ends_for_tests`].
     #[cfg(any(test, feature = "test-support"))]
     refuse_job_ends: AtomicBool,
-    /// The code source of the seat check (`Database::attach_seat_code`); `None` until the binary attaches one.
-    seat_code: Mutex<Option<crate::seat::SeatCodeSource>>,
+    /// The code source of the seat check and of the drain steps (`Database::attach_seat_code`); `None` until the binary
+    /// attaches one. The drain runner holds the same cell.
+    seat_code: Arc<Mutex<Option<crate::seat::SeatCodeSource>>>,
+    /// The wake of the drain runner: the end of the read-only mode sends it (the writer has its own sender).
+    drain_wake: mpsc::Sender<()>,
     /// The write guards of the Rust packages (`Database::write_guards`); the writer thread holds the same table, for the
     /// guards of a user's op inside a transaction.
     pub(crate) write_guards: crate::WriteGuards,
@@ -5289,6 +5611,7 @@ fn open_writer_connection(dir: &Path, scope: &ScopeFlag, owner: &OwnerRole) -> R
     )
     .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::jobs::JOBS_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(crate::drain::DRAINS_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     let redacted = crate::jobs::redact_failed_after(&conn).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     if redacted > 0 {
         tracing::info!(redacted, "the start removed the records of failed after runs");
@@ -5768,6 +6091,9 @@ struct WriterSide {
     stats: Arc<AtomicU64>,
     /// The write guards of the Rust packages (`Database::write_guards`).
     guards: crate::WriteGuards,
+    /// The wake of the drain runner (`drain_runner`): after a command that accepted a delete, and at the start when
+    /// `_drains` has a row.
+    drain_wake: mpsc::Sender<()>,
 }
 
 fn writer_loop(
@@ -5794,10 +6120,24 @@ fn writer_loop(
         after_wake,
         stats,
         guards,
+        drain_wake,
     } = side;
     #[cfg(not(any(test, feature = "test-support")))]
-    let WriterSide { mut wal, scope, again, served, commit_wake, watched, next_job, read_only, checkpoint, after_wake, stats, guards } =
-        side;
+    let WriterSide {
+        mut wal,
+        scope,
+        again,
+        served,
+        commit_wake,
+        watched,
+        next_job,
+        read_only,
+        checkpoint,
+        after_wake,
+        stats,
+        guards,
+        drain_wake,
+    } = side;
     // The `after` hooks of the current generation and the stamp of their set (`Database::set_after_hooks`): none until
     // the pool publishes its set.
     let mut after_hooks: (u64, Arc<AfterSet>) = (0, Arc::new(AfterSet::default()));
@@ -5817,6 +6157,8 @@ fn writer_loop(
         row_limits: _,
         hook_limits,
         max_change_bytes,
+        drain_chunk_rows,
+        drain_runner: _,
         hook_timer,
         request_fault,
         on_user_changes,
@@ -5848,6 +6190,8 @@ fn writer_loop(
             row_limits: _,
             hook_limits,
             max_change_bytes,
+            drain_chunk_rows,
+            drain_runner: _,
             hook_timer,
             on_user_changes,
             mut packages,
@@ -5869,8 +6213,20 @@ fn writer_loop(
     let mut shutdown = None;
     // True when the loop ends because the writer cannot serve on its connection any more.
     let mut died = false;
+    // Set by a transaction that accepted a delete as a drain (`accept_drain`).
+    let drain_mark = AtomicBool::new(false);
+    // A drain that an earlier run left: the runner continues it.
+    match crate::drain::oldest(&conn) {
+        Ok(Some(_)) => drain_mark.store(true, std::sync::atomic::Ordering::SeqCst),
+        Ok(None) => {}
+        Err(error) => {
+            tracing::error!(error = %error, "the table of the drains was not read at the start; a drain that waits starts at the next accept");
+        }
+    }
     // `marks` is set when the guard comes.
     let mut tools = Tools {
+        drain_chunk: drain_chunk_rows,
+        drain_mark: &drain_mark,
         limits: hook_limits,
         timer: &hook_timer,
         fault: request_fault.as_ref(),
@@ -5909,6 +6265,11 @@ fn writer_loop(
         // (ruling 30). The ask never waits.
         if let Some(asker) = &checkpoint {
             asker.after_commit();
+        }
+        // After a command that accepted a delete (its commit is done), and one time at the start. With no runner
+        // (`Options::drain_runner`), no one receives.
+        if drain_mark.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let _ = drain_wake.send(());
         }
         let Ok(command) = commands.recv() else { break };
         // The read-only mode (plan 9-1, ruling 14): the one check of each write of the app, at the one place that commits.
@@ -6070,6 +6431,71 @@ fn writer_loop(
                 // After the commit and its listeners: the changes of `users` that the batch's triggers wrote (ruling R-f).
                 changes_after(&conn, auth, changes_from, &*on_user_changes);
                 // The session ends with its batch, before the answer goes out.
+                drop(session);
+                let _ = reply.send(answer);
+            }
+            WriterCommand::DrainNext { reply } => {
+                let _ = reply.send(crate::drain::oldest(&conn).map_err(write_storage));
+            }
+            WriterCommand::DrainStep { id, mut session, span, reply } => {
+                let _entered = span.enter();
+                let now = clock.now_ms();
+                capture.clear();
+                let feed = Feed {
+                    capture: &capture,
+                    tables: &tables,
+                    columns: &columns,
+                    file_fields: &file_fields,
+                    yjs_fields: &yjs_fields,
+                    auth_triggers: auth_triggers(guard),
+                    access: packages.as_ref(),
+                    triggers: &triggers,
+                    watched: &watched,
+                    audit: schema.audit(),
+                    after: &after_hooks.1,
+                };
+                let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
+                let changes_from = changes_before(&conn, auth);
+                let ran = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    drain_batch(&mut conn, &schema, &feed, tools, (&id, now), session.as_deref_mut())
+                }));
+                if let Err(problem) = close_open_transaction(&conn, "drain") {
+                    tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a drain step; the writer stops");
+                    died = true;
+                    break;
+                }
+                let answer = match ran {
+                    Ok(Ok(DrainRun { step, commit: Some((seq, origin)) })) => {
+                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), seq, (&origin, HookAuthority::Full));
+                        published = seq;
+                        wal.after_commit();
+                        Ok(step)
+                    }
+                    Ok(Ok(DrainRun { step, commit: None })) => {
+                        capture.clear();
+                        Ok(step)
+                    }
+                    Ok(Err(error)) => {
+                        capture.clear();
+                        Err(error)
+                    }
+                    Err(payload) => {
+                        capture.clear();
+                        let message = panic_message(payload);
+                        tracing::error!(panic = %message, "a drain step panicked; it rolled back");
+                        // Counted as a storage error of the step: a step that panics each time must not stay for ever.
+                        if crate::drain::tried(&conn, &id).is_ok_and(|tries| tries >= crate::drain::DRAIN_STEP_TRIES)
+                            && crate::drain::remove(&conn, &id).is_ok()
+                        {
+                            tracing::error!(event = "drain_failed", id = %id, code = "storage", "a drain step panicked at each try; the drain is removed, and the row stays");
+                            Ok(DrainStep::Failed { code: "storage".to_string() })
+                        } else {
+                            Err(WriteError::Storage(format!("the drain step panicked: {message}")))
+                        }
+                    }
+                };
+                changes_after(&conn, auth, changes_from, &*on_user_changes);
+                // The session ends with its step, before the answer goes out.
                 drop(session);
                 let _ = reply.send(answer);
             }
@@ -7978,6 +8404,10 @@ impl Database {
         let writer_stats = stats.clone();
         let write_guards = crate::WriteGuards::default();
         let writer_guards = write_guards.clone();
+        let (drain_wake, drain_woken) = mpsc::channel();
+        let writer_drain_wake = drain_wake.clone();
+        let with_drain_runner = options.drain_runner;
+        let seat_code: Arc<Mutex<Option<crate::seat::SeatCodeSource>>> = Arc::default();
         // The writer of this database runs in the span of its open: a line of a write goes to the org of the database.
         let writer_thread = ferrobase_spawn::thread("ferrobase-writer")
             .spawn(move || {
@@ -8033,6 +8463,7 @@ impl Database {
                                 after_wake: writer_after_wake,
                                 stats: writer_stats,
                                 guards: writer_guards,
+                                drain_wake: writer_drain_wake,
                             };
                             writer_loop(conn, writer_schema, columns, commands, options, &writer_wake, side)
                         }));
@@ -8067,6 +8498,16 @@ impl Database {
         let checkpoint =
             if controlled { Some(crate::checkpoint::CheckpointTask::start(&db_path(dir), asks, task_settings)?) } else { None };
         let readers = (0..reader_sizes.open).map(|_| open_reader(dir, 0)).collect::<Result<Vec<_>, _>>()?;
+        if with_drain_runner {
+            // The last step of the open that can fail: the runner holds a sender of the writer, and the writer ends
+            // only when each sender is gone. An open that failed after this start would leave both threads and the
+            // writer connection. The thread ends when the database and its writer are gone (`drain_runner`); no one
+            // joins it.
+            let (runner_writer, runner_code) = (writer.clone(), seat_code.clone());
+            ferrobase_spawn::thread("ferrobase-drain")
+                .spawn(move || drain_runner(&runner_writer, &runner_code, &drain_woken))
+                .map_err(OpenError::Spawn)?;
+        }
         Ok(Database {
             dir: dir.to_path_buf(),
             served,
@@ -8103,7 +8544,8 @@ impl Database {
             readers_opened: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-support"))]
             refuse_job_ends: AtomicBool::new(false),
-            seat_code: Mutex::new(None),
+            seat_code,
+            drain_wake,
             write_guards,
             #[cfg(any(test, feature = "test-support"))]
             guard_hold: crate::write_guard::GuardHolds::default(),
@@ -8139,8 +8581,13 @@ impl Database {
     /// the pool, and `serve` replaces it with the hub's server code. Each later write that has no session of its own
     /// and has an insert or update of `users` asks the source for a seat session (`ServerCode::seat_session`). The
     /// source must not hold the database strongly (the server code holds it): give it a `Weak`.
+    ///
+    /// The steps of a drain take their sessions from the same source ([`Database::drain_step`],
+    /// `ServerCode::session`), and the drain runner runs no step before the first attach.
     pub fn attach_seat_code(&self, source: crate::seat::SeatCodeSource) {
         *self.seat_code.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source);
+        // The drain runner waits for the first attach. With no runner, no one receives.
+        let _ = self.drain_wake.send(());
     }
 
     /// The code source of the seat check, when one is attached.
@@ -8239,7 +8686,35 @@ impl Database {
     /// Turns the read-only mode off: the next write command runs again, and the job runner and the scheduler go on.
     pub fn leave_read_only(&self) {
         self.read_only.release();
+        // A drain that waited for the end of the mode goes on. With no runner, no one receives.
+        let _ = self.drain_wake.send(());
         tracing::info!("the app takes writes again");
+    }
+
+    /// Runs one step of the oldest drain now (`crate::drain`), and returns what it did; [`DrainStep::Idle`] when no
+    /// delete waits. The step is one command of the writer, after the commands that wait. Its hooks (`beforeCommit`,
+    /// and the `before` hooks of the delete) run in a session of the attached server code
+    /// ([`Database::attach_seat_code`]); with none attached they do not run. The drain runner calls this
+    /// (`Options::drain_runner`); a caller that runs the steps itself turns the runner off. Do not call it on the
+    /// writer thread (from a hook): the call would wait for itself.
+    ///
+    /// # Errors
+    ///
+    /// `server_busy` when no runtime is free for the session, `read_only` in the read-only mode, and `storage`: the
+    /// drain stays, and a later step can pass. A step that fails in another way is [`DrainStep::Failed`].
+    pub fn drain_step(&self) -> Result<DrainStep, WriteError> {
+        let source = self.seat_source();
+        drain_step_on(&self.writer, |next| drain_session(source.as_ref(), next)).unwrap_or_else(|WriterGone| Err(drain_writer_gone()))
+    }
+
+    /// [`Database::drain_step`] with `session` for the hooks of the step, in place of a session of the attached server
+    /// code.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::drain_step`].
+    pub fn drain_step_with(&self, session: Option<Box<dyn HookSession>>) -> Result<DrainStep, WriteError> {
+        drain_step_on(&self.writer, |_| Ok(session)).unwrap_or_else(|WriterGone| Err(drain_writer_gone()))
     }
 
     /// Holds the next write command on the writer thread, before it runs: the first receiver ends when the writer holds
@@ -11559,6 +12034,102 @@ impl Database {
         drop(self.use_changed.wait_while(state, |state| state.in_use > 0).unwrap_or_else(std::sync::PoisonError::into_inner));
         lock_or_inner(&self.readers).clear();
         writer
+    }
+}
+
+/// The writer thread ended: it takes no command, or it dropped the answer of one.
+struct WriterGone;
+
+fn drain_writer_gone() -> WriteError {
+    WriteError::Storage("the writer thread stopped during the drain step".into())
+}
+
+/// One step of the oldest drain, as two commands of `writer`: the oldest row of `_drains`, then its step with the
+/// session that `session` gives for that row. The session is taken here, before the step goes to the writer, as the
+/// session of each write is: a wait for a runtime on the writer thread would hold each write that a runtime waits
+/// for.
+fn drain_step_on(
+    writer: &Sender<WriterCommand>,
+    session: impl FnOnce(&crate::drain::Waiting) -> Result<Option<Box<dyn HookSession>>, WriteError>,
+) -> Result<Result<DrainStep, WriteError>, WriterGone> {
+    let (reply, answer) = mpsc::channel();
+    writer.send(WriterCommand::DrainNext { reply }).map_err(|_| WriterGone)?;
+    let next = match answer.recv().map_err(|_| WriterGone)? {
+        Ok(Some(next)) => next,
+        Ok(None) => return Ok(Ok(DrainStep::Idle)),
+        Err(error) => return Ok(Err(error)),
+    };
+    let session = match session(&next) {
+        Ok(session) => session,
+        Err(error) => return Ok(Err(error)),
+    };
+    let (reply, answer) = mpsc::channel();
+    let command = WriterCommand::DrainStep { id: next.id, session, span: crate::TraceContext::capture(), reply };
+    writer.send(command).map_err(|_| WriterGone)?;
+    answer.recv().map_err(|_| WriterGone)
+}
+
+/// The session of the hooks of a step of the drain `next`, from the server code of `source`: the session of a write
+/// with the delete of the row. `None` with no source, with no server code, and when the server code has no hook for
+/// such a write.
+fn drain_session(
+    source: Option<&crate::seat::SeatCodeSource>,
+    next: &crate::drain::Waiting,
+) -> Result<Option<Box<dyn HookSession>>, WriteError> {
+    let Some(source) = source else { return Ok(None) };
+    // The step drops a drain whose collection is not a name.
+    let Ok(collection) = CollectionName::parse(&next.collection) else { return Ok(None) };
+    let ops = [Op::Delete { collection, id: RowId::from(next.row.as_str()) }];
+    match std::panic::catch_unwind(AssertUnwindSafe(|| source().map(|code| code.session(&ops)))) {
+        Ok(None) => Ok(None),
+        Ok(Some(Ok(session))) => Ok(session),
+        Ok(Some(Err(crate::session::Busy))) => Err(WriteError::Busy),
+        Err(payload) => Err(WriteError::ServerError(format!(
+            "the server code panicked when it gave the session of a drain step: {}",
+            panic_message(payload)
+        ))),
+    }
+}
+
+/// How long the drain runner waits before it tries again after a step that gave an error (no runtime was free, a
+/// storage error).
+const DRAIN_RETRY: Duration = Duration::from_secs(1);
+
+/// The loop of the drain runner, on its own thread (`Options::drain_runner`): after each wake it runs the steps
+/// (`drain_step_on`, with the sessions of the server code of `code`) until no delete waits. It runs no step before a
+/// code source is attached (`Database::attach_seat_code`). The writer wakes it after a command that accepted a delete
+/// and one time at its start; the attach and the end of the read-only mode wake it too. A step
+/// that gives `read_only` ends the round: the end of the mode is the next wake. After another error the runner tries
+/// again after [`DRAIN_RETRY`] or at the next wake. The loop ends when the writer is gone, or when the database and
+/// the writer dropped their senders of `woken`.
+fn drain_runner(writer: &Sender<WriterCommand>, code: &Mutex<Option<crate::seat::SeatCodeSource>>, woken: &mpsc::Receiver<()>) {
+    let mut retry = false;
+    loop {
+        if retry {
+            if woken.recv_timeout(DRAIN_RETRY) == Err(mpsc::RecvTimeoutError::Disconnected) {
+                return;
+            }
+        } else if woken.recv().is_err() {
+            return;
+        }
+        // One round serves each wake that came so far.
+        while woken.try_recv().is_ok() {}
+        retry = false;
+        loop {
+            // Before the attach no step runs: a step with no session would skip the hooks of the app. A process that
+            // attaches no code (a command with no server) runs no step; the drain waits for the server.
+            let Some(source) = lock_or_inner(code).clone() else { break };
+            match drain_step_on(writer, |next| drain_session(Some(&source), next)) {
+                Ok(Ok(DrainStep::Idle) | Err(WriteError::ReadOnly)) => break,
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(event = "drain_waits", code = error.code(), error = %error, "a drain step gave an error; the runner tries again");
+                    retry = true;
+                    break;
+                }
+                Err(WriterGone) => return,
+            }
+        }
     }
 }
 

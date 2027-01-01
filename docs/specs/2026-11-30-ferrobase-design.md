@@ -127,6 +127,7 @@ Part 1a built this section; its spec is `docs/specs/2026-11-30-data-core-1a-sche
 - The server stores a SHA-256 checksum of each applied migration file and refuses to start when an applied file changed, is gone, or a new file sorts before it.
 - After the migrations, the server compares the tables with the schema and refuses to start when they disagree.
 - A cascaded delete and a `setNull` update reach subscribers as normal changes in the same commit.
+- A `setNull` relation with `drain: true` is the one exception: a delete of a row that more rows point to than `writes.drainChunkRows` (1000) is accepted and answered, then the server nulls the rows in separate commits of at most that number of rows, and deletes the row in the last commit. The delete is then not one transaction (README, "A delete that nulls very many rows: `drain`").
 - Client types are inferred from the TypeScript schema directly. There are no generated type files for the client. Server code has one generated declaration file, `<app>/server/ferrobase-env.d.ts`, which lists the app's schemas, with a companion module of field references for filters; the row types are still inferred (part 3a).
 - A package owns only its own tables. The runner refuses a package migration that changes a core table. To extend a core table (for example `users`), a package makes its own table with a foreign key.
 - A package can reference (foreign key) core tables and its own tables. References to the tables of packages in its `peerVersions` wait for sub-project 4.

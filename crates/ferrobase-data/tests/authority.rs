@@ -937,6 +937,16 @@ const ENTRIES: &[(&str, Bound)] = &[
         "operator_upgrades::Database::upgrades_at_start",
         Bound::Unruled("writes the record of automatic upgrades only: no row of a collection"),
     ),
+    // The drain of a delete: a step takes no op and no row from its caller. It continues a delete that `_drains` holds,
+    // and the delete rule, the guards and the expected version of that delete were checked when it was accepted.
+    (
+        "database::Database::drain_step",
+        Bound::Unruled("runs one step of a stored delete, whose rule was checked at its accept: the caller gives no op"),
+    ),
+    (
+        "database::Database::drain_step_with",
+        Bound::Unruled("runs one step of a stored delete, whose rule was checked at its accept: the caller gives no op"),
+    ),
 ];
 
 /// Point 1 of the task: no public entry of the crate reads or writes rows of a collection without an

@@ -1306,6 +1306,7 @@ fn relations_json() -> String {
             ),
         ),
         ("locks", collection(vec![("parent", relation("parents", "restrict"))], &all)),
+        ("trees", collection(vec![("up", relation("trees", "setNull"))], &all)),
         ("nodes", collection(vec![("parent", relation("nodes", "cascade"))], &all)),
         ("xs", collection(vec![("y", relation("ys", "cascade"))], &all)),
         ("ys", collection(vec![("x", relation("xs", "cascade"))], &all)),
@@ -1510,6 +1511,86 @@ fn no_hook_runs_for_a_set_null_update() {
     before::write(&db, &alice(), None, &collections, vec![remove("parents", &test_id("p1"))], Box::new(count)).unwrap();
     assert_eq!(stored(&db, "toys", &test_id("y1")).unwrap()["a"], Value::Null);
     assert_eq!(*calls.lock().unwrap(), 0);
+}
+
+/// The debug event of the writer for the relation actions of a delete.
+const ACTIONS_EVENT: &str = "a delete ran its relations' actions";
+
+/// The rows that point to the deleted row with a set-null relation are nulled, versioned and stamped by one statement
+/// of the delete for each collection (`direct`); no row is left for the pass that raises one row at a time
+/// (`set_null`).
+#[test]
+fn a_delete_nulls_its_direct_rows_with_no_version_pass() {
+    let capture = ferrobase_testlog::Capturing::start();
+    let dir = ferrobase_testlog::private_tempdir();
+    let (db, commits) = open_relations(dir.path());
+    let mut ops = vec![add("parents", &test_id("p1"), &[]), add("parents", &test_id("p2"), &[])];
+    ops.extend((0..3).map(|n| add("toys", &test_id(&format!("y{n}")), &[("a", &test_id("p1"))])));
+    ops.push(add("toys", &test_id("other"), &[("a", &test_id("p2"))]));
+    db.write(&alice(), ops).unwrap();
+    db.write(&alice(), vec![remove("parents", &test_id("p1"))]).unwrap();
+
+    let events = capture.named(ACTIONS_EVENT);
+    let event = events.last().expect("the event of the delete");
+    assert_eq!((event.field("direct"), event.field("set_null")), (Some("3"), Some("0")), "{event:?}");
+    let commit = last_commit(&commits);
+    assert_eq!(commit.changes.len(), 4, "the parent and its three toys: {:?}", summary(&commit));
+    for n in 0..3 {
+        let toy = find(&commit, "toys", &test_id(&format!("y{n}")));
+        let (old, new) = (toy.old.row().unwrap(), toy.new.as_ref().unwrap());
+        assert_eq!((old["a"].clone(), old["_version"].clone()), (text(&test_id("p1")), Value::Int(1)));
+        assert_eq!((new["a"].clone(), new["_version"].clone()), (Value::Null, Value::Int(2)));
+        assert!(toy.by_record, "the change of a relation action of a record write is a record change");
+    }
+    let other = stored(&db, "toys", &test_id("other")).unwrap();
+    assert_eq!((other["a"].clone(), other["_version"].clone()), (text(&test_id("p2")), Value::Int(1)), "a row of another parent stays");
+}
+
+/// A row below the root of a cascade is nulled by SQLite's action: the pass raises its version (`set_null`).
+#[test]
+fn a_row_nulled_below_the_root_is_left_to_the_version_pass() {
+    let capture = ferrobase_testlog::Capturing::start();
+    let dir = ferrobase_testlog::private_tempdir();
+    let (db, _) = open_relations(dir.path());
+    db.write(
+        &alice(),
+        vec![
+            add("parents", &test_id("p1"), &[]),
+            add("kids", &test_id("k1"), &[("parent", &test_id("p1"))]),
+            add("toys", &test_id("y1"), &[("kid", &test_id("k1"))]),
+        ],
+    )
+    .unwrap();
+    db.write(&alice(), vec![remove("parents", &test_id("p1"))]).unwrap();
+    let events = capture.named(ACTIONS_EVENT);
+    let event = events.last().expect("the event of the delete");
+    assert_eq!((event.field("direct"), event.field("set_null")), (Some("0"), Some("1")), "{event:?}");
+    let toy = stored(&db, "toys", &test_id("y1")).unwrap();
+    assert_eq!((toy["kid"].clone(), toy["_version"].clone()), (Value::Null, Value::Int(2)));
+}
+
+#[test]
+fn a_self_relation_with_set_null_is_nulled() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (db, commits) = open_relations(dir.path());
+    db.write(&alice(), vec![add("trees", &test_id("t1"), &[]), add("trees", &test_id("t2"), &[("up", &test_id("t1"))])]).unwrap();
+    db.write(&alice(), vec![remove("trees", &test_id("t1"))]).unwrap();
+    assert_eq!(summary(&last_commit(&commits)), vec![entry("trees", &test_id("t1"), "delete"), entry("trees", &test_id("t2"), "update")]);
+    let child = stored(&db, "trees", &test_id("t2")).unwrap();
+    assert_eq!((child["up"].clone(), child["_version"].clone()), (Value::Null, Value::Int(2)));
+}
+
+/// A row that points to itself is nulled by the statement of the delete and then deleted: one change, a delete.
+#[test]
+fn a_row_with_a_set_null_relation_to_itself_is_deleted() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (db, commits) = open_relations(dir.path());
+    db.write(&alice(), vec![add("trees", &test_id("t1"), &[])]).unwrap();
+    let own = Op::Update { collection: rel("trees"), id: test_id("t1").into(), set: values(&[("up", text(&test_id("t1")))]) };
+    db.write(&alice(), vec![own]).unwrap();
+    db.write(&alice(), vec![remove("trees", &test_id("t1"))]).unwrap();
+    assert_eq!(summary(&last_commit(&commits)), vec![entry("trees", &test_id("t1"), "delete")]);
+    assert!(stored(&db, "trees", &test_id("t1")).is_none());
 }
 
 #[test]

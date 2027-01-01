@@ -1,7 +1,12 @@
 //! Records each row change that SQLite makes on the writer connection, with the old and the new values.
+//!
+//! The values of a row are an [`Image`]. Images share their values: a value of an image that is equal to the value in
+//! the same column of the image before it (the old image of the same change, or the last image of the same row in the
+//! transaction) is the same allocation, and an image that is equal in each column is the same image. So a row that a
+//! transaction changes in a small column many times is held about once, and is counted once ([`Capture::counted`]).
 use std::{
-    borrow::{Borrow, Cow},
-    collections::BTreeMap,
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -26,9 +31,12 @@ pub enum Stored {
     Null,
     Integer(i64),
     Real(f64),
-    Text(Vec<u8>),
-    Blob(Vec<u8>),
+    Text(Arc<[u8]>),
+    Blob(Arc<[u8]>),
 }
+
+/// The values of one table row, by column index. See the module for how images share their values.
+pub type Image = Arc<[Stored]>;
 
 impl From<ValueRef<'_>> for Stored {
     fn from(value: ValueRef<'_>) -> Stored {
@@ -36,8 +44,8 @@ impl From<ValueRef<'_>> for Stored {
             ValueRef::Null => Stored::Null,
             ValueRef::Integer(int) => Stored::Integer(int),
             ValueRef::Real(real) => Stored::Real(real),
-            ValueRef::Text(bytes) => Stored::Text(bytes.to_vec()),
-            ValueRef::Blob(bytes) => Stored::Blob(bytes.to_vec()),
+            ValueRef::Text(bytes) => Stored::Text(bytes.into()),
+            ValueRef::Blob(bytes) => Stored::Blob(bytes.into()),
         }
     }
 }
@@ -64,26 +72,117 @@ fn stored_bytes(value: ValueRef<'_>) -> u64 {
     }
 }
 
-/// The counted bytes of the old and new values of `change`.
-fn change_bytes(change: &RawChange) -> u64 {
-    change.old.iter().chain(&change.new).flatten().map(|value| stored_bytes(value.into())).sum()
+/// True when `stored` holds the value `value`: the same type and the same bytes. A real that is not a number is never
+/// the same, so it is copied.
+fn holds(stored: &Stored, value: ValueRef<'_>) -> bool {
+    ValueRef::from(stored) == value
 }
 
-/// The values of one table row, by column index, as SQLite reported them.
+/// The counted bytes of an image with the values `value(0..count)` that is built on `base`: each value that `base`
+/// does not hold in the same column. An image with no base of the same length counts each value.
+fn image_bytes<'v>(count: i32, value: impl Fn(i32) -> ValueRef<'v>, base: Option<&[Stored]>) -> u64 {
+    let base = base.filter(|base| i32::try_from(base.len()) == Ok(count));
+    (0..count)
+        .zip(0_usize..)
+        .map(|(i, at)| {
+            let value = value(i);
+            if base.is_some_and(|base| holds(&base[at], value)) { 0 } else { stored_bytes(value) }
+        })
+        .sum()
+}
+
+/// The image with the values `value(0..count)`, built on `base`: `base` itself when it holds each value; else each
+/// value that `base` holds is shared with it, and each other value is a copy.
+fn image<'v>(count: i32, value: impl Fn(i32) -> ValueRef<'v>, base: Option<&Image>) -> Image {
+    let Some(base) = base.filter(|base| i32::try_from(base.len()) == Ok(count)) else {
+        return (0..count).map(|i| Stored::from(value(i))).collect();
+    };
+    if (0..count).zip(base.iter()).all(|(i, held)| holds(held, value(i))) {
+        return base.clone();
+    }
+    (0..count)
+        .zip(base.iter())
+        .map(|(i, held)| {
+            let value = value(i);
+            if holds(held, value) { held.clone() } else { Stored::from(value) }
+        })
+        .collect()
+}
+
+/// One row change, with the values of the row before and after it as SQLite reported them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawChange {
     pub table: String,
-    pub old: Option<Vec<Stored>>,
-    pub new: Option<Vec<Stored>>,
+    pub old: Option<Image>,
+    pub new: Option<Image>,
     /// True when a record write, or a foreign-key action of one, made the change; false for a change that only raw
     /// SQL made (spec section 10.4). `beforeCommit` and `after` hooks see only the rows that a record write touched.
     pub by_record: bool,
+    /// What this change added to the count of the transaction ([`Capture::counted`]).
+    pub bytes: u64,
+    /// The rowid of the row after the change; of the deleted row for a delete. With `table` it is the key of the index.
+    pub rowid: i64,
+    /// The entry of the index that this change replaced: the change of the same row before it.
+    pub prev: Option<usize>,
+}
+
+/// The changes of the transaction in order, and the last change of each row.
+#[derive(Default)]
+struct Log {
+    changes: Vec<RawChange>,
+    /// By table, then by rowid: the position in `changes` of the last change of the row. It is a hint: the hook compares
+    /// each value before it shares it, so a stale or a missing entry costs a copy and never gives a wrong value. No
+    /// entry names a position at or after the length of `changes`.
+    last: HashMap<String, HashMap<i64, usize>>,
+}
+
+impl Log {
+    /// The image of the row `rowid` of `table` after its last change; `None` when no change of it is known or the
+    /// last one deleted it.
+    fn prior(&self, table: &str, rowid: i64) -> Option<&Image> {
+        let position = *self.last.get(table)?.get(&rowid)?;
+        self.changes.get(position)?.new.as_ref()
+    }
+
+    fn push(&mut self, mut change: RawChange) {
+        let position = self.changes.len();
+        let rows = match self.last.get_mut(&change.table) {
+            Some(rows) => rows,
+            None => self.last.entry(change.table.clone()).or_default(),
+        };
+        change.prev = rows.insert(change.rowid, position);
+        self.changes.push(change);
+    }
+
+    /// Removes the changes after the first `len`, and gives the bytes that they counted.
+    fn truncate(&mut self, len: usize) -> u64 {
+        let mut undone = 0_u64;
+        while self.changes.len() > len {
+            let Some(change) = self.changes.pop() else { break };
+            undone = undone.saturating_add(change.bytes);
+            let Some(rows) = self.last.get_mut(&change.table) else { continue };
+            match change.prev.filter(|prev| *prev < len) {
+                Some(prev) => {
+                    rows.insert(change.rowid, prev);
+                }
+                None => {
+                    rows.remove(&change.rowid);
+                }
+            }
+        }
+        undone
+    }
+
+    fn take(&mut self) -> Vec<RawChange> {
+        self.last.clear();
+        std::mem::take(&mut self.changes)
+    }
 }
 
 /// The buffer that the preupdate hook fills. The writer thread takes it after a commit.
 #[derive(Clone)]
 pub struct Capture {
-    buffer: Arc<Mutex<Vec<RawChange>>>,
+    buffer: Arc<Mutex<Log>>,
     /// False while `Database::with_writer` runs its closure: the hook records nothing.
     enabled: Arc<AtomicBool>,
     /// True while a raw statement of server code (or the stamping pass of a commit) runs: the hook records each
@@ -95,7 +194,7 @@ pub struct Capture {
     /// The row changes of `_jobs` that the hook saw while recording was off: a closure that adds a job must wake the
     /// job runner, which finds a new row only after a wake.
     jobs_unrecorded: Arc<AtomicUsize>,
-    /// The counted bytes of the changes of the transaction (`change_bytes`).
+    /// The counted bytes of the changes of the transaction ([`Capture::counted`]).
     bytes: Arc<AtomicU64>,
     /// True once `bytes` passed `cap`: the hook then keeps no more values, so the transaction cannot commit
     /// ([`Capture::check`]). Only `clear` and `take` reset it.
@@ -135,15 +234,15 @@ impl Drop for RawMark {
     }
 }
 
-fn lock(buffer: &Mutex<Vec<RawChange>>) -> MutexGuard<'_, Vec<RawChange>> {
+fn lock(buffer: &Mutex<Log>) -> MutexGuard<'_, Log> {
     // A poisoned buffer holds plain values, so its content is still usable.
     buffer.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The hook copies the value as SQLite has it; `to_changes` converts it by the field type. A column
-/// index that SQLite does not give (it never happens for an index below the column count) becomes null.
-fn copy_value(value: rusqlite::Result<ValueRef<'_>>) -> Stored {
-    value.map_or(Stored::Null, Stored::from)
+/// The hook takes the value as SQLite has it; `to_changes` converts it by the field type. A column
+/// index that SQLite does not give (it never happens for an index below the column count) is null.
+fn given(value: rusqlite::Result<ValueRef<'_>>) -> ValueRef<'_> {
+    value.unwrap_or(ValueRef::Null)
 }
 
 impl Capture {
@@ -156,7 +255,7 @@ impl Capture {
     /// path asks this after a statement and before its commit.
     pub fn check(&self) -> Result<(), WriteError> {
         if self.over.load(Ordering::SeqCst) {
-            return Err(WriteError::TooLarge { bytes: self.bytes.load(Ordering::SeqCst), cap: self.cap });
+            return Err(WriteError::TooLarge { bytes: self.counted(), cap: self.cap });
         }
         Ok(())
     }
@@ -180,19 +279,35 @@ impl Capture {
                 unrecorded.fetch_add(1, Ordering::SeqCst);
                 return;
             }
-            // Counted before any copy, so that the values past the cap take no memory.
-            let size: u64 = match case {
-                PreUpdateCase::Insert(new) => {
-                    (0..new.get_column_count()).map(|i| new.get_new_column_value(i).map_or(0, stored_bytes)).sum()
+            // The lock is free here: a reader holds it only while no statement runs.
+            let mut log = lock(&buffer);
+            // Counted before any copy, so that the values past the cap take no memory. A value that the image before
+            // it holds is not counted: it is shared, not copied.
+            let (size, rowid) = {
+                let prior = |rowid: i64| log.prior(table, rowid).map(|image| &image[..]);
+                match case {
+                    PreUpdateCase::Insert(new) => {
+                        (image_bytes(new.get_column_count(), |i| given(new.get_new_column_value(i)), None), new.get_new_row_id())
+                    }
+                    PreUpdateCase::Delete(old) => {
+                        let rowid = old.get_old_row_id();
+                        (image_bytes(old.get_column_count(), |i| given(old.get_old_column_value(i)), prior(rowid)), rowid)
+                    }
+                    PreUpdateCase::Update { old_value_accessor: old, new_value_accessor: new } => {
+                        let before =
+                            image_bytes(old.get_column_count(), |i| given(old.get_old_column_value(i)), prior(old.get_old_row_id()));
+                        // The new image is built on the old one: a new value counts when the old value is another one.
+                        let same_length = old.get_column_count() == new.get_column_count();
+                        let after: u64 = (0..new.get_column_count())
+                            .map(|i| {
+                                let value = given(new.get_new_column_value(i));
+                                if same_length && given(old.get_old_column_value(i)) == value { 0 } else { stored_bytes(value) }
+                            })
+                            .sum();
+                        (before.saturating_add(after), new.get_new_row_id())
+                    }
+                    PreUpdateCase::Unknown => return,
                 }
-                PreUpdateCase::Delete(old) => {
-                    (0..old.get_column_count()).map(|i| old.get_old_column_value(i).map_or(0, stored_bytes)).sum()
-                }
-                PreUpdateCase::Update { old_value_accessor: old, new_value_accessor: new } => (0..old.get_column_count())
-                    .map(|i| old.get_old_column_value(i).map_or(0, stored_bytes))
-                    .chain((0..new.get_column_count()).map(|i| new.get_new_column_value(i).map_or(0, stored_bytes)))
-                    .sum(),
-                PreUpdateCase::Unknown => return,
             };
             if bytes.fetch_add(size, Ordering::SeqCst).saturating_add(size) > cap {
                 over.store(true, Ordering::SeqCst);
@@ -201,22 +316,23 @@ impl Capture {
                 return;
             }
             let (old, new) = match case {
-                PreUpdateCase::Insert(new) => {
-                    (None, Some((0..new.get_column_count()).map(|i| copy_value(new.get_new_column_value(i))).collect()))
-                }
+                PreUpdateCase::Insert(new) => (None, Some(image(new.get_column_count(), |i| given(new.get_new_column_value(i)), None))),
                 PreUpdateCase::Delete(old) => {
-                    (Some((0..old.get_column_count()).map(|i| copy_value(old.get_old_column_value(i))).collect()), None)
+                    let prior = log.prior(table, old.get_old_row_id());
+                    (Some(image(old.get_column_count(), |i| given(old.get_old_column_value(i)), prior)), None)
                 }
-                PreUpdateCase::Update { old_value_accessor: old, new_value_accessor: new } => (
-                    Some((0..old.get_column_count()).map(|i| copy_value(old.get_old_column_value(i))).collect()),
-                    Some((0..new.get_column_count()).map(|i| copy_value(new.get_new_column_value(i))).collect()),
-                ),
+                PreUpdateCase::Update { old_value_accessor: old, new_value_accessor: new } => {
+                    let prior = log.prior(table, old.get_old_row_id());
+                    let before = image(old.get_column_count(), |i| given(old.get_old_column_value(i)), prior);
+                    let after = image(new.get_column_count(), |i| given(new.get_new_column_value(i)), Some(&before));
+                    (Some(before), Some(after))
+                }
                 PreUpdateCase::Unknown => return,
             };
             // A change while the raw mark is on comes from a raw statement (or a trigger or a foreign-key action
             // that it fired); any other change from a record write or a foreign-key action of one.
             let by_record = !raw.load(Ordering::SeqCst);
-            lock(&buffer).push(RawChange { table: table.to_string(), old, new, by_record });
+            log.push(RawChange { table: table.to_string(), old, new, by_record, bytes: size, rowid, prev: None });
         }));
     }
 
@@ -245,31 +361,29 @@ impl Capture {
 
     /// The number of changes recorded since the last `clear` or `take`.
     pub fn recorded(&self) -> usize {
-        lock(&self.buffer).len()
+        lock(&self.buffer).changes.len()
     }
 
     /// Calls `visit` with each change recorded after the first `start`. The buffer is locked during
     /// the calls, so `visit` must run no SQL on the writer connection: the hook would wait for the lock.
     pub fn visit_since(&self, start: usize, visit: impl FnMut(&RawChange)) {
-        lock(&self.buffer).iter().skip(start).for_each(visit);
+        lock(&self.buffer).changes.iter().skip(start).for_each(visit);
     }
 
     /// Reads the changes recorded so far, in order, with no copy of them. As for `visit_since`, `read` must run no SQL
     /// on the writer connection, and must not call the capture.
     pub fn read<R>(&self, read: impl FnOnce(&[RawChange]) -> R) -> R {
-        read(&lock(&self.buffer))
+        read(&lock(&self.buffer).changes)
     }
 
     /// The number of changes recorded so far of the table `table` that a record write made (`by_record`).
     pub fn count_by_record(&self, table: &str) -> usize {
-        lock(&self.buffer).iter().filter(|change| change.by_record && change.table == table).count()
+        lock(&self.buffer).changes.iter().filter(|change| change.by_record && change.table == table).count()
     }
 
     /// Forgets the changes after the first `len`: a savepoint that rolled back undid them.
     pub fn truncate(&self, len: usize) {
-        let mut buffer = lock(&self.buffer);
-        let undone: u64 = buffer.iter().skip(len).map(change_bytes).sum();
-        buffer.truncate(len);
+        let undone = lock(&self.buffer).truncate(len);
         self.bytes.fetch_sub(undone, Ordering::SeqCst);
     }
 
@@ -279,14 +393,20 @@ impl Capture {
         self.over.store(false, Ordering::SeqCst);
     }
 
+    /// The counted bytes of the transaction so far: the length of each text and blob that the hook copied, and 8 for
+    /// each number that it copied. A value that an image shares with the image before it counts nothing.
+    pub fn counted(&self) -> u64 {
+        self.bytes.load(Ordering::SeqCst)
+    }
+
     pub fn clear(&self) {
-        lock(&self.buffer).clear();
+        lock(&self.buffer).take();
         self.reset_count();
     }
 
     pub fn take(&self) -> Vec<RawChange> {
         self.reset_count();
-        std::mem::take(&mut *lock(&self.buffer))
+        lock(&self.buffer).take()
     }
 }
 
@@ -317,10 +437,7 @@ pub fn load_columns(conn: &Connection, schema: &Schema) -> rusqlite::Result<BTre
 /// row `None`, with an error in the log: the row is never sent with a wrong-typed value, and rules are
 /// never evaluated on one. `to_changes` keeps the `id` of such an old row ([`OldRow::Unreadable`]); a
 /// new row that does not convert leaves the clients' view, and its snapshot fails with a storage error.
-fn to_row<V>(values: V, names: &[String], name: &CollectionName, collection: &Collection) -> Option<Row>
-where
-    V: IntoIterator<Item: Borrow<Stored>>,
-{
+fn to_row(values: &[Stored], names: &[String], name: &CollectionName, collection: &Collection) -> Option<Row> {
     match convert_row(values, names, collection) {
         Ok(row) => Some(row),
         Err(Unfit { field, reason }) => {
@@ -337,14 +454,9 @@ struct Unfit {
 }
 
 /// The row of `to_row`, or the first column that does not convert.
-fn convert_row<V>(values: V, names: &[String], collection: &Collection) -> Result<Row, Unfit>
-where
-    V: IntoIterator<Item: Borrow<Stored>>,
-{
+fn convert_row(values: &[Stored], names: &[String], collection: &Collection) -> Result<Row, Unfit> {
     let mut row = Row::new();
-    // An owned list is used up here, so that each stored value is freed once it is converted.
     for (column, stored) in names.iter().zip(values) {
-        let stored = stored.borrow();
         let unfit = |reason: String| Unfit { field: column.clone(), reason };
         let value = if column == "_version" {
             match stored {
@@ -415,7 +527,7 @@ pub fn raw_id<'a>(change: &'a RawChange, names: &[String]) -> Option<&'a str> {
     id_in(change.old.as_ref().or(change.new.as_ref())?, names)
 }
 
-/// One captured change, with its values owned (`Vec<Stored>`) or borrowed from the capture (`&Vec<Stored>`).
+/// One captured change, with its images owned (`Image`) or borrowed from the capture (`&Image`).
 struct Edit<'t, V> {
     table: Cow<'t, str>,
     old: Option<V>,
@@ -423,7 +535,7 @@ struct Edit<'t, V> {
     by_record: bool,
 }
 
-impl<'t> Edit<'t, &'t Vec<Stored>> {
+impl<'t> Edit<'t, &'t Image> {
     fn of(change: &'t RawChange) -> Self {
         let table = Cow::Borrowed(change.table.as_str());
         Edit { table, old: change.old.as_ref(), new: change.new.as_ref(), by_record: change.by_record }
@@ -499,17 +611,17 @@ pub fn to_changes(
     tables: &BTreeMap<String, CollectionName>,
     columns: &BTreeMap<CollectionName, Vec<String>>,
 ) -> Vec<Change> {
-    // The values move: each is freed once its row is converted, so a change is not held twice.
-    let edits = raw.into_iter().map(|RawChange { table, old, new, by_record }| Edit { table: table.into(), old, new, by_record });
+    // The images move: each is dropped once its row is converted, so a change is not held twice.
+    let edits = raw.into_iter().map(|RawChange { table, old, new, by_record, .. }| Edit { table: table.into(), old, new, by_record });
     merge(edits, tables, columns)
         .into_iter()
         .filter_map(|change| {
             let collection = schema.collections.get(&change.name)?;
             let names = columns.get(&change.name)?;
-            let new = change.new.and_then(|values| to_row(values, names, &change.name, collection));
+            let new = change.new.and_then(|values| to_row(&values, names, &change.name, collection));
             let old = match change.old {
                 None => OldRow::Absent,
-                Some(values) => match (to_row(values, names, &change.name, collection), change.id) {
+                Some(values) => match (to_row(&values, names, &change.name, collection), change.id) {
                     (Some(row), _) => OldRow::Row(row),
                     // The clients that held the row must still lose it or get its new row.
                     (None, Some(id)) => OldRow::Unreadable { id: RowId::from(id.as_str()) },
@@ -545,7 +657,7 @@ pub(crate) fn has_net_change(feed: &Feed<'_>) -> bool {
 
 /// The changes of the table of `collection` so far, merged, with the values borrowed from the capture; `read` gets them
 /// while the capture is locked (see `Capture::read`).
-fn read_changes_of<R>(feed: &Feed<'_>, collection: &CollectionName, read: impl for<'c> FnOnce(Vec<Merged<&'c Vec<Stored>>>) -> R) -> R {
+fn read_changes_of<R>(feed: &Feed<'_>, collection: &CollectionName, read: impl for<'c> FnOnce(Vec<Merged<&'c Image>>) -> R) -> R {
     let table = collection.table();
     feed.capture.read(|raw| read(merge(raw.iter().filter(|change| change.table == table).map(Edit::of), feed.tables, feed.columns)))
 }
@@ -587,7 +699,7 @@ pub(crate) fn record_changes(feed: &Feed<'_>, schema: &Schema, collection: &Coll
             if !merged.by_record {
                 continue;
             }
-            let row = |values: Option<&Vec<Stored>>| match values {
+            let row = |values: Option<&Image>| match values {
                 None => Ok(None),
                 Some(values) => to_row(values, names, collection, spec).map(Some).ok_or_else(unreadable),
             };
@@ -634,7 +746,7 @@ pub(crate) fn audit_changes(feed: &Feed<'_>, schema: &Schema, collection: &Colle
         let mut changes = Vec::new();
         for merged in merged {
             let id = merged.id.as_deref();
-            let row = |values: Option<&Vec<Stored>>| match values {
+            let row = |values: Option<&Image>| match values {
                 None => Ok(None),
                 Some(values) => to_row(values, names, collection, spec).map(Some).ok_or_else(|| unrecordable(id)),
             };
@@ -674,12 +786,7 @@ pub(crate) fn hooked_changes(feed: &Feed<'_>, schema: &Schema, hooked: impl Fn(&
 }
 
 /// The body of [`hooked_changes`] over the merged changes, borrowed from the capture (one copy of each row: `to_row`).
-fn hooked_of(
-    merged: Vec<Merged<&Vec<Stored>>>,
-    feed: &Feed<'_>,
-    schema: &Schema,
-    hooked: impl Fn(&CollectionName) -> bool,
-) -> Vec<HookedChange> {
+fn hooked_of(merged: Vec<Merged<&Image>>, feed: &Feed<'_>, schema: &Schema, hooked: impl Fn(&CollectionName) -> bool) -> Vec<HookedChange> {
     let mut changes = Vec::new();
     for merged in merged {
         if !merged.by_record || !hooked(&merged.name) {
@@ -731,15 +838,16 @@ mod tests {
     /// `test_id(id)`.
     fn stored(id: &str, name: &str, done: i64, version: i64) -> Vec<Stored> {
         vec![
-            Stored::Text(crate::test_id(id).into_bytes()),
-            Stored::Text(name.as_bytes().to_vec()),
+            Stored::Text(crate::test_id(id).into_bytes().into()),
+            Stored::Text(name.as_bytes().into()),
             Stored::Integer(done),
             Stored::Integer(version),
         ]
     }
 
     fn raw(old: Option<Vec<Stored>>, new: Option<Vec<Stored>>) -> RawChange {
-        RawChange { table: "demo_items".into(), old, new, by_record: true }
+        let (old, new) = (old.map(Image::from), new.map(Image::from));
+        RawChange { table: "demo_items".into(), old, new, by_record: true, bytes: 0, rowid: 0, prev: None }
     }
 
     fn convert(raw: Vec<RawChange>) -> Vec<Change> {
@@ -861,7 +969,7 @@ mod tests {
         assert_eq!(convert(vec![raw(None, Some(bad()))]), vec![]);
         // Text that is not UTF-8 does not convert either.
         let mut not_utf8 = stored("i1", "a", 0, 1);
-        not_utf8[1] = Stored::Text(vec![0xff]);
+        not_utf8[1] = Stored::Text([0xff].into());
         assert_eq!(convert(vec![raw(Some(not_utf8), None)]), vec![change(OldRow::Unreadable { id: crate::test_id("i1").into() }, None)]);
     }
 
@@ -873,8 +981,8 @@ mod tests {
         let columns = BTreeMap::from([(items(), vec!["id".into(), "data".into(), "_version".into()])]);
         for marker in ["$serde_json::private::Number", "$serde_json::private::RawValue"] {
             let old = vec![
-                Stored::Text(crate::test_id("i1").into_bytes()),
-                Stored::Text(format!(r#"{{"{marker}":"1"}}"#).into_bytes()),
+                Stored::Text(crate::test_id("i1").into_bytes().into()),
+                Stored::Text(format!(r#"{{"{marker}":"1"}}"#).into_bytes().into()),
                 Stored::Integer(1),
             ];
             let changes = to_changes(vec![raw(Some(old), None)], &schema, &table_names(&schema), &columns);
@@ -886,7 +994,7 @@ mod tests {
     /// the columns come from [`schema()`].
     fn hooked(raw: Vec<RawChange>, schema: &Schema) -> Vec<(Operation, Option<RecordChange>)> {
         let capture = Capture::default();
-        lock(&capture.buffer).extend(raw);
+        raw.into_iter().for_each(|change| lock(&capture.buffer).push(change));
         let known = self::schema();
         let tables = table_names(&known);
         let columns = BTreeMap::from([(items(), vec!["id".into(), "name".into(), "done".into(), "_version".into()])]);
@@ -914,13 +1022,133 @@ mod tests {
             .collect()
     }
 
+    /// A connection with the table `demo_items` and the row `i1` (a `name` of 10,000 bytes, `done` 0, `_version` 1),
+    /// made before the capture is installed.
+    fn wide() -> (Connection, Capture) {
+        let conn = crate::connection::open_in_memory().unwrap();
+        conn.execute_batch(r#"CREATE TABLE "demo_items" ("id" TEXT NOT NULL UNIQUE, "name" TEXT, "done" INTEGER, "_version" INTEGER)"#)
+            .unwrap();
+        conn.execute(r#"INSERT INTO "demo_items" VALUES (?1, ?2, 0, 1)"#, rusqlite::params![crate::test_id("i1"), "x".repeat(10_000)])
+            .unwrap();
+        let capture = Capture::default();
+        capture.install(&conn);
+        (conn, capture)
+    }
+
+    fn run(conn: &Connection, sql: &str) {
+        conn.execute(sql, []).unwrap();
+    }
+
+    fn events(capture: &Capture) -> Vec<RawChange> {
+        capture.read(<[RawChange]>::to_vec)
+    }
+
+    /// The bytes of the old image of the row of [`wide`]: the id, the name and two integers.
+    const WIDE_ROW: u64 = 26 + 10_000 + 8 + 8;
+
+    fn same_image(a: Option<&Image>, b: Option<&Image>) -> bool {
+        matches!((a, b), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+    }
+
+    fn text_of(image: Option<&Image>, column: usize) -> Arc<[u8]> {
+        match &image.unwrap()[column] {
+            Stored::Text(bytes) => bytes.clone(),
+            other => panic!("not a text: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_update_counts_the_row_once_and_its_changed_values() {
+        let (conn, capture) = wide();
+        run(&conn, r#"UPDATE "demo_items" SET "done" = 1"#);
+        assert_eq!(capture.counted(), WIDE_ROW + 8);
+        run(&conn, r#"UPDATE "demo_items" SET "_version" = 2"#);
+        assert_eq!(capture.counted(), WIDE_ROW + 8 + 8);
+        let events = events(&capture);
+        assert!(Arc::ptr_eq(&text_of(events[0].old.as_ref(), 1), &text_of(events[0].new.as_ref(), 1)), "the name is one allocation");
+        assert!(same_image(events[1].old.as_ref(), events[0].new.as_ref()), "the old image of the second change is shared");
+        assert_eq!(events[1].new.as_ref().unwrap()[3], Stored::Integer(2));
+        assert_eq!(events[1].new.as_ref().unwrap()[2], Stored::Integer(1));
+    }
+
+    #[test]
+    fn a_delete_after_an_update_shares_the_image() {
+        let (conn, capture) = wide();
+        run(&conn, r#"UPDATE "demo_items" SET "done" = 1"#);
+        let before = capture.counted();
+        run(&conn, r#"DELETE FROM "demo_items""#);
+        assert_eq!(capture.counted(), before, "the delete copies nothing");
+        let events = events(&capture);
+        assert!(same_image(events[1].old.as_ref(), events[0].new.as_ref()));
+        assert_eq!(events[1].new, None);
+    }
+
+    #[test]
+    fn an_insert_then_an_update_counts_the_row_once() {
+        let (conn, capture) = wide();
+        conn.execute(r#"INSERT INTO "demo_items" VALUES (?1, ?2, 0, 1)"#, rusqlite::params![crate::test_id("i2"), "y".repeat(5_000)])
+            .unwrap();
+        assert_eq!(capture.counted(), 26 + 5_000 + 8 + 8);
+        conn.execute(r#"UPDATE "demo_items" SET "done" = 1 WHERE "id" = ?1"#, [crate::test_id("i2")]).unwrap();
+        assert_eq!(capture.counted(), 26 + 5_000 + 8 + 8 + 8);
+        let events = events(&capture);
+        assert!(same_image(events[1].old.as_ref(), events[0].new.as_ref()));
+    }
+
+    #[test]
+    fn a_truncate_puts_the_count_and_the_index_back() {
+        let (conn, capture) = wide();
+        run(&conn, r#"UPDATE "demo_items" SET "done" = 1"#);
+        let (mark, counted) = (capture.recorded(), capture.counted());
+        conn.execute_batch("SAVEPOINT s").unwrap();
+        run(&conn, r#"UPDATE "demo_items" SET "done" = 2"#);
+        conn.execute_batch("ROLLBACK TO s").unwrap();
+        capture.truncate(mark);
+        assert_eq!(capture.counted(), counted);
+        run(&conn, r#"UPDATE "demo_items" SET "done" = 3"#);
+        let events = events(&capture);
+        assert_eq!(events.len(), 2);
+        assert!(same_image(events[1].old.as_ref(), events[0].new.as_ref()), "the image before the savepoint is shared");
+        assert_eq!(capture.counted(), counted + 8);
+    }
+
+    #[test]
+    fn a_change_while_recording_is_off_is_not_shared() {
+        let (conn, capture) = wide();
+        run(&conn, r#"UPDATE "demo_items" SET "done" = 1"#);
+        capture.set_enabled(false);
+        run(&conn, r#"UPDATE "demo_items" SET "name" = 'b'"#);
+        capture.set_enabled(true);
+        run(&conn, r#"UPDATE "demo_items" SET "done" = 2"#);
+        let events = events(&capture);
+        assert_eq!(events.len(), 2);
+        assert_eq!(&*text_of(events[1].old.as_ref(), 1), b"b", "the old image holds the stored name");
+        assert_eq!(events[1].old.as_ref().unwrap()[2], Stored::Integer(1));
+    }
+
+    #[test]
+    fn to_changes_of_shared_images_gives_the_first_old_row_and_the_last_new_row() {
+        let conn = crate::connection::open_in_memory().unwrap();
+        conn.execute_batch(r#"CREATE TABLE "demo_items" ("id" TEXT NOT NULL UNIQUE, "name" TEXT, "done" INTEGER, "_version" INTEGER)"#)
+            .unwrap();
+        conn.execute(r#"INSERT INTO "demo_items" VALUES (?1, 'a', 0, 1)"#, [crate::test_id("i1")]).unwrap();
+        let capture = Capture::default();
+        capture.install(&conn);
+        run(&conn, r#"UPDATE "demo_items" SET "name" = NULL"#);
+        run(&conn, r#"UPDATE "demo_items" SET "_version" = 2"#);
+        let mut after = row("i1", "a", 2);
+        after.insert("name".into(), Value::Null);
+        assert_eq!(convert(capture.take()), vec![change(OldRow::Row(row("i1", "a", 1)), Some(after))]);
+        assert_eq!(capture.counted(), 0);
+    }
+
     /// An old row that does not convert gives its id (as the listener of the JS runtime): the old row of a delete (its
     /// record in the context) and of an update. A new row that does not convert is unreadable, and an update stays an
     /// update.
     #[test]
     fn a_hooked_change_with_an_unreadable_old_row_keeps_its_id() {
         let mut not_utf8 = stored("i1", "a", 0, 1);
-        not_utf8[1] = Stored::Text(vec![0xff]);
+        not_utf8[1] = Stored::Text([0xff].into());
         let only_id: Row = [("id".to_string(), Value::Text(crate::test_id("i1")))].into();
         let id = RowId::from(crate::test_id("i1").as_str());
         let deleted = hooked(vec![raw(Some(not_utf8.clone()), None)], &schema());

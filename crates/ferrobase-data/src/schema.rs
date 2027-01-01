@@ -726,8 +726,26 @@ pub struct Schema {
     /// The fields with `offboard: 'reassign'`: a user delete with a transfer writes the new user into them. It is kept
     /// apart from `Field`, so that the option is not a field attribute that the migration generator compares.
     offboard: BTreeSet<(CollectionName, String)>,
+    /// The relation fields with `drain: true` (each has `onDelete: 'setNull'`): a delete of the target row with many
+    /// such rows nulls them in separate commits before it deletes the row ([`Schema::drains`]). Kept apart from
+    /// `Field`, as `offboard`: the column is the same with and without the option.
+    drain: BTreeSet<(CollectionName, String)>,
     /// The collections that the audit log records (empty: none). The loader of the app sets it after the merge.
     audit: AuditSet,
+}
+
+/// One relation that a delete of a row drains ([`Schema::drains`]): the field `field` of `child` has
+/// `onDelete: 'setNull'` and `drain: true`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrainPath {
+    /// The collection whose rows are nulled.
+    pub child: CollectionName,
+    /// The relation field of `child`.
+    pub field: String,
+    /// The chain of `cascade` relations from the deleted row down to the collection that `field` points to: each
+    /// entry is a collection and its field that points to the level above. Empty when `field` points to the
+    /// collection of the deleted row itself.
+    pub via: Vec<(CollectionName, String)>,
 }
 
 /// Why a schema was refused.
@@ -979,6 +997,8 @@ struct CompiledField {
     write: Option<Json>,
     /// Not a part of the `Field`: `from_compiled_with_peers` takes it out before `compile_field`.
     offboard: Option<String>,
+    /// Not a part of the `Field`, as `offboard`.
+    drain: Option<bool>,
 }
 
 /// The `text` option of a compiled `yjs` field.
@@ -1215,6 +1235,7 @@ fn compile_field(
         read,
         write,
         offboard: _,
+        drain: _,
     } = compiled;
     let field_rule = |kind: &str, json: Option<Json>| {
         json.map(|json| parse_field_rule(&json).map_err(|e| format!("rule \"{name}.{kind}\": {e}"))).transpose()
@@ -1304,6 +1325,9 @@ fn compile_field(
     let default = default.map(|json| default_value(&field_type, json)).transpose()?;
     Ok(Field { field_type, required, default, read, write, derived: derived == Some(true), max_bytes: value_limit })
 }
+
+/// The refusal of `drain: true` on a field that is not a set-null relation; the client compiler has the same text.
+const DRAIN_ONLY: &str = "drain is only for a relation with onDelete setNull";
 
 /// Refuses an `offboard` value other than `reassign`, and the option on a field that is not a relation to the core
 /// collection `users`: a transfer writes a user id into the field, so another target would get a wrong row.
@@ -1641,6 +1665,7 @@ impl Schema {
         };
         let mut collections = BTreeMap::new();
         let mut offboard = BTreeSet::new();
+        let mut drain = BTreeSet::new();
         for (short, CompiledCollection { fields: compiled_fields, indexes, rules, search }) in compiled_collections {
             let name = CollectionName::new(package, &short).map_err(|source| SchemaError::Name {
                 collection: if package.is_builtin() { short.clone() } else { format!("{package}/{short}") },
@@ -1659,8 +1684,15 @@ impl Schema {
                     return Err(invalid(&field_name, "id is implicit: every collection has it, and a schema cannot declare it".into()));
                 }
                 let option = field.offboard.take();
+                let drains = field.drain.take() == Some(true);
                 let field = compile_field(package, &references, &local, &field_name, field)
                     .map_err(|message| references.error(&name, || invalid(&field_name, message)))?;
+                if drains {
+                    if !matches!(field.field_type, FieldType::Relation { on_delete: OnDelete::SetNull, .. }) {
+                        return Err(invalid(&field_name, DRAIN_ONLY.into()));
+                    }
+                    drain.insert((name.clone(), field_name.clone()));
+                }
                 // After `compile_field`: only the resolved target tells a core `users` from a local collection of that name.
                 if let Some(option) = option {
                     check_offboard(&field, &option).map_err(|message| SchemaError::OffboardField {
@@ -1714,8 +1746,57 @@ impl Schema {
             peers: BTreeMap::from([(package.clone(), peers.clone())]),
             app_user_fields: BTreeSet::new(),
             offboard,
+            drain,
             audit: AuditSet::default(),
         })
+    }
+
+    /// The relations that a delete of a row of `target` drains: each field with `onDelete: 'setNull'` and
+    /// `drain: true` that points to `target`, or to a collection that the delete reaches through `cascade` relations.
+    /// The paths are in the order of the child collections and their fields at each level, a level before the
+    /// levels below it. A cascade chain that comes back to a collection of the chain ends there: the rows below that
+    /// point are left to the delete itself.
+    #[must_use]
+    pub fn drains(&self, target: &CollectionName) -> Vec<DrainPath> {
+        let mut paths = Vec::new();
+        if !self.drain.is_empty() {
+            self.drains_below(target, &mut vec![target.clone()], &mut Vec::new(), &mut paths);
+        }
+        paths
+    }
+
+    /// Adds the drain paths of the level `current` and of the levels below it; `chain` holds the collections from
+    /// the target to `current`, and `via` the relations between them.
+    fn drains_below(
+        &self,
+        current: &CollectionName,
+        chain: &mut Vec<CollectionName>,
+        via: &mut Vec<(CollectionName, String)>,
+        paths: &mut Vec<DrainPath>,
+    ) {
+        let mut cascades = Vec::new();
+        for (child, collection) in &self.collections {
+            for (name, field) in &collection.fields {
+                match &field.field_type {
+                    FieldType::Relation { target, on_delete: OnDelete::SetNull }
+                        if target == current && self.drain.contains(&(child.clone(), name.clone())) =>
+                    {
+                        paths.push(DrainPath { child: child.clone(), field: name.clone(), via: via.clone() });
+                    }
+                    FieldType::Relation { target, on_delete: OnDelete::Cascade } if target == current && !chain.contains(child) => {
+                        cascades.push((child.clone(), name.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (child, field) in cascades {
+            chain.push(child.clone());
+            via.push((child.clone(), field));
+            self.drains_below(&child, chain, via, paths);
+            via.pop();
+            chain.pop();
+        }
     }
 
     /// The fields with `offboard: 'reassign'`, in package, table, field order (the built-in package first).
@@ -1943,6 +2024,7 @@ impl Schema {
         self.collections.extend(other.collections);
         self.peers.extend(other.peers);
         self.offboard.extend(other.offboard);
+        self.drain.extend(other.drain);
         Ok(())
     }
 }
