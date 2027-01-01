@@ -474,6 +474,8 @@ fn two_peer_sources_with_one_npm_name_are_refused() {
     for text in ["\"cal\"", "\"cal2\"", "have one npm name @a/cal"] {
         assert!(error.message.contains(text), "{text} is not in {}", error.message);
     }
+    let error = refused(&with_sources(json!({"ferrobase": "@a/x"})), "manifest_peer_sources");
+    assert!(error.message.contains("ferrobase is not a package; it has no npm name"), "{}", error.message);
 
     // The twin: one npm name each.
     let sources = json!({"cal": "@a/cal", "cal2": "@a/cal2"});

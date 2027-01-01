@@ -635,27 +635,31 @@ fn check_peer_sources(ctx: &Ctx, peers: &BTreeMap<String, String>, sources: BTre
     }
     // The peer that gave each source first: one npm name (or git spec) is one package, and the build and `ferrobase types`
     // would pick other peers of a duplicate (final review I2 of plan package-imports).
-    let mut givers: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut givers: BTreeMap<String, &str> = BTreeMap::new();
     for (peer, source) in &sources {
         let field = format!("peerSources.{}", clip(peer));
         if peer == "ferrobase" {
-            return Err(ctx.err("manifest_peer_sources", &field, "ferrobase is not a package; it has no source"));
+            // The npm text is the text of npm before git.
+            let what = if matches!(GitSpec::parse_top(source), Ok(Some(_))) { "source" } else { "npm name" };
+            return Err(ctx.err("manifest_peer_sources", &field, format!("ferrobase is not a package; it has no {what}")));
         }
         if !peers.contains_key(peer) {
             return Err(ctx.err("manifest_peer_sources", &field, "a peer source must be a key of peerVersions"));
         }
-        // A git spec has a prefix (RL10); any other text is an npm name.
+        // A git spec has a prefix (RL10); any other text is an npm name, keyed and named as before git.
         let git = GitSpec::parse_top(source)
             .map_err(|error| ctx.err("manifest_peer_sources", &field, format!("the git spec is not valid: {}", error.message)))?;
-        if git.is_none() {
-            NpmName::parse(source)
-                .map_err(|error| ctx.err("manifest_peer_sources", &field, format!("the npm name is not valid: {error}")))?;
-        }
-        if let Some(first) = givers.insert(source, peer) {
-            // The text of npm before git names an npm name.
-            let what = if git.is_none() { "npm name" } else { "git spec" };
-            let message =
-                format!("the peers \"{}\" and \"{}\" have one {what} {}; give each peer its own", clip(first), clip(peer), clip(source));
+        let (key, what) = match git {
+            Some(_) => (source.clone(), "git spec"),
+            None => {
+                let parsed = NpmName::parse(source)
+                    .map_err(|error| ctx.err("manifest_peer_sources", &field, format!("the npm name is not valid: {error}")))?;
+                (parsed.as_str().to_string(), "npm name")
+            }
+        };
+        if let Some(first) = givers.insert(key.clone(), peer) {
+            // `ctx.err` cuts the whole message, so the key is not cut here.
+            let message = format!("the peers \"{}\" and \"{}\" have one {what} {key}; give each peer its own", clip(first), clip(peer));
             return Err(ctx.err("manifest_peer_sources", &field, message));
         }
     }

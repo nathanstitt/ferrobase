@@ -114,7 +114,37 @@ impl NpmSettings {
                 .with_scope(scope.trim(), url.trim())
                 .map_err(|error| refusal(&as_invalid_config(error), "packages.npmScopes", &from))?;
         }
-        for (_, host, token) in host_tokens("packages.npmTokens", &secrets.host_tokens)? {
+        let mut hosts = std::collections::BTreeSet::new();
+        for (index, item) in secrets.host_tokens.iter().enumerate() {
+            // An item without `=` can be a bare token: nothing of it is printed.
+            let Some((host, token)) = item.split_once('=') else {
+                return Err(crate::invalid_config(format!(
+                    "the setting packages.npmTokens: item {} is not <host>=<token> (the items of an env value are separated by \
+                     commas, so a token must not hold a comma)",
+                    index + 1
+                )));
+            };
+            if token.is_empty() {
+                return Err(crate::invalid_config(format!(
+                    "the setting packages.npmTokens: the item of \"{}\" has no token",
+                    clipped(host)
+                )));
+            }
+            if token.contains(char::is_control) {
+                return Err(crate::invalid_config(format!(
+                    "the setting packages.npmTokens: the token of \"{}\" holds a control character",
+                    clipped(host)
+                )));
+            }
+            // The one key that the secret store uses: `h` and `h:443` are one host.
+            if let Some(key) = ferrobase_packages::npm::host_token_key(host)
+                && !hosts.insert(key.clone())
+            {
+                return Err(crate::invalid_config(format!(
+                    "the setting packages.npmTokens: the host \"{}\" is given twice",
+                    clipped(&key)
+                )));
+            }
             settings = settings
                 .with_host_token(host.trim(), Zeroizing::new(token.to_string()))
                 .map_err(|error| anyhow!("{}: the setting packages.npmTokens: {}", error.code, error.message))?;
@@ -140,7 +170,7 @@ fn git_settings(layers: &Layers, registry: &Registry, tokens: &[Zeroizing<String
             crate::invalid_config(format!("the setting packages.gitHosts ({from}): {name}: {}", error.message))
         })?;
     }
-    for (index, host, token) in host_tokens("packages.gitTokens", tokens)? {
+    for (index, host, token) in git_host_tokens(tokens)? {
         git = git.with_token(host, Zeroizing::new(token.to_string())).map_err(|error| {
             crate::invalid_config(format!("the setting packages.gitTokens: {}: {}", item_name(index, host), error.message))
         })?;
@@ -148,12 +178,12 @@ fn git_settings(layers: &Layers, registry: &Registry, tokens: &[Zeroizing<String
     Ok(git)
 }
 
-/// The items `<host>=<token>` of the list secret `key`, each as (index, host, token). The token is checked here; the
+/// The items `<host>=<token>` of `packages.gitTokens`, each as (index, host, token). The token is checked here; the
 /// host is checked by the settings that take it. No message holds a token.
-fn host_tokens<'a>(key: &str, items: &'a [Zeroizing<String>]) -> anyhow::Result<Vec<(usize, &'a str, &'a str)>> {
+fn git_host_tokens(items: &[Zeroizing<String>]) -> anyhow::Result<Vec<(usize, &str, &str)>> {
+    let key = "packages.gitTokens";
     let mut hosts = std::collections::BTreeSet::new();
     let mut found = Vec::with_capacity(items.len());
-    let item_key = item_key_of(key).unwrap_or(ferrobase_packages::npm::host_token_key);
     for (index, item) in items.iter().enumerate() {
         // An item without `=` can be a bare token: nothing of it is printed.
         let Some((host, token)) = item.split_once('=') else {
@@ -167,15 +197,10 @@ fn host_tokens<'a>(key: &str, items: &'a [Zeroizing<String>]) -> anyhow::Result<
             return Err(crate::invalid_config(format!("the setting {key}: {} has no token", item_name(index, host))));
         }
         if token.contains(char::is_control) {
-            // The text of npm before git: `the token of "<host>"`.
-            let name = match ferrobase_packages::npm::host_token_key(host) {
-                Some(_) => format!("\"{}\"", clipped(host)),
-                None => format!("item {}", index + 1),
-            };
-            return Err(crate::invalid_config(format!("the setting {key}: the token of {name} holds a control character")));
+            return Err(crate::invalid_config(format!("the setting {key}: {} holds a control character", item_name(index, host))));
         }
         // The one key that the secret store uses: `h` and `h:443` are one host.
-        if let Some(one) = item_key(host)
+        if let Some(one) = ferrobase_packages::npm::git::git_token_key(host)
             && !hosts.insert(one.clone())
         {
             return Err(crate::invalid_config(format!("the setting {key}: the host \"{}\" is given twice", clipped(&one))));
@@ -253,18 +278,6 @@ mod tests {
         assert_eq!(git("h.example:80"), Some("h.example:80".to_owned()));
         assert!(super::item_key_of("packages.npmToken").is_none());
         let items = ["localhost:443=a", "localhost=b"].map(|item| zeroize::Zeroizing::new(item.to_owned()));
-        assert_eq!(super::host_tokens("packages.gitTokens", &items).map(|found| found.len()).ok(), Some(2));
-        assert!(super::host_tokens("packages.npmTokens", &items).is_err(), "one npm host");
-    }
-
-    /// The texts of an npm token item are the texts of npm before git.
-    #[test]
-    fn an_npm_token_item_keeps_its_text() {
-        let text = |item: &str| {
-            let items = [zeroize::Zeroizing::new(item.to_owned())];
-            super::host_tokens("packages.npmTokens", &items).err().map_or_else(String::new, |error| error.to_string())
-        };
-        assert!(text("h.example=a\u{1}b").contains("packages.npmTokens: the token of \"h.example\" holds a control character"));
-        assert!(text("h.example=").contains("packages.npmTokens: the item of \"h.example\" has no token"));
+        assert_eq!(super::git_host_tokens(&items).map(|found| found.len()).ok(), Some(2));
     }
 }

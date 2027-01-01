@@ -181,6 +181,14 @@ fn scopes_and_host_tokens_resolve() {
     // `h:80` and `h:443` are one host for the secret store, so they are one host here.
     let text = message(resolve(&layers_of(scopes), secrets(None, &["h.test:80=t1", "H.test:443=t9"])));
     assert!(text.contains("invalid_config") && text.contains("h.test") && !text.contains("t9"), "{text}");
+    // Each item is checked and taken in turn: the first bad item gives the message.
+    let text = message(resolve(&layers_of(scopes), secrets(None, &["not a host=t1", "bare-token-value"])));
+    assert!(text.contains("\"not a host\" in packages.npmTokens is not a host") && !text.contains("bare-token"), "{text}");
+    // A host text that is not a host is named as it is, not by its place.
+    let text = message(resolve(&layers_of(scopes), secrets(None, &["not a host="])));
+    assert!(text.contains("packages.npmTokens: the item of \"not a host\" has no token"), "{text}");
+    let text = message(resolve(&layers_of(scopes), secrets(None, &["not a host=t1\nx"])));
+    assert!(text.contains("packages.npmTokens: the token of \"not a host\" holds a control character"), "{text}");
 
     // The file refuses a scope list that is not a list of items, and takes a list of items.
     let file = layers(&[], "[packages]\nnpmScopes = [\"@acme=https://npm.acme.test/\"]\n", serde_json::Value::Null);
@@ -344,23 +352,33 @@ fn bad_git_items_are_invalid_config() {
         assert!(text.contains("invalid_config") && text.contains("packages.gitHosts") && text.contains(named), "{hosts}: {text}");
         assert!(!text.contains("secret-value"), "{hosts}: {text}");
     }
-    let cases: [(&[&str], &str); 7] = [
-        (&["git.example=secret-a", "GIT.example:443=secret-b"], "git.example"),
-        (&["git.example:80=secret-a", "git.example=secret-b"], "git.example"),
+    // Each host of these items has an item of packages.gitHosts, so only the refusal under test can fire.
+    let cases: [(&[&str], &str); 8] = [
+        (&["git.example=secret-a", "GIT.example:443=secret-b"], "\"git.example\" is given twice"),
+        (&["git.example:443=secret-a", "git.example=secret-b"], "\"git.example\" is given twice"),
         (&["bare-secret-value"], "item 1"),
         (&["a.test=x", "secret-part-two"], "item 2"),
         (&["git.example="], "git.example"),
         (&["git.example=secret\nvalue"], "git.example"),
         (&["https://u:secret-value@git.example=secret-c"], "item 1"),
+        (&["other.example=secret-d"], "the host other.example of packages.gitTokens is not built in and has no item of packages.gitHosts"),
     ];
     for (tokens, named) in cases {
-        let text = refused("", tokens);
+        let text = refused("git.example=gitea,a.test=gitea", tokens);
         assert!(text.contains("invalid_config") && text.contains("packages.gitTokens") && text.contains(named), "{named}: {text}");
         assert!(!text.contains("secret-"), "{text}");
     }
+    // Twins: `h:80` is not `h` (the default port of `h` is 443), and a built-in host takes a token with no host item.
+    let hosts = "git.example=gitea,git.example:80=gitea";
+    let mut given = secrets(None, &[]);
+    given.git_tokens = ["git.example:80=t80", "git.example=t443", "github.com=thub"].map(|item| Zeroizing::new(item.to_string())).into();
+    let twins = resolve(&layers(&[("FERROBASE_PACKAGES_GIT_HOSTS", hosts)], "", serde_json::Value::Null), given).expect("twins");
+    assert_eq!(git_host(&twins.git, "git.example:80").1.as_deref(), Some("t80"));
+    assert_eq!(git_host(&twins.git, "git.example").1.as_deref(), Some("t443"));
+    assert_eq!(git_host(&twins.git, "github.com").1.as_deref(), Some("thub"));
 
     let mut given = secrets(None, &[]);
-    given.git_tokens = vec![Zeroizing::new("git.example=token-value".to_string())];
+    given.git_tokens = vec![Zeroizing::new("github.com=token-value".to_string())];
     assert!(format!("{given:?}").contains("git_tokens: 1"), "{given:?}");
     assert!(!format!("{given:?}").contains("token-value"));
     let settings = resolve(&layers(&[], "", serde_json::Value::Null), given).expect("resolves");
