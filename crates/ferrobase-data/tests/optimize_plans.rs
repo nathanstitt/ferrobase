@@ -359,6 +359,7 @@ fn sync_and_rule_shapes_keep_their_index_plans_with_statistics() {
     let event = events[0];
     assert_eq!(event.level, tracing::Level::INFO);
     assert_eq!(event.field("event"), Some("sql_optimize"));
+    assert_eq!(event.field("reason"), Some("now"), "a call of `optimize_now` can come at any time, not only at the start");
     assert!(event.field("duration_ms").is_some(), "{event:?}");
     assert_eq!(event.field("tables_analyzed"), Some(report.tables_analyzed.to_string().as_str()));
     assert_eq!(event.field("stat_rows_before"), Some("0"));

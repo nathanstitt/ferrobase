@@ -1473,6 +1473,10 @@ async fn a_manager_reads_no_thread_subject_or_sender() {
         Box::new(ferrobase_data::Expr::Value(Scalar::Text("Secret plan".into()))),
     );
     let mia_id = fx.h.make_user("mia", "admin");
+    // The positive control: mia is a manager (she reads the shared mailbox `support` with no `members` row), so the
+    // refusals below test the thread rule and not a harness that gave her no manager role.
+    let mia = fx.user(&mia_id);
+    assert!(mia.get(MAILBOXES, &fx.support).expect("a read").is_some(), "mia, a manager, reads the shared mailbox");
     for (name, id) in [("mia", &mia_id), ("eve", &fx.eve), ("dan", &fx.dan)] {
         let data = fx.user(id);
         assert!(data.get(THREADS, &fx.thread).expect("a read").is_none(), "{name} reads no thread row");

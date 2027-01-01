@@ -13,7 +13,7 @@ pub mod parts;
 mod test_routes;
 mod writes;
 
-pub use writes::EMPTY_PAGE;
+pub use writes::{EMPTY_BODY_BYTES, EMPTY_PAGE};
 
 use std::sync::Arc;
 

@@ -202,7 +202,8 @@ fn the_route_is_for_managers() {
     let both = server.api_token(&manager_session, &["read", "write"]);
     let answer = server.call("POST", RECONCILE, &[("Authorization", &both.bearer())], "");
     assert_eq!(answer.status, 200, "{}", answer.body);
-    assert_eq!(answer.json()["profiles"], 0, "the profiles exist already");
+    let zeros = json!({"profiles": 0, "mailboxes": 0, "added": 0, "removed": 0, "moved": 0, "counters": 0});
+    assert_eq!(answer.json(), zeros, "the profiles and mailboxes exist already, so the second run changes nothing");
     drop(server.stop());
 }
 

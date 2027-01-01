@@ -8,14 +8,14 @@
 //! Each route checks, in this order: the bearer with the scopes `read` and `write`; no impersonation mark (403
 //! `mail_impersonation_refused`: a `system()` write cannot carry the mark); the caller again (`recheck`); the read of the
 //! row as the caller (the read rule: a row that the caller cannot read and a row that does not exist give the same 404);
-//! the caller is a writer of the mailbox (an owner or a member; else 403 `forbidden`). Only then does the route write,
+//! the caller is a writer of the mailbox (an owner or a member; else 403 `forbidden`). The empty route reads its body
+//! after the caller check (at most [`EMPTY_BODY_BYTES`]) and before the read check. Only then does the route write,
 //! through [`delete_message`], which frees the quota in the same transaction. The files trim removes the blob later.
 
 use std::sync::Arc;
 
 use axum::Json;
-use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ferrobase_data::{Direction, Expr, Nulls, OrderTerm};
@@ -34,6 +34,10 @@ use crate::store::deliver::{StoreError, delete_message};
 
 /// The most messages that one empty request deletes (ruling 9).
 pub const EMPTY_PAGE: usize = 100;
+
+/// The most bytes of the body of an empty request that the route reads, after the caller check. The body is
+/// `{"folder": "trash"}` or `{"folder": "junk"}`; a longer body gets 400 `mail_bad_folder`.
+pub const EMPTY_BODY_BYTES: usize = 1024;
 
 /// The answer of no row: the same for a row that does not exist and for a row that the caller cannot read.
 fn not_found() -> Refused {
@@ -169,18 +173,19 @@ struct Emptied {
 }
 
 /// `POST /api/mailproto/mailboxes/{id}/empty` (ruling 9).
-pub(crate) async fn empty_route(
-    State(inst): State<Arc<MailInstance>>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    answer_of(empty_answer(&inst, &headers, &id, &body).await)
+pub(crate) async fn empty_route(State(inst): State<Arc<MailInstance>>, Path(id): Path<String>, request: Request) -> Response {
+    answer_of(empty_answer(&inst, &id, request).await)
 }
 
-async fn empty_answer(inst: &Arc<MailInstance>, headers: &HeaderMap, id: &str, body: &[u8]) -> Result<Response, Refused> {
-    let caller = write_caller(inst, headers).await?;
-    let Some(folder) = empty_folder(body) else { return Err(refuse(StatusCode::BAD_REQUEST, "mail_bad_folder")) };
+/// The route takes the raw body and reads it only after the caller check, at most [`EMPTY_BODY_BYTES`]: an extractor
+/// of the whole body would read up to the default limit of axum (2 MiB) before the handler runs.
+async fn empty_answer(inst: &Arc<MailInstance>, id: &str, request: Request) -> Result<Response, Refused> {
+    let (parts, body) = request.into_parts();
+    let caller = write_caller(inst, &parts.headers).await?;
+    let Ok(body) = axum::body::to_bytes(body, EMPTY_BODY_BYTES).await else {
+        return Err(refuse(StatusCode::BAD_REQUEST, "mail_bad_folder"));
+    };
+    let Some(folder) = empty_folder(&body) else { return Err(refuse(StatusCode::BAD_REQUEST, "mail_bad_folder")) };
     read_mailbox(inst, &caller, id).await?;
     // Derived writes after the writer check: the caller read the mailbox by its rule above, and the closure checks once
     // per page that the caller is a writer of it. A role that goes during a page stops the next page, not the rest of

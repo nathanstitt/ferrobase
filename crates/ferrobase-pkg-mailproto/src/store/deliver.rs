@@ -184,7 +184,9 @@ pub fn reasons_text(reasons: &[String]) -> Result<String, StoreError> {
 const MAX_PARTICIPANTS: usize = 10;
 
 /// The most characters of the `name` of an entry of `threads.senders` (ruling 17): more than a list row shows, so the
-/// cut never shows, and it bounds the row (at most about 14 KB of senders).
+/// cut never shows, and it bounds the row. The stored JSON of the senders is at most about 26 KB: 10 entries, each
+/// with an address of at most 998 bytes that JSON can escape to 2 bytes a byte (`"`), a name of at most 100 chars
+/// that JSON can escape to 6 bytes a char (control characters as `\u00XX`), and about 25 bytes of keys and quotes.
 pub(crate) const MAX_SENDER_NAME_CHARS: usize = 100;
 
 /// The milliseconds of one day.

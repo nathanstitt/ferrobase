@@ -20,7 +20,7 @@ use ferrobase_data::{Expr, Row, Scalar, Value, test_id};
 use ferrobase_packages::package_data::PackageFiles;
 use ferrobase_pkg_mailproto::folders::{SpecialIds, ensure_special};
 use ferrobase_pkg_mailproto::http::import::{IMPORT_BODY_GRACE, IMPORT_CONCURRENCY, ImportOptions, ImportRefusal, import_message};
-use ferrobase_pkg_mailproto::http::{EMPTY_PAGE, routes};
+use ferrobase_pkg_mailproto::http::{EMPTY_BODY_BYTES, EMPTY_PAGE, routes};
 use ferrobase_pkg_mailproto::ids::ClockIds;
 use ferrobase_pkg_mailproto::model::{Direction, SpecialFolder, Verdict};
 use ferrobase_pkg_mailproto::store::blob::{RawSource, put_raw};
@@ -477,6 +477,28 @@ async fn empty_refuses_another_folder() {
 
     let (status, answer) = fx.empty(&fx.shared_box, &fx.bob_bearer, json!({"folder": "trash"})).await;
     assert_eq!((status, &answer["deleted"]), (StatusCode::OK, &json!(1)), "{answer}");
+}
+
+/// The empty route checks the caller before it reads the body: a request with no bearer and a body of 3 MiB gets 401
+/// `unauthenticated` (not the 413 of a body read first). A writer's body over [`EMPTY_BODY_BYTES`] gets 400
+/// `mail_bad_folder` and nothing is deleted. The twin: the same writer with a short body empties the trash.
+#[tokio::test]
+async fn the_empty_route_checks_the_caller_before_the_body() {
+    let fx = fixture().await;
+    let trashed = fx.store(&fx.bob_box, SpecialFolder::Trash, 1).await;
+    let path = format!("/api/mailproto/mailboxes/{}/empty", fx.bob_box);
+
+    let large = json!({"folder": "trash", "pad": "x".repeat(3 << 20)});
+    let (status, body) = answer_of(fx.send(Method::POST, &path, None, Some(large)).await).await;
+    assert_eq!((status, code_of(&body)), (StatusCode::UNAUTHORIZED, "unauthenticated"), "{body}");
+
+    let long = json!({"folder": "trash", "pad": "x".repeat(EMPTY_BODY_BYTES)});
+    let (status, body) = fx.empty(&fx.bob_box, &fx.bob_bearer, long).await;
+    assert_eq!((status, code_of(&body)), (StatusCode::BAD_REQUEST, "mail_bad_folder"), "{body}");
+    assert!(fx.message(&trashed).is_some(), "nothing is deleted");
+
+    let (status, body) = fx.empty(&fx.bob_box, &fx.bob_bearer, json!({"folder": "trash"})).await;
+    assert_eq!((status, &body["deleted"]), (StatusCode::OK, &json!(1)), "{body}");
 }
 
 /// A client cannot delete a state row through sync, also with `deleted` true (the session kind is `user`). Server code

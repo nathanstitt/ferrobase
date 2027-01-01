@@ -637,7 +637,7 @@ pub struct OptimizeReport {
     pub stat_rows_before: u64,
     /// The rows of `sqlite_stat1` after the run.
     pub stat_rows_after: u64,
-    /// The tables whose rows of `sqlite_stat1` the run added, changed or removed. A table that the debug pass lists but
+    /// The tables whose rows of `sqlite_stat1` or `sqlite_stat4` the run added, changed or removed. A table that the debug pass lists but
     /// whose statistics stay the same (an empty table gets no statistics) is not counted.
     pub tables_analyzed: usize,
     /// The time of the run.
@@ -5661,20 +5661,35 @@ fn stat_rows(conn: &Connection) -> rusqlite::Result<u64> {
     Ok(u64::try_from(rows).unwrap_or(0))
 }
 
-/// A row of `sqlite_stat1`: table, index, statistics.
+/// A row of statistics: table, index, statistics. A row of `sqlite_stat4` has its columns in the third field after the
+/// word `sample`, which no `stat` text of `sqlite_stat1` starts with (it starts with a number).
 type StatRow = (String, Option<String>, Option<String>);
 
-/// The content of `sqlite_stat1`; empty when the table does not exist.
+/// The content of `sqlite_stat1` and of `sqlite_stat4` (the bundled SQLite builds with `SQLITE_ENABLE_STAT4`, so
+/// `ANALYZE` can change the samples of an index only); empty for a table that does not exist.
 fn statistics(conn: &Connection) -> rusqlite::Result<Vec<StatRow>> {
+    let mut rows = Vec::new();
     if stat_rows(conn)? == 0 {
-        return Ok(Vec::new());
+        return Ok(rows);
     }
-    let mut statement = conn.prepare("SELECT tbl, idx, stat FROM sqlite_stat1 ORDER BY tbl, idx, stat")?;
-    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-    rows.collect()
+    let mut stat1 = conn.prepare("SELECT tbl, idx, stat FROM sqlite_stat1 ORDER BY tbl, idx, stat")?;
+    for row in stat1.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))? {
+        rows.push(row?);
+    }
+    let stat4: i64 =
+        conn.query_row("SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'sqlite_stat4'", [], |row| row.get(0))?;
+    if stat4 > 0 {
+        let mut samples = conn.prepare(
+            "SELECT tbl, idx, 'sample ' || neq || ' ' || nlt || ' ' || ndlt || ' ' || hex(sample) FROM sqlite_stat4 ORDER BY 1, 2, 3",
+        )?;
+        for row in samples.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))? {
+            rows.push(row?);
+        }
+    }
+    Ok(rows)
 }
 
-/// The tables that have a row in one of the two contents of `sqlite_stat1` and not in the other.
+/// The tables that have a row in one of the two contents of the statistics and not in the other.
 fn changed_tables(before: &[StatRow], after: &[StatRow]) -> usize {
     let before: BTreeSet<&StatRow> = before.iter().collect();
     let after: BTreeSet<&StatRow> = after.iter().collect();
@@ -5688,7 +5703,7 @@ fn changed_tables(before: &[StatRow], after: &[StatRow]) -> usize {
 /// The mask `0x10002` checks every table, not only those that this connection's planner marked: the writer seldom plans
 /// the reads, so the default mask would re-analyze almost nothing after the first run. A debug pass (`0x10003`) first
 /// lists the `ANALYZE` statements that the run would make; when it lists one, the run follows. When the run changed
-/// `sqlite_stat1`, `generation` goes up, so that no pooled reader plans with the statistics of before
+/// `sqlite_stat1` or `sqlite_stat4`, `generation` goes up, so that no pooled reader plans with the statistics of before
 /// (`Database::take_reader`).
 ///
 /// It runs in the auth scope: it is the writer's own work, not server code, and the guard refuses a pragma that sets a
@@ -5748,7 +5763,9 @@ fn optimize(conn: &Connection, scope: &ScopeFlag, generation: &AtomicU64, reason
 /// Why the writer runs `optimize`: the field `reason` of its log event.
 #[derive(Clone, Copy)]
 enum OptimizeReason {
-    Start,
+    /// A call of `Database::optimize_now`: the server makes it after its migrations, but an owner can make it at any
+    /// time, so the reason does not say `start`.
+    Now,
     Daily,
     Growth,
 }
@@ -5756,7 +5773,7 @@ enum OptimizeReason {
 impl OptimizeReason {
     fn as_str(self) -> &'static str {
         match self {
-            Self::Start => "start",
+            Self::Now => "now",
             Self::Daily => "daily",
             Self::Growth => "growth",
         }
@@ -6551,7 +6568,7 @@ fn writer_loop(
             WriterCommand::Optimize { span, reply } => {
                 let _entered = span.enter();
                 last_optimize = clock.now_ms();
-                let _ = reply.send(optimize(&conn, &scope, &stats, OptimizeReason::Start).map_err(WriterError::Storage));
+                let _ = reply.send(optimize(&conn, &scope, &stats, OptimizeReason::Now).map_err(WriterError::Storage));
             }
             WriterCommand::System { in_scope, quiet_unchanged, kind, caller, first, ops, also, seat, cause, span, reply } => {
                 // The origin of the commit event: its `after` hooks see the caller as their `user`.
@@ -12645,5 +12662,23 @@ mod tests {
         let before = whole.clone();
         all.strip(&mut whole);
         assert_eq!(whole, before);
+    }
+
+    /// The statistics that the growth check compares include the samples of `sqlite_stat4` (the bundled SQLite builds
+    /// with `SQLITE_ENABLE_STAT4`): a change of the samples only is a changed table, so the pooled readers close.
+    #[test]
+    fn a_change_of_the_stat4_samples_only_is_a_changed_table() {
+        let conn = crate::connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t (a INTEGER); CREATE INDEX t_a ON t (a);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) INSERT INTO t SELECT i % 7 FROM n;
+             ANALYZE;",
+        )
+        .unwrap();
+        let samples: i64 = conn.query_row("SELECT count(*) FROM sqlite_stat4", [], |row| row.get(0)).unwrap();
+        assert!(samples > 0, "the bundled SQLite writes samples");
+        let before = statistics(&conn).unwrap();
+        conn.execute_batch("DELETE FROM sqlite_stat4 WHERE rowid = (SELECT min(rowid) FROM sqlite_stat4)").unwrap();
+        assert_eq!(changed_tables(&before, &statistics(&conn).unwrap()), 1, "the samples of `t` changed");
     }
 }
