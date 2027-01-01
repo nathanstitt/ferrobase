@@ -334,6 +334,52 @@ async fn members_read_and_others_do_not() {
     assert!(fx.user(&fx.dan).get(ADDRESSES, &fx.address_support).expect("a read").is_some(), "a member reads an address by id");
 }
 
+/// R-M1: a manager with no `members` row (`mia`) reads the shared mailbox `support` and the `members` rows of each
+/// shared mailbox, and nothing of the mail: no thread, message, delivery, folder, state or `thread_states` row. The
+/// twin: `dan`, who is not a manager, reads none of them.
+#[tokio::test]
+async fn a_manager_reads_shared_mailboxes_and_their_members() {
+    let fx = fixture().await;
+    let mia_id = fx.h.make_user("mia", "admin");
+    let (mia, dan) = (fx.user(&mia_id), fx.user(&fx.dan));
+    assert_eq!(reads_support(&fx, &mia), [true, false, false, false], "mia reads the mailbox only");
+    assert_eq!(reads_shared(&fx, &mia), [false; 4], "mia reads no mail");
+    let expected: BTreeSet<String> = ["m-ann", "m-team", "m-cat", "m-eve", "ms-ann", "ms-bob"].into_iter().map(test_id).collect();
+    assert_eq!(found_ids(&mia, MEMBERS), expected, "the member rows of support and sales");
+    for collection in [FOLDERS, THREADS, MESSAGES, STATES, THREAD_STATES, DELIVERIES] {
+        assert_eq!(found_ids(&mia, collection), BTreeSet::new(), "mia finds no row of {collection}");
+    }
+
+    assert_eq!(reads_support(&fx, &dan), [false; 4], "dan is not a member");
+    assert_eq!(reads_shared(&fx, &dan), [false; 4], "dan reads no mail");
+    for collection in [MAILBOXES, MEMBERS, FOLDERS, THREADS, MESSAGES, STATES, THREAD_STATES, DELIVERIES] {
+        assert_eq!(found_ids(&dan, collection), BTreeSet::new(), "dan finds no row of {collection}");
+    }
+}
+
+/// R-M2: a manager (`mia`) reads no personal mailbox of another user and no `members` row of it. The twin: its user
+/// (`fay`) reads both.
+#[tokio::test]
+async fn a_manager_reads_no_personal_mailbox() {
+    let fx = fixture().await;
+    let mia_id = fx.h.make_user("mia", "admin");
+    let fay_id = fx.h.make_user("fay", "member");
+    let system = fx.system();
+    let (personal, own) = (test_id("fay-box"), test_id("mp-fay"));
+    let mailbox = row(&[("id", text(&personal)), ("kind", text("personal")), ("name", text("fay")), ("owner", text(&fay_id))]);
+    system.insert(MAILBOXES, mailbox).expect("fay's personal mailbox");
+    let member = row(&[("id", text(&own)), ("mailbox", text(&personal)), ("user", text(&fay_id)), ("role", text("owner"))]);
+    system.insert(MEMBERS, member).expect("fay owns it");
+    let (mia, fay) = (fx.user(&mia_id), fx.user(&fay_id));
+
+    assert_eq!(mia.get(MAILBOXES, &personal).expect("a read"), None, "mia reads no personal mailbox");
+    assert!(!found_ids(&mia, MEMBERS).contains(&own), "mia finds no member row of it");
+    assert!(mia.get(MEMBERS, &own).expect("a read").is_none(), "mia reads no member row of it by id");
+
+    assert!(fay.get(MAILBOXES, &personal).expect("a read").is_some(), "fay reads her mailbox");
+    assert_eq!(found_ids(&fay, MEMBERS), BTreeSet::from([own.clone()]), "fay reads her member row");
+}
+
 /// R2: when the `group_members` row of `bob` is deleted, `bob` reads nothing of `support` (the join collection is a
 /// dependency of the rule). Before the delete he reads it.
 #[tokio::test]
@@ -1364,7 +1410,7 @@ async fn each_rule_is_at_most_8_exists() {
         ("mailboxes.update", 0),
         ("members.create", 3),
         ("members.delete", 3),
-        ("members.read", 3),
+        ("members.read", 4),
         ("members.update", 7),
         ("messages.read", 3),
         ("profiles.read", 0),

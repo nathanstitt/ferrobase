@@ -43,6 +43,7 @@ import {
 //   set of folders. A `reader` member reads them and writes none of them (spec 9.1). A draft is shared in the same way:
 //   each member reads it and each writer changes its state row (`messages.sent_by` keeps who wrote it). The draft marker
 //   of a state row is a null `thread`, which only the server writes.
+// - A manager reads each shared mailbox and its `members` rows, not its mail.
 // - The cost of each rule in `exists` (at most 8; a join step counts 2) is in the comment of the rule. `member` costs 3
 //   and `writer` costs 6. `states.update` and `folders.update` are at 8 of 8.
 
@@ -169,8 +170,8 @@ const mailboxes = collection({
     },
     indexes: [{ fields: ['owner'] }],
     rules: {
-        // [3]
-        read: (row) => member(row.id),
+        // A member, or a manager for a shared mailbox (a personal mailbox stays member-only). [3]
+        read: (row) => or(member(row.id), and(manager(), eq(row.kind, 'shared'))),
         create: (row) => and(manager(), eq(row.kind, 'shared')),
         update: manager,
         delete: (row) => and(manager(), eq(row.kind, 'shared')),
@@ -192,8 +193,12 @@ const members = collection({
     },
     indexes: [{ fields: ['mailbox', 'user', 'group_id'], unique: true }, { fields: ['group_id'] }, { fields: ['user'] }],
     rules: {
-        // [3]
-        read: (row) => member(row.mailbox),
+        // A member, or a manager for a shared mailbox. [4]
+        read: (row) =>
+            or(
+                member(row.mailbox),
+                and(manager(), exists(mailboxes, (b) => and(eq(b.id, row.mailbox), eq(b.kind, 'shared'))))
+            ),
         create: (row) => and(or(manager(), owner(row.mailbox)), exactlyOne(row.user, row.group_id)),
         // The last-owner guard (ruling 10). An update runs on the stored row and on the new row, and in an update an
         // `exists` on this collection leaves out the row itself: so another owner row of the mailbox must exist, before

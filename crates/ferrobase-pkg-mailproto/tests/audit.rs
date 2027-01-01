@@ -1,6 +1,7 @@
 //! The history of each message (the audit log, design `docs/specs/2026-12-22-audit-core-design.md`, sections 3.1, 4.3
-//! and 5): the decl registers `states` with the parent `mailbox`, so each member of a shared mailbox reads who read,
-//! flagged, moved, labelled or expunged each message, and a user who is not a member reads none of it.
+//! and 5): the decl registers `states` with the parent `folder`, so each member of a shared mailbox reads who read,
+//! flagged, moved, labelled or expunged each message, and a user who is not a member reads none of it, also when that
+//! user is a manager.
 //!
 //! Each test starts a `MailHarness` with the signed-in users alice, bob and dave (all `member`), the shared mailbox
 //! `box-team` with alice and bob as its members (dave is not a member), and one delivered message in its inbox. The reads
@@ -51,7 +52,6 @@ struct Fx {
     bob: String,
     bob_bearer: String,
     dave_bearer: String,
-    team: String,
     message: String,
     state: String,
     inbox: String,
@@ -110,7 +110,6 @@ async fn fixture() -> Fx {
         bob,
         bob_bearer,
         dave_bearer,
-        team,
         message,
     }
 }
@@ -223,9 +222,9 @@ async fn each_change_of_a_shared_message_names_its_user_for_the_members() {
 
 /// Alice expunges the message through the package (`delete_message`, a `system()` handle for the derived rows): the
 /// `delete` row names alice, not `system`. The state row is gone, so bob reads the row through the parent (the
-/// mailbox, of which he is a member); dave does not.
+/// folder, which the members of its mailbox read); dave does not.
 #[tokio::test]
-async fn an_expunge_names_the_user_and_the_members_read_it_through_the_mailbox() {
+async fn an_expunge_names_the_user_and_the_members_read_it_through_the_folder() {
     let fx = fixture().await;
     delete_message(&fx.h.system(), &fx.message, &fx.alice).expect("alice's expunge");
     assert_eq!(fx.h.system().get(STATES, &fx.state).expect("the read"), None, "the state row is gone");
@@ -237,7 +236,7 @@ async fn an_expunge_names_the_user_and_the_members_read_it_through_the_mailbox()
     let deleted: Vec<&serde_json::Value> = rows.iter().filter(|row| row["op"] == "delete").collect();
     let [deleted] = deleted.as_slice() else { panic!("one delete row: {snapshot}") };
     assert_eq!((&deleted["actor_kind"], &deleted["actor"]), (&json!("user"), &json!(fx.alice)), "the user who expunged");
-    assert_eq!(deleted["parent"], json!(fx.team), "the parent is the mailbox");
+    assert_eq!(deleted["parent"], json!(fx.inbox), "the parent is the folder");
     assert_eq!(deleted["changes"]["seen"], json!([false, null]), "the last value of each field");
     let ops: Vec<serde_json::Value> = snapshot_rows(&snapshot).into_iter().map(|(op, ..)| op).collect();
     assert_eq!(ops, [json!("create"), json!("delete")], "the delivery and the expunge: {snapshot}");
@@ -245,4 +244,19 @@ async fn an_expunge_names_the_user_and_the_members_read_it_through_the_mailbox()
     let mut dave = fx.socket(&fx.dave_bearer).await;
     let mut dave_held = Held::default();
     assert_eq!(snapshot_rows(&subscribe(&mut dave, &mut dave_held, "d", &history_of(&fx.state)).await), Vec::new(), "dave is no member");
+}
+
+/// A manager who is not a member of the shared mailbox reads the mailbox row, but no history of its messages: none
+/// while the message is there, and none after the expunge.
+#[tokio::test]
+async fn a_manager_reads_no_history_of_a_shared_message() {
+    let fx = fixture().await;
+    let (_mia, mia_bearer) = fx.h.signed_user("admin").await;
+    let mut mia = fx.socket(&mia_bearer).await;
+    let mut held = Held::default();
+    let history = history_of(&fx.state);
+    assert_eq!(snapshot_rows(&subscribe(&mut mia, &mut held, "m", &history).await), Vec::new(), "before the expunge");
+
+    delete_message(&fx.h.system(), &fx.message, &fx.alice).expect("alice's expunge");
+    assert_eq!(snapshot_rows(&subscribe(&mut mia, &mut held, "m2", &history).await), Vec::new(), "after the expunge");
 }
