@@ -21,7 +21,7 @@ const MIB: usize = 1024 * 1024;
 
 /// The flags of server code of `serve`, in the order of the table of spec section 13, then the flags of routes and of
 /// `fetch` (ruling 33 of plan 3b), then the flag of the writes.
-const FLAGS: [&str; 44] = [
+const FLAGS: [&str; 45] = [
     "--write-runtimes",
     "--shared-threads",
     "--runtime-memory-mb",
@@ -66,6 +66,7 @@ const FLAGS: [&str; 44] = [
     "--fetch-calls",
     "--fetch-connections",
     "--writes-max-change-bytes",
+    "--writes-drain-chunk-rows",
 ];
 
 /// A command line of the flags of server code alone.
@@ -147,8 +148,10 @@ fn the_defaults_are_those_of_the_spec() {
         public_url,
         development,
         max_change_bytes,
+        drain_chunk_rows,
         loaded_memory_max_mb,
     } = settings.clone();
+    assert_eq!(drain_chunk_rows, 1000);
     assert_eq!(route_stream_calls, 16.min((shared_threads * 102 / 2).max(1)), "Task 11: its own cap, at most the route calls");
     assert_eq!((route_stream_grace, route_stream_min_rate), (ms(30_000), 16 * 1024));
     assert_eq!(loaded_memory_max_mb, 64);
@@ -646,6 +649,7 @@ fn each_flag_sets_its_field() {
         "59",
         "63",
         "2097153",
+        "77",
     ];
     let args: Vec<&str> = FLAGS.iter().zip(values).flat_map(|(flag, value)| [*flag, value]).collect();
     let settings = settings_of(&args);
@@ -701,6 +705,7 @@ fn each_flag_sets_its_field() {
         public_url: None,
         development: false,
         max_change_bytes: 2_097_153,
+        drain_chunk_rows: 77,
     };
     assert_eq!(settings, expected);
     // Each value differs from its default.

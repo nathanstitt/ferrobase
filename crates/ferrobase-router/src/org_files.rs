@@ -217,6 +217,7 @@ pub const CEILINGS: &[(&str, Ceiling)] = &[
     ("sync.maxClosingSockets", Ceiling::Fixed("1024")),
     ("sync.maxConnections", Ceiling::Fixed("10000")),
     ("sync.maxConnectionsPerUser", Ceiling::Fixed("32")),
+    ("writes.drainChunkRows", Ceiling::Fixed("1000")),
     ("writes.maxChangeBytes", Ceiling::Fixed("268435456")),
 ];
 

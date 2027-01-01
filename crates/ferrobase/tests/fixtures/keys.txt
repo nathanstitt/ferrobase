@@ -215,6 +215,7 @@ upgrades.auto Start Org false - dev
 upgrades.resultJob Start Org false - dev
 upgrades.timeZone Start Org false - dev
 upgrades.window Start Org false - dev
+writes.drainChunkRows Deployment Org false --writes-drain-chunk-rows ignored
 writes.maxChangeBytes Deployment Org false --writes-max-change-bytes ignored
 yjs.appendDelayMs Deployment Org false --yjs-append-delay-ms ignored
 yjs.applyBudgetBytes Deployment Org false --yjs-apply-budget-bytes ignored

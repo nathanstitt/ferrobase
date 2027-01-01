@@ -103,6 +103,7 @@ mod dev_socket;
 mod dev_symbolicate;
 mod dev_tls;
 mod dev_watcher;
+mod drain;
 mod engine_seam;
 mod example_slots;
 mod facts_3b;

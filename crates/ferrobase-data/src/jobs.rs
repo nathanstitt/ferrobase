@@ -710,6 +710,7 @@ fn cut_to(text: &str, limit: usize) -> &str {
 pub(crate) fn commits(feed: &Feed<'_>, batch: &Batch) -> bool {
     crate::capture::has_net_change(feed)
         || batch.jobs_added > 0
+        || batch.drains_added > 0
         || batch.kv_written > 0
         || batch.yjs_appended.iter().any(|appended| appended.outcome.is_ok())
         || batch.yjs_versions > 0

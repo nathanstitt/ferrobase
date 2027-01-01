@@ -20,6 +20,7 @@ pub mod connection;
 mod cron;
 pub mod database;
 pub mod departures;
+mod drain;
 pub mod expand;
 pub mod expr;
 pub mod files;
@@ -98,6 +99,7 @@ pub use database::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use database::{FrozenTimer, TestClock};
+pub use drain::{DEFAULT_DRAIN_CHUNK_ROWS, DrainStep};
 pub use expand::{
     ExpandError, ExpandLimits, ExpandNode, ExpandPlan, ExpandedSnapshot, Link, MAX_BACK_RELATION_ROWS, MAX_EXPAND_DEPTH,
     MAX_EXPAND_PATH_BYTES, MAX_EXPAND_PATHS, MAX_EXPANDED_BYTES, NodeRows,

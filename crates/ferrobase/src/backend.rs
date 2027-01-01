@@ -1030,6 +1030,7 @@ pub(crate) fn open_backend_checking(
         row_limits,
         hook_limits: server_code.hooks(),
         max_change_bytes: server_code.max_change_bytes,
+        drain_chunk_rows: server_code.drain_chunk_rows,
         hook_timer: timer,
         ..Options::default()
     };

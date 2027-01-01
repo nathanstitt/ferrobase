@@ -53,6 +53,7 @@ mod database;
 mod delta;
 mod departures;
 mod dependent;
+mod drain;
 mod dry_run;
 mod durability;
 mod existence;

@@ -233,8 +233,10 @@ Expected: PASS.
 6. An error in 4 or 5 (a `restrict`, a hook refusal, `write_too_large`): the transaction rolls back; a second transaction deletes the row of `_drains`; `Failed { code }`. The rows that earlier steps nulled stay nulled.
 
 **The rule of the writer:**
-- After a commit that added a row of `_drains`, after `Nulled`, and at open when `_drains` has a row: the writer puts one step command at the end of its own queue. So each command that waited runs before the next step.
-- In read-only mode no step runs; the end of read-only mode puts the command again.
+- As built: the writer does not start a step itself, because a step needs a hook session, and a wait for a runtime on the writer thread would hold each write. A drain runner thread of the database (`Options::drain_runner`) calls `Database::drain_step`, which takes the session from the attached server code and sends the step to the end of the writer's queue. So each command that waited runs before the next step.
+- The writer wakes the runner after a command that accepted a delete, and at open when `_drains` has a row. The runner runs no step before a code source is attached (`Database::attach_seat_code`).
+- In read-only mode no step runs; the end of read-only mode wakes the runner.
+- A delete of a row of `users` never drains: the offboard of a user delete is one transaction.
 - A step never runs in an open transaction of another command.
 
 - [ ] **Step 1: Write the failing tests** in `tests/drain.rs`. Schema: `folders`; `links.folder` (setNull, drain); `items.folder` (cascade); `notes.item` (setNull, drain, to `items`); `holds.folder` (restrict). `drain_chunk_rows: 10`. Each test calls `db.drain_step()`; no test waits.

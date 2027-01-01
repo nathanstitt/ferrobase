@@ -795,6 +795,7 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "routes.waitMs" => plain(millis(code.route_wait)),
         "routes.bodyLimitMb" => plain(json!(code.route_body_limit_mb)),
         "writes.maxChangeBytes" => plain(json!(code.max_change_bytes)),
+        "writes.drainChunkRows" => plain(json!(code.drain_chunk_rows)),
         "routes.streamLimitMb" => plain(json!(code.route_stream_limit_mb)),
         "routes.streamLimitMs" => plain(millis(code.route_stream_limit)),
         // At most `routes.calls`.

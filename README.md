@@ -7735,6 +7735,7 @@ A long read can keep the WAL file growing. The flag `--wal-ceiling-mb` (256 by d
 | Limit | Value | When it is passed |
 |---|---|---|
 | Change bytes of one transaction | 256 MiB (`writes.maxChangeBytes`, `--writes-max-change-bytes`; at least 1 MiB) | `write_too_large` (see "What bounds the memory of one write") |
+| Rows of one step of a drain | 1000 (`writes.drainChunkRows`, `--writes-drain-chunk-rows`; at least 1) | The delete runs in steps (see "A delete that nulls very many rows: `drain`") |
 | Frame from a client | 1 MiB | The server sends close 1009, then reads and drops the rest of the frame until the client closes |
 | Connections in all | 10 000 (`--max-connections`) | The upgrade gets HTTP 503 |
 | Connections of one user | 32 (`--max-connections-per-user`). A share link counts as one user: by default at most 32 viewers of one link are connected at one time | `error` `too_many_connections`, then close 1013 |
@@ -7871,6 +7872,31 @@ The refusal is `invalid_update`. For a client it is permanent for that document,
 **The worst case of one write** is the cap times the memory factor of its kind. Measured: a cascade delete of a client adds 1.01 times the stored bytes of heap; a delete in a job adds 1.7 to 2.4 times the stored bytes of process memory; a set-null of 200 rows of 100 KiB adds 2.03 times the stored bytes of heap (the commit holds each row before and after the change; `tests/set_null_memory.rs` of `ferrobase-data` keeps it under 3 times).
 
 **`after` hooks add memory that the cap does not count.** The cap skips the tables that start with `_`, and the payloads of the `after` runs are in `_jobs`: at most one payload for each hooked row and hook (for an update it holds the new and the old row). Measured for a delete with 20 MiB stored: 67 MB of added heap with an `after` hook (3.2 times the stored bytes), 43.5 MB with none (2.1 times).
+
+### A delete that nulls very many rows: `drain`
+
+A relation with `onDelete: 'setNull'` changes each row that points to the deleted row, in the transaction of the delete. When one row can have very many such rows (the messages of a mail address), that transaction can be over `writes.maxChangeBytes`, and the delete fails with `write_too_large`. The option `drain` removes this limit for the relation:
+
+```ts
+messages: collection({
+    fields: {
+        delivered_to: relation('addresses', { onDelete: 'setNull', drain: true }),
+    },
+    // The server finds the rows by this field.
+    indexes: [{ fields: ['delivered_to'] }],
+}),
+```
+
+- **The rule.** A delete of a row that at most `writes.drainChunkRows` rows (default 1000) point to is one transaction, as with no `drain`. With more rows, the server **accepts** the delete: it stores the delete, answers with success, and changes no row. Then it runs **steps**. Each step is one commit that sets the field of at most `writes.drainChunkRows` rows to null. When at most that number of rows is left, the last step deletes the row as an ordinary delete does: the rows that are left become null in the same commit, and the `cascade` and `restrict` relations of the row apply.
+- **The delete is not one transaction.** Until the last step, the row is there. Clients get the changed rows step by step, then the delete. In the client, the row goes at the delete call, comes back when the server answers, and goes for good at the last step. A write can add a row that points to the row while the steps run; a later step sets its field to null.
+- **What is checked at the accept:** the delete rule, the guards and the expected version of the row. The steps run later with full authority, as the user and the request of the delete. No `before` hook runs at the accept. The `before` hooks of the delete run in the last step, and the `beforeCommit` and `after` hooks run for each step with the rows of that step.
+- **A step that fails** (a `restrict` relation, a hook that refuses, `write_too_large`) rolls back. The server then removes the stored delete: the row stays, and the rows that earlier steps changed stay null. The log has the event `drain_failed` with the error code. The delete call gave success before, so the client is not told. To try again, delete the row again.
+- **The rows below a `cascade`.** The option also applies when the delete reaches the target through `cascade` relations: with `addresses.domain` as a `cascade` relation to `domains`, a delete of a domain drains the messages of its addresses before it deletes the domain and the addresses.
+- **The steps wait for the writer as each write does.** One step runs, then the writes that came in the meantime, then the next step. The stored deletes are in the table `_drains` and stay through a stop: the server continues at the next start. A command with no server (`ferrobase auth`) runs no step. In read-only mode no step runs.
+- **`writes.drainChunkRows`** (`--writes-drain-chunk-rows`, `FERROBASE_WRITES_DRAIN_CHUNK_ROWS`): the most rows of one step. The default is 1000; the smallest value is 1. One step must be under `writes.maxChangeBytes`: a step counts each of its rows one time. A file of an org of the router cannot raise it.
+- **Only with `onDelete: 'setNull'`.** `drain: true` with another action stops the build of the schema.
+- **A user delete does not drain.** The delete of a row of `users` is one transaction with its offboard, also when a relation with `drain: true` points to `users`. A user delete with a transfer (`offboard: 'reassign'`) does not drain the reassigned rows.
+- **The log events:** `drain_started` (the accept), `drain_step` (at debug level), `drain_done`, `drain_failed`, `drain_dropped` (the schema has the collection no more) and `drain_waits` (a step gave an error that can pass, for example no free runtime; the server tries again after 1 second).
 
 ### The memory of a call
 
