@@ -50,7 +50,7 @@ use crate::{
     raw_sql::{RawFailure, SqlCommand, SqlRow, SqlScope, SqlValue, TriggerMap, prepare_raw, run_sql_command},
     rule::{ROW_ALIAS, RowRule},
     scalar::{Row, Scalar, User, Value, limit_problem, text_bytes, type_problem, value_problem},
-    schema::{Collection, FieldType, Schema, SchemaError, index_name},
+    schema::{Collection, FieldType, OnDelete, Schema, SchemaError, index_name},
     seed::SeedSource,
     server_read::{ByteStop, RowsWithin},
     session::{
@@ -2331,16 +2331,19 @@ fn auth_triggers(guard: Option<AuthGuard>) -> &'static [&'static str] {
 /// and sets its `_seq` to the commit's number `seq`; SQLite's action does neither. `start` is the
 /// number of changes the capture had before the statement.
 ///
-/// The writer runs no update during a delete op, so each update recorded since `start` is a
+/// The rows that point to the named row are nulled before the statement, with their version and number
+/// (`null_direct_relations`, `direct` rows, for the log); SQLite's action finds none of them. So this pass
+/// raises the rows that a cascade below the named row nulls.
+///
+/// The writer runs no update between `start` and this pass, so each update recorded since `start` is a
 /// foreign-key action: the schema's relations have only `ON DELETE` actions, and only `SET NULL`
-/// updates a row. This also covers rows that a cascade below the named row nulls. A row with two
-/// such fields is raised once. A row that the same statement also deletes is not found, and the
+/// updates a row. A row with two such fields is raised once. A row that the same statement also deletes is not found, and the
 /// update changes nothing. Each version update is captured too, and `to_changes` merges it with the
 /// action's change into one change: the row before the action, and the row after the raise.
 ///
 /// Cost: one pass over the changes of this statement in memory, and one `UPDATE` by primary key per
 /// nulled row. A delete that nulls no row runs no extra statement.
-fn version_set_null_rows(conn: &Connection, feed: &Feed<'_>, start: usize, seq: i64) -> Result<(), WriteError> {
+fn version_set_null_rows(conn: &Connection, feed: &Feed<'_>, start: usize, seq: i64, direct: usize) -> Result<(), WriteError> {
     let mut deleted = 0_usize;
     let mut nulled: BTreeSet<(CollectionName, String)> = BTreeSet::new();
     feed.capture.visit_since(start, |change| match (&change.old, &change.new) {
@@ -2365,8 +2368,59 @@ fn version_set_null_rows(conn: &Connection, feed: &Feed<'_>, start: usize, seq: 
             .map_err(|e| sqlite_error(name, &RowId::from(id.as_str()), None, Statement::Update, e))?;
     }
     // The named row is one of the deletes.
-    tracing::debug!(cascaded = deleted.saturating_sub(1), set_null = nulled.len(), "a delete ran its relations' actions");
+    tracing::debug!(cascaded = deleted.saturating_sub(1), direct, set_null = nulled.len(), "a delete ran its relations' actions");
     Ok(())
+}
+
+/// Nulls each field that points to the row `id` of `target` with a `setNull` relation, before the delete of that row:
+/// one statement for each collection with such a field. The statement also raises the `_version` of each row that it
+/// changes by one and sets its `_seq` to the commit's number, so each row has one change, and no row is left for
+/// `version_set_null_rows`. Returns the number of rows changed.
+///
+/// A row with two such fields is changed once. The statement is a record write of the child's table: it runs in the
+/// layer of the child's package (`RecordLayer`), and its changes are record changes, as those of SQLite's action are.
+/// SQLite's own action still runs at the delete and finds no row; it nulls the rows below a cascade, which this
+/// function does not reach.
+///
+/// Cost: one `UPDATE` for each collection with such a field, which finds its rows as SQLite's action does (by the
+/// index of the field, when it has one).
+fn null_direct_relations(w: &Writing<'_, '_>, target: &CollectionName, id: &RowId) -> Result<usize, WriteError> {
+    let mut changed = 0_usize;
+    for (child, spec) in &w.schema.collections {
+        let fields: Vec<&String> = spec
+            .fields
+            .iter()
+            .filter(
+                |(_, field)| matches!(&field.field_type, FieldType::Relation { target: to, on_delete: OnDelete::SetNull } if to == target),
+            )
+            .map(|(name, _)| name)
+            .collect();
+        // A collection with no table yet (not migrated) has no row to null.
+        if fields.is_empty() || !w.feed.columns.contains_key(child) {
+            continue;
+        }
+        // The names come from a validated schema, so they are safe as quoted identifiers.
+        let assignments: Vec<String> = match fields.as_slice() {
+            [field] => vec![format!("\"{field}\" = NULL")],
+            fields => {
+                fields.iter().map(|field| format!("\"{field}\" = CASE WHEN \"{field}\" = ?2 THEN NULL ELSE \"{field}\" END")).collect()
+            }
+        };
+        let conditions: Vec<String> = fields.iter().map(|field| format!("\"{field}\" = ?2")).collect();
+        let text = format!(
+            "UPDATE \"{}\" SET {}, \"_version\" = \"_version\" + 1, \"{SEQ}\" = ?1 WHERE {}",
+            child.table(),
+            assignments.join(", "),
+            conditions.join(" OR ")
+        );
+        let layer = RecordLayer::push(w.conn, w.feed, child)?;
+        let done = w
+            .conn
+            .execute(&text, rusqlite::params![w.batch.seq, id.as_str()])
+            .map_err(|e| sqlite_error(child, id, Some(spec), Statement::Update, e));
+        changed = changed.saturating_add(finish_record(w.feed, layer.finish(done))?);
+    }
+    Ok(changed)
 }
 
 /// What the ops of one batch share: the commit's number, the versions of the rows that it deleted, the hook
@@ -2967,11 +3021,13 @@ pub(crate) fn apply(
             if let Some(session) = session {
                 run_before_hooks(w, session, (place, hook_authority), &mut time, &collection, Operation::Delete, old, None)?;
             }
+            let direct = null_direct_relations(w, &collection, &id)?;
+            // After the statements above: the pass sees only the changes of the `DELETE`, the rows below a cascade.
             let start = w.feed.capture.recorded();
-            // A `restrict` failure ends the batch here; its rollback undoes the statement's actions.
+            // A `restrict` failure ends the batch here; its rollback undoes the statement's actions and the nulls above.
             let layer = RecordLayer::push(w.conn, w.feed, &collection)?;
             finish_record(w.feed, layer.finish(delete_row(w.conn, &collection, &id)))?;
-            finish_record(w.feed, version_set_null_rows(w.conn, w.feed, start, w.batch.seq))?;
+            finish_record(w.feed, version_set_null_rows(w.conn, w.feed, start, w.batch.seq, direct))?;
             Ok(None)
         }
     }
