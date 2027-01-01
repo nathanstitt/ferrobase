@@ -344,6 +344,7 @@ async fn a_manager_reads_shared_mailboxes_and_their_members() {
     let (mia, dan) = (fx.user(&mia_id), fx.user(&fx.dan));
     assert_eq!(reads_support(&fx, &mia), [true, false, false, false], "mia reads the mailbox only");
     assert_eq!(reads_shared(&fx, &mia), [false; 4], "mia reads no mail");
+    assert_eq!(found_ids(&mia, MAILBOXES), BTreeSet::from([fx.support.clone(), fx.sales.clone()]), "mia finds both shared mailboxes");
     let expected: BTreeSet<String> = ["m-ann", "m-team", "m-cat", "m-eve", "ms-ann", "ms-bob"].into_iter().map(test_id).collect();
     assert_eq!(found_ids(&mia, MEMBERS), expected, "the member rows of support and sales");
     for collection in [FOLDERS, THREADS, MESSAGES, STATES, THREAD_STATES, DELIVERIES] {

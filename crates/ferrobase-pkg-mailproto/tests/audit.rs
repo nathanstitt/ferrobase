@@ -133,7 +133,12 @@ fn history_of(state: &str) -> serde_json::Value {
 
 /// Sends a `sub` on `audit` and reads into `held` up to its `snapshot` (or its `error`), which it gives.
 async fn subscribe(client: &mut Client, held: &mut Held, id: &str, filter: &serde_json::Value) -> serde_json::Value {
-    client.send(json!({"t": "sub", "id": id, "collection": "audit", "where": filter})).await;
+    subscribe_to(client, held, id, "audit", filter).await
+}
+
+/// Sends a `sub` on `collection` and reads into `held` up to its `snapshot` (or its `error`), which it gives.
+async fn subscribe_to(client: &mut Client, held: &mut Held, id: &str, collection: &str, filter: &serde_json::Value) -> serde_json::Value {
+    client.send(json!({"t": "sub", "id": id, "collection": collection, "where": filter})).await;
     loop {
         let message = client.next().await;
         held.apply(&message);
@@ -251,18 +256,34 @@ async fn an_expunge_names_the_user_and_the_members_read_it_through_the_folder() 
 }
 
 /// A manager who is not a member of the shared mailbox reads the mailbox row, but no history of its messages: none
-/// while the message is there, and none after the expunge.
+/// while the message is there, and none after a move to another folder and the expunge. Bob, a member, reads the rows
+/// of both parents (the inbox and the archive).
 #[tokio::test]
 async fn a_manager_reads_no_history_of_a_shared_message() {
     let fx = fixture().await;
+    let team = test_id("box-team");
     let (_mia, mia_bearer) = fx.h.signed_user("admin").await;
     let mut mia = fx.socket(&mia_bearer).await;
     let mut held = Held::default();
+    let mailbox = subscribe_to(&mut mia, &mut held, "mb", MAILBOXES, &json!({"id": {"_eq": team}})).await;
+    let ids: Vec<&serde_json::Value> = mailbox["rows"].as_array().map_or_else(Vec::new, |rows| rows.iter().map(|row| &row["id"]).collect());
+    assert_eq!(ids, [&json!(team)], "mia reads the mailbox row: {mailbox}");
     let history = history_of(&fx.state);
     assert_eq!(snapshot_rows(&subscribe(&mut mia, &mut held, "m", &history).await), Vec::new(), "before the expunge");
 
+    let mut alice = fx.socket(&fx.alice_bearer).await;
+    sync_update(&mut alice, "w1", &fx.state, json!({"folder": fx.archive})).await;
     delete_message(&fx.h.system(), &fx.message, &fx.alice).expect("alice's expunge");
-    assert_eq!(snapshot_rows(&subscribe(&mut mia, &mut held, "m2", &history).await), Vec::new(), "after the expunge");
+    assert_eq!(snapshot_rows(&subscribe(&mut mia, &mut held, "m2", &history).await), Vec::new(), "after the move and the expunge");
+
+    let mut bob = fx.socket(&fx.bob_bearer).await;
+    let mut bob_held = Held::default();
+    let snapshot = subscribe(&mut bob, &mut bob_held, "b", &history).await;
+    let rows = snapshot["rows"].as_array().unwrap_or_else(|| panic!("a snapshot: {snapshot}"));
+    let parents: BTreeSet<String> = rows.iter().filter_map(|row| row["parent"].as_str().map(str::to_string)).collect();
+    assert_eq!(parents, BTreeSet::from([fx.inbox.clone(), fx.archive.clone()]), "bob reads the rows of both parents: {snapshot}");
+    let ops: Vec<serde_json::Value> = snapshot_rows(&snapshot).into_iter().map(|(op, ..)| op).collect();
+    assert_eq!(ops, [json!("create"), json!("delete"), json!("update")], "the delivery, the move and the expunge: {snapshot}");
 }
 
 /// One audit row as the store holds it.
