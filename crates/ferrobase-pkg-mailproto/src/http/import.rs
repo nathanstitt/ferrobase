@@ -4,7 +4,7 @@
 //! message as the body and `Content-Type: message/rfc822`: 200 `{"message": <id>, "duplicate": <bool>}`.
 //!
 //! The route checks, in this order: the bearer with the scopes `read` and `write`, no impersonation mark and the caller
-//! again ([`write_caller`]); a free place of the [`IMPORT_CONCURRENCY`] places of the instance (else 503 `server_busy`
+//! again (`write_caller` of the write routes); a free place of the [`IMPORT_CONCURRENCY`] places of the instance (else 503 `server_busy`
 //! with `Retry-After: 1`); the type (else 415 `mail_bad_type`); the query (400 `mail_bad_folder`, `mail_bad_flag`,
 //! `mail_bad_time` or `mail_bad_query`); the read of the mailbox as the caller (404, the same as no mailbox); the caller
 //! is a writer of the mailbox (403 `forbidden`). Only then does it read the body, at most `maxMessageBytes` (413
