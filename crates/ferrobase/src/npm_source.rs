@@ -5,7 +5,7 @@
 //! The git source (lane git, Task 9): one [`GitWork`] for each source, so the repo and time budgets count over all the
 //! git fetches of one operation (its plan and apply, a start fill, or one `package fetch`; the README says so); the
 //! archives take the tarball permits of the registry. The git loader writes the store
-//! and reads the tree with blocking file calls inside its futures: [`NpmSource::fetch`] drives them with `block_on` on
+//! and reads the tree with blocking file calls inside its futures: the private `NpmSource::fetch` drives them with `block_on` on
 //! the blocking thread of the caller, never on a worker of the runtime.
 use std::{
     collections::{BTreeMap, BTreeSet},
