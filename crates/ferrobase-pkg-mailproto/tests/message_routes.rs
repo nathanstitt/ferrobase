@@ -829,3 +829,24 @@ async fn the_peer_api_checks_the_writer() {
     assert!(!outcome.duplicate);
     assert!(fx.message(&outcome.message).is_some(), "the row of bob's import");
 }
+
+const THREADS: &str = "mailproto/threads";
+
+/// G221-6 (ruling 18): an import goes through the copy path, so the thread of the new message has the subject of the
+/// message and its sender with the name; the empty-trash route goes through the delete path, so it deletes the thread.
+#[tokio::test]
+async fn an_import_sets_the_thread_subject_and_senders() {
+    let fx = fixture().await;
+    let message = fx.imported(&fx.bob_box, "", &fixture_bytes("related.eml")).await;
+    let row = fx.message(&message).expect("the message row");
+    let thread = text_of(&row, "thread").to_string();
+    let thread_row = fx.h.system().get(THREADS, &thread).expect("the read").expect("the thread row");
+    assert_eq!(text_of(&thread_row, "latest_subject"), text_of(&row, "subject"));
+    let senders = serde_json::to_value(thread_row.get("senders")).expect("the JSON of the senders");
+    assert_eq!(senders, json!([{"address": text_of(&row, "from_address"), "name": text_of(&row, "from_name")}]));
+
+    fx.move_to(&fx.bob_box, &message, SpecialFolder::Trash);
+    let (status, body) = fx.empty(&fx.bob_box, &fx.bob_bearer, json!({"folder": "trash"})).await;
+    assert_eq!((status, &body["deleted"]), (StatusCode::OK, &json!(1)), "{body}");
+    assert!(fx.h.system().get(THREADS, &thread).expect("the read").is_none(), "the empty deletes the thread");
+}

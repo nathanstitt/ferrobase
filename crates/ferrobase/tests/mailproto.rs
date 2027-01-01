@@ -161,7 +161,7 @@ fn reconcile_refusal(server: &MailServer, authorization: Option<&str>) -> (u16, 
 }
 
 /// C6 (security T9, ruling 48): `POST /api/mailproto/reconcile` checks the bearer, then the manager role. A manager gets
-/// 200 with the counts of the run (the two users get their profiles and personal mailboxes); a member gets 403
+/// 200 with the counts of its run, and after it the two users have their profiles and personal mailboxes; a member gets 403
 /// `forbidden`; no bearer is 401 `unauthenticated`; an API token of the manager with `read` only is 403
 /// `insufficient_scope` (the route writes), and so is one with `write` only (the answer has data, fix H); the twin with
 /// `read` and `write` gets 200.
@@ -176,10 +176,22 @@ fn the_route_is_for_managers() {
     let keys: BTreeSet<String> = answer.json().as_object().expect("an object").keys().cloned().collect();
     let expected_keys = BTreeSet::from(["profiles", "mailboxes", "added", "removed", "moved", "counters"].map(String::from));
     assert_eq!(keys, expected_keys, "the route answer has exactly these keys");
-    let expected = json!({"profiles": 2, "mailboxes": 2, "added": 0, "removed": 0, "moved": 0, "counters": 0});
-    assert_eq!(answer.json(), expected);
+    // A new user also starts a run of the follower (G203), which can make the rows before the route's run: the counts
+    // of the route are those that its own run made. The route answers after the runs before it, so the rows exist now.
+    let made = answer.json();
+    assert_eq!(made["profiles"], made["mailboxes"], "a profile and a personal mailbox for each new user: {made}");
+    assert!(made["profiles"].as_u64().is_some_and(|count| count <= 2), "{made}");
+    assert_eq!((&made["added"], &made["removed"], &made["moved"], &made["counters"]), (&json!(0), &json!(0), &json!(0), &json!(0)));
+    let profile_users: BTreeSet<String> =
+        server.rows(&manager_session, "mailproto/profiles").iter().map(|row| row["user"].as_str().expect("a user").to_string()).collect();
+    assert_eq!(profile_users, BTreeSet::from([manager.clone(), member.clone()]), "the two users have their profiles");
 
     let member_session = server.sign_in(&member);
+    for (user, session) in [(&manager, &manager_session), (&member, &member_session)] {
+        let personal = server.rows(session, "mailproto/mailboxes");
+        let owned = personal.iter().filter(|row| row["kind"] == "personal" && row["owner"] == json!(user)).count();
+        assert_eq!(owned, 1, "the personal mailbox of {user}: {personal:?}");
+    }
     assert_eq!(reconcile_refusal(&server, Some(&member_session.bearer())), (403, json!("forbidden")));
     assert_eq!(reconcile_refusal(&server, None), (401, json!("unauthenticated")));
     assert_eq!(reconcile_refusal(&server, Some("Bearer x")), (401, json!("invalid_token")));

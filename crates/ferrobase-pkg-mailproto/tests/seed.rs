@@ -389,3 +389,31 @@ async fn a_second_run_changes_nothing() {
         assert_eq!(Some(&rows), before.get(collection), "{collection}: the second run changes no value and no _version");
     }
 }
+
+/// G221-8 (rulings 17, 18): each seed thread has the subject of its newest message (the max `received_at`, then `id`),
+/// and the addresses of its senders are those of `participants`.
+#[tokio::test]
+async fn the_seed_threads_have_subjects_and_senders() {
+    let fx = Fx::new().await;
+    fx.seed_at(SEED_START_MS).await;
+    let threads = fx.rows("mailproto/threads", every_row());
+    assert!(!threads.is_empty(), "the seed writes threads");
+    for thread in &threads {
+        let id = text_of(thread, "id");
+        let messages = fx.rows("mailproto/messages", eq("thread", id));
+        let newest = messages
+            .iter()
+            .max_by_key(|message| (int_of(message, "received_at"), text_of(message, "id").to_string()))
+            .unwrap_or_else(|| panic!("thread {id} has a message"));
+        assert_eq!(text_of(thread, "latest_subject"), text_of(newest, "subject"), "the newest subject of {id}");
+        let senders = serde_json::to_value(thread.get("senders")).expect("the JSON of the senders");
+        let addresses: Vec<&str> = senders
+            .as_array()
+            .unwrap_or_else(|| panic!("the senders of {id} are an array: {senders}"))
+            .iter()
+            .map(|entry| entry["address"].as_str().expect("an address"))
+            .collect();
+        let participants: Vec<&str> = text_of(thread, "participants").split(", ").filter(|address| !address.is_empty()).collect();
+        assert_eq!(addresses, participants, "the senders of {id}");
+    }
+}

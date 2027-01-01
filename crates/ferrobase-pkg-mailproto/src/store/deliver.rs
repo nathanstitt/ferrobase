@@ -21,7 +21,7 @@ use crate::model::{Direction, SpecialFolder, Verdict};
 use crate::quota::quota_of;
 use crate::rows::{MAILBOXES, MESSAGES, STATES, THREADS, eq, field, find_all, int, text};
 use crate::settings::MailSettings;
-use crate::store::parse::{ParsedMessage, thread_key};
+use crate::store::parse::{ParsedMessage, cut_chars, thread_key};
 use crate::store::pending::PrivateWrite;
 use crate::threads::summary_of;
 use crate::threads::{Summary, thread_state_again, thread_state_op};
@@ -180,8 +180,12 @@ pub fn reasons_text(reasons: &[String]) -> Result<String, StoreError> {
     Ok(reasons.join(" "))
 }
 
-/// The most addresses of `threads.participants`.
+/// The most addresses of `threads.participants`, and the most entries of `threads.senders`.
 const MAX_PARTICIPANTS: usize = 10;
+
+/// The most characters of the `name` of an entry of `threads.senders` (ruling 17): more than a list row shows, so the
+/// cut never shows, and it bounds the row (at most about 14 KB of senders).
+pub(crate) const MAX_SENDER_NAME_CHARS: usize = 100;
 
 /// The milliseconds of one day.
 const DAY_MS: i64 = 86_400_000;
@@ -296,6 +300,61 @@ fn participants<'a>(old: &'a str, added: impl IntoIterator<Item = &'a str>) -> S
         }
     }
     list.join(", ")
+}
+
+/// The senders of the thread `thread` (ruling 17): the entries of `old` (the stored value: `Value::Json`, or the stored
+/// JSON text of a read row; `None` or `Null` is empty), then one entry for each new non-empty address of `added`
+/// (address, name), at most [`MAX_PARTICIPANTS`], so the addresses are those of `participants` in the same order. The
+/// name of an entry is the first non-empty name that the thread gives for the address, cut to
+/// [`MAX_SENDER_NAME_CHARS`]: the first name wins, so a copy never changes a name that a list shows, and a later
+/// display name of a sender does not replace it. `""` means that the thread has no name (the client shows the address).
+///
+/// Only the server writes the field, so a stored value that is not an array of `{address, name}` objects is a bug: the
+/// list starts from empty, the event `mail_thread_senders_bad` is logged, and the write still commits (the new value
+/// replaces the bad one).
+fn senders<'a>(thread: &str, old: Option<&Value>, added: impl IntoIterator<Item = (&'a str, &'a str)>) -> Value {
+    let mut list = stored_senders(old).unwrap_or_else(|| {
+        tracing::warn!(event = "mail_thread_senders_bad", id = thread, "a stored senders value was not valid; it is written again");
+        Vec::new()
+    });
+    for (address, name) in added {
+        add_sender(&mut list, address, name);
+    }
+    let entries = list.into_iter().map(|(address, name)| serde_json::json!({"address": address, "name": name})).collect();
+    Value::Json(serde_json::Value::Array(entries))
+}
+
+/// The entries (address, name) of a stored `senders` value, each through [`add_sender`]; `None` when the value is not
+/// an array of objects with a text `address` and a text `name`.
+fn stored_senders(old: Option<&Value>) -> Option<Vec<(String, String)>> {
+    let json = match old {
+        None | Some(Value::Null) => return Some(Vec::new()),
+        Some(Value::Json(json)) => json.clone(),
+        Some(Value::StoredJson(stored)) => stored.value().ok()?,
+        Some(_) => return None,
+    };
+    let mut list = Vec::new();
+    for entry in json.as_array()? {
+        let address = entry.get("address")?.as_str()?;
+        let name = entry.get("name")?.as_str()?;
+        add_sender(&mut list, address, name);
+    }
+    Some(list)
+}
+
+/// Adds the sender `address` with `name` to `list`: a new non-empty address while the list has room, or the first
+/// non-empty name of an entry that has none.
+fn add_sender(list: &mut Vec<(String, String)>, address: &str, name: &str) {
+    if address.is_empty() {
+        return;
+    }
+    if let Some((_, known)) = list.iter_mut().find(|(known, _)| known == address) {
+        if known.is_empty() {
+            *known = cut_chars(name, MAX_SENDER_NAME_CHARS);
+        }
+    } else if list.len() < MAX_PARTICIPANTS {
+        list.push((address.to_string(), cut_chars(name, MAX_SENDER_NAME_CHARS)));
+    }
 }
 
 /// The id of the special folder `special` of `ids`.
@@ -415,6 +474,8 @@ pub(crate) fn new_thread_row(id: &str, mailbox: &str, parsed: &ParsedMessage, re
         ("message_count", Value::Int(1)),
         ("has_attachments", Value::Bool(parsed.has_attachments)),
         ("participants", Value::Text(participants("", [parsed.from_address.as_str()]))),
+        ("latest_subject", Value::Text(parsed.subject.clone())),
+        ("senders", senders(id, None, [(parsed.from_address.as_str(), parsed.from_name.as_str())])),
     ])
 }
 
@@ -426,9 +487,18 @@ pub(crate) fn thread_update(row: &Row, parsed: &ParsedMessage, received_at: i64)
         ("message_count", Value::Int(int(row, "message_count").unwrap_or(0).saturating_add(1))),
         ("has_attachments", Value::Bool(attachments)),
         ("participants", Value::Text(participants(text(row, "participants").unwrap_or_default(), [parsed.from_address.as_str()]))),
+        (
+            "senders",
+            senders(text(row, "id").unwrap_or_default(), row.get("senders"), [(parsed.from_address.as_str(), parsed.from_name.as_str())]),
+        ),
     ]);
+    // The newest message (ruling 18) sets the snippet and the subject of the list row together.
     if int(row, "latest_at").is_none_or(|latest| received_at >= latest) {
-        set.extend(row_of(vec![("latest_at", Value::Int(received_at)), ("snippet", Value::Text(parsed.snippet.clone()))]));
+        set.extend(row_of(vec![
+            ("latest_at", Value::Int(received_at)),
+            ("snippet", Value::Text(parsed.snippet.clone())),
+            ("latest_subject", Value::Text(parsed.subject.clone())),
+        ]));
     }
     set
 }
@@ -838,16 +908,20 @@ fn thread_ops_of_delete(
 ) -> Result<Option<String>, StoreError> {
     let thread_id = thread_id.to_string();
     let thread = data.get(THREADS, &thread_id)?.ok_or(DataError::NotFound)?;
-    // A delete can remove the newest message, so `latest_at`, `snippet`, `has_attachments` and `participants` cannot go
-    // down step by step as the counts do: they are computed again from the messages that stay. This reads the whole
-    // thread (with `body_text`); a very large thread costs more, which is accepted (Task 7 fix round 1).
+    // A delete can remove the newest message, so `latest_at`, `snippet`, `latest_subject`, `has_attachments`,
+    // `participants` and `senders` cannot go down step by step as the counts do: they are computed again from the
+    // messages that stay. Those are sorted by (`received_at`, `id`) ascending, so the newest is the last one and both
+    // lists of senders have the order of receipt (lane mail-gaps, ruling 18). This reads the whole thread (with
+    // `body_text`); a very large thread costs more, which is accepted (Task 7 fix round 1).
     let mut rest = find_all(data, MESSAGES, eq("thread", &thread_id))?;
     rest.retain(|other| text(other, "id") != Some(message));
+    rest.sort_by(|a, b| (int(a, "received_at"), text(a, "id")).cmp(&(int(b, "received_at"), text(b, "id"))));
     // The last message of a thread deletes the thread; its `thread_states` rows go with it (cascade).
-    let Some(newest) = rest.iter().max_by_key(|other| (int(other, "received_at"), text(other, "id").map(str::to_string))) else {
+    let Some(newest) = rest.last() else {
         ops.push(DataOp::Delete { collection: THREADS.to_string(), id: thread_id, version: version_of(&thread)? });
         return Ok(None);
     };
+    let sent_by = rest.iter().filter_map(|other| Some((text(other, "from_address")?, text(other, "from_name").unwrap_or_default())));
     ops.push(DataOp::Update {
         collection: THREADS.to_string(),
         id: thread_id.clone(),
@@ -855,8 +929,10 @@ fn thread_ops_of_delete(
             ("message_count", Value::Int(i64::try_from(rest.len()).unwrap_or(i64::MAX))),
             ("latest_at", int(newest, "received_at").map_or(Value::Null, Value::Int)),
             ("snippet", opt_text(text(newest, "snippet"))),
+            ("latest_subject", opt_text(text(newest, "subject"))),
             ("has_attachments", Value::Bool(rest.iter().any(|other| other.get("has_attachments") == Some(&Value::Bool(true))))),
             ("participants", Value::Text(participants("", rest.iter().filter_map(|other| text(other, "from_address"))))),
+            ("senders", senders(&thread_id, None, sent_by)),
         ]),
         version: version_of(&thread)?,
     });

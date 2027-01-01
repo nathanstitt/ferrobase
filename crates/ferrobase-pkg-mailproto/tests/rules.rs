@@ -1458,3 +1458,32 @@ async fn a_reader_author_reads_the_draft_and_changes_nothing() {
     refused(bob.update(STATES, &fx.state, row(&[("flagged", Value::Bool(true))]), None), "a reader flags the shared row");
     assert_eq!(stored(&fx, STATES, &fx.draft_state, "flagged"), Some(Value::Bool(true)));
 }
+
+/// G221-7 (ruling 16, a guard): the subject and the senders of a thread have the read rule of the thread row. A manager
+/// with no `members` row (`mia`), a guest with a `members` row (`eve`) and a user with no `members` row (`dan`) read
+/// neither field, by id or by a filter on the field. The twin: `cat`, a reader of `support`, reads both.
+#[tokio::test]
+async fn a_manager_reads_no_thread_subject_or_sender() {
+    let fx = fixture().await;
+    let senders = serde_json::json!([{"address": "ann@example.test", "name": "Ann"}]);
+    let set = row(&[("latest_subject", text("Secret plan")), ("senders", Value::Json(senders.clone()))]);
+    fx.system().update(THREADS, &fx.thread, set, None).expect("the server writes the list fields");
+    let by_subject = ferrobase_data::Expr::Eq(
+        Box::new(ferrobase_data::Expr::Field("latest_subject".into())),
+        Box::new(ferrobase_data::Expr::Value(Scalar::Text("Secret plan".into()))),
+    );
+    let mia_id = fx.h.make_user("mia", "admin");
+    for (name, id) in [("mia", &mia_id), ("eve", &fx.eve), ("dan", &fx.dan)] {
+        let data = fx.user(id);
+        assert!(data.get(THREADS, &fx.thread).expect("a read").is_none(), "{name} reads no thread row");
+        let found = data.find(THREADS, Some(&by_subject), &[], None).expect("a find");
+        assert!(found.is_empty(), "{name} finds no thread by its subject: {found:?}");
+    }
+
+    let cat = fx.user(&fx.cat);
+    let thread = cat.get(THREADS, &fx.thread).expect("a read").expect("cat reads the thread");
+    assert_eq!(thread.get("latest_subject"), Some(&text("Secret plan")));
+    assert_eq!(serde_json::to_value(thread.get("senders")).expect("the JSON of the senders"), senders);
+    let found = cat.find(THREADS, Some(&by_subject), &[], None).expect("a find");
+    assert_eq!(found.len(), 1, "cat finds the thread by its subject");
+}

@@ -169,11 +169,23 @@ const ADDRESSES: Table = Table {
 
 const THREADS: Table = Table {
     collection: "mailproto/threads",
-    columns: &["id", "mailbox", "subject", "snippet", "latest_at", "message_count", "has_attachments", "participants"],
+    columns: &[
+        "id",
+        "mailbox",
+        "subject",
+        "snippet",
+        "latest_at",
+        "message_count",
+        "has_attachments",
+        "participants",
+        "latest_subject",
+        "senders",
+    ],
     insert: "INSERT INTO \"mailproto_threads\" (\"id\", \"mailbox\", \"subject\", \"snippet\", \"latest_at\", \"message_count\", \
-             \"has_attachments\", \"participants\") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             \"has_attachments\", \"participants\", \"latest_subject\", \"senders\") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
     update: "UPDATE \"mailproto_threads\" SET \"mailbox\" = ?2, \"subject\" = ?3, \"snippet\" = ?4, \"latest_at\" = ?5, \
-             \"message_count\" = ?6, \"has_attachments\" = ?7, \"participants\" = ?8 WHERE \"id\" = ?1",
+             \"message_count\" = ?6, \"has_attachments\" = ?7, \"participants\" = ?8, \"latest_subject\" = ?9, \"senders\" = ?10 \
+             WHERE \"id\" = ?1",
 };
 
 const MESSAGES: Table = Table {

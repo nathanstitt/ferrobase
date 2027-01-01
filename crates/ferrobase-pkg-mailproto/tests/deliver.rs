@@ -68,7 +68,16 @@ fn fixture_bytes(name: &str) -> Vec<u8> {
 
 /// A small message. `reply` is the `In-Reply-To` id; `refs` the ids of `References`, oldest first.
 fn message(id: &str, subject: &str, reply: Option<&str>, refs: &[&str], body: &str) -> Vec<u8> {
-    let mut text = format!("Message-ID: <{id}>\r\nDate: Tue, 15 Dec 2026 10:00:00 +0000\r\nFrom: Ann <ann@example.test>\r\n");
+    message_with(id, subject, reply, refs, "Ann <ann@example.test>", body)
+}
+
+/// A small message from `from` (the text of its `From` header). `reply` is the `In-Reply-To` id.
+fn message_from(id: &str, subject: &str, reply: Option<&str>, from: &str, body: &str) -> Vec<u8> {
+    message_with(id, subject, reply, &[], from, body)
+}
+
+fn message_with(id: &str, subject: &str, reply: Option<&str>, refs: &[&str], from: &str, body: &str) -> Vec<u8> {
+    let mut text = format!("Message-ID: <{id}>\r\nDate: Tue, 15 Dec 2026 10:00:00 +0000\r\nFrom: {from}\r\n");
     text.push_str("To: bob@example.test\r\n");
     text.push_str(&format!("Subject: {subject}\r\n"));
     if let Some(reply) = reply {
@@ -94,6 +103,18 @@ fn text_of<'a>(row: &'a Row, name: &str) -> &'a str {
         Some(Value::Text(value)) => value,
         other => panic!("{name} is a text: {other:?}"),
     }
+}
+
+/// The JSON of the `senders` field of a thread row (a read row holds the stored text of a json field).
+fn senders_of(row: &Row) -> serde_json::Value {
+    serde_json::to_value(row.get("senders")).expect("the JSON of the senders")
+}
+
+/// The addresses of the `senders` field of a thread row, in order.
+fn sender_addresses(row: &Row) -> Vec<String> {
+    let senders = senders_of(row);
+    let list = senders.as_array().unwrap_or_else(|| panic!("senders is an array: {senders}"));
+    list.iter().map(|entry| entry["address"].as_str().expect("an address").to_string()).collect()
 }
 
 fn size_i64(blob: &FileRecord) -> i64 {
@@ -289,6 +310,8 @@ async fn a_copy_has_its_rows() {
     assert_eq!(text_of(&thread_row, "snippet"), parsed.snippet);
     assert_eq!(text_of(&thread_row, "participants"), "ann@example.test");
     assert_eq!(text_of(&thread_row, "subject"), "the plan");
+    assert_eq!(text_of(&thread_row, "latest_subject"), "The plan");
+    assert_eq!(senders_of(&thread_row), serde_json::json!([{"address": "ann@example.test", "name": parsed.from_name}]));
 
     let state = fx.one(STATES, eq("message", &meta.id));
     assert_eq!(text_of(&state, "folder"), fx.specials(&fx.ann_box).inbox);
@@ -1046,4 +1069,172 @@ async fn a_state_has_no_thread_exactly_for_a_draft() {
         fx.rows(MESSAGES, eq("direction", "draft")).iter().map(|message| text_of(message, "id").to_string()).collect();
     assert_eq!(no_thread, drafts, "the state rows with no thread are those of the drafts");
     assert_eq!(drafts, BTreeSet::from([test_id("v3")]), "the one draft");
+}
+
+/// The thread row of `thread`.
+fn thread_row(fx: &Fx, thread: &str) -> Row {
+    fx.get(THREADS, thread).expect("the thread row")
+}
+
+/// G221-1 (rulings 17, 18): a thread row has the subject of its newest message and the senders with their names; the
+/// grouping key `subject` does not change. The twin: an older copy changes neither the newest subject nor a sender that
+/// the thread has.
+#[tokio::test]
+async fn a_thread_has_the_newest_subject_and_the_sender_names() {
+    let fx = fixture().await;
+    let target = inbox(&fx.ann_box);
+    let first = fx.copy(&message_from("t1@x", "Budget", None, "Ann <ann@example.test>", "one"), &target, &meta("t1", T0)).await;
+    let thread = fx.thread_of(&first.expect("the first"));
+    let reply = message_from("t2@x", "Re: Budget plan", Some("t1@x"), "Bob Builder <bob@example.test>", "two");
+    assert_eq!(fx.thread_of(&fx.copy(&reply, &target, &meta("t2", T0 + MINUTE_MS)).await.expect("the reply")), thread);
+    let row = thread_row(&fx, &thread);
+    assert_eq!(text_of(&row, "subject"), "budget", "the grouping key is unchanged");
+    assert_eq!(text_of(&row, "latest_subject"), "Re: Budget plan");
+    let both = serde_json::json!([
+        {"address": "ann@example.test", "name": "Ann"},
+        {"address": "bob@example.test", "name": "Bob Builder"},
+    ]);
+    assert_eq!(senders_of(&row), both);
+
+    let old = message_from("t3@x", "Re: Budget (old)", Some("t1@x"), "Ann <ann@example.test>", "three");
+    assert_eq!(fx.thread_of(&fx.copy(&old, &target, &meta("t3", T0 - MINUTE_MS)).await.expect("the old copy")), thread);
+    let row = thread_row(&fx, &thread);
+    assert_eq!(text_of(&row, "latest_subject"), "Re: Budget plan", "an older copy is not the newest");
+    assert_eq!(senders_of(&row), both, "a sender that the thread has is not added again");
+    assert_eq!(int_of(&row, "message_count"), 3);
+}
+
+/// G221-2 (ruling 17): the name of a sender is the first non-empty name that the thread has for the address; a message
+/// with no name gives `""`, and a later name does not replace the first one.
+#[tokio::test]
+async fn a_sender_name_is_the_first_one_the_thread_has() {
+    let fx = fixture().await;
+    let target = inbox(&fx.ann_box);
+    let first = fx.copy(&message_from("n1@x", "Cats", None, "cat@example.test", "one"), &target, &meta("n1", T0)).await;
+    let thread = fx.thread_of(&first.expect("the first"));
+    assert_eq!(senders_of(&thread_row(&fx, &thread)), serde_json::json!([{"address": "cat@example.test", "name": ""}]));
+
+    let named = message_from("n2@x", "Re: Cats", Some("n1@x"), "Cat Lee <cat@example.test>", "two");
+    fx.copy(&named, &target, &meta("n2", T0 + MINUTE_MS)).await.expect("the named copy");
+    assert_eq!(senders_of(&thread_row(&fx, &thread)), serde_json::json!([{"address": "cat@example.test", "name": "Cat Lee"}]));
+
+    let renamed = message_from("n3@x", "Re: Cats", Some("n1@x"), "Catherine <cat@example.test>", "three");
+    fx.copy(&renamed, &target, &meta("n3", T0 + 2 * MINUTE_MS)).await.expect("the renamed copy");
+    let row = thread_row(&fx, &thread);
+    assert_eq!(senders_of(&row), serde_json::json!([{"address": "cat@example.test", "name": "Cat Lee"}]), "the first name wins");
+    assert_eq!(int_of(&row, "message_count"), 3);
+}
+
+/// G221-2, a bad stored value: only the server writes `senders`, so a value that is not an array of `{address, name}`
+/// objects is a bug; the next copy starts the list from empty (and logs `mail_thread_senders_bad`) and still commits.
+#[tokio::test]
+async fn a_bad_stored_senders_value_is_written_again() {
+    let fx = fixture().await;
+    let target = inbox(&fx.ann_box);
+    let first = fx.copy(&message_from("b1@x", "Bad", None, "Ann <ann@example.test>", "one"), &target, &meta("b1", T0)).await;
+    let thread = fx.thread_of(&first.expect("the first"));
+    let bad = row(&[("senders", Value::Json(serde_json::json!([{"address": 7}])))]);
+    fx.system().update(THREADS, &thread, bad, None).expect("a bad value that the server wrote");
+
+    let reply = message_from("b2@x", "Re: Bad", Some("b1@x"), "Bob Builder <bob@example.test>", "two");
+    fx.copy(&reply, &target, &meta("b2", T0 + MINUTE_MS)).await.expect("the copy commits");
+    let row = thread_row(&fx, &thread);
+    assert_eq!(senders_of(&row), serde_json::json!([{"address": "bob@example.test", "name": "Bob Builder"}]));
+    assert_eq!(int_of(&row, "message_count"), 2);
+}
+
+/// G221-3 (ruling 17): `senders` has at most 10 entries, the same addresses as `participants`, and each name has at most
+/// 100 characters. The twin: a subject of 1,000 characters is kept whole in `latest_subject`.
+#[tokio::test]
+async fn the_senders_are_bounded() {
+    let fx = fixture().await;
+    let target = inbox(&fx.ann_box);
+    let long_name = "x".repeat(150);
+    let mut thread = String::new();
+    for n in 0..12_i64 {
+        let reply = (n > 0).then_some("s0@x");
+        let raw = message_from(&format!("s{n}@x"), "Many", reply, &format!("{long_name} <s{n}@example.test>"), "body");
+        let outcome = fx.copy(&raw, &target, &meta(&format!("s{n}"), T0 + n * MINUTE_MS)).await.expect("the copy");
+        thread = fx.thread_of(&outcome);
+    }
+    let row = thread_row(&fx, &thread);
+    assert_eq!(int_of(&row, "message_count"), 12);
+    let expected: Vec<String> = (0..10).map(|n| format!("s{n}@example.test")).collect();
+    assert_eq!(sender_addresses(&row), expected, "the first 10 senders");
+    let senders = senders_of(&row);
+    for entry in senders.as_array().expect("an array") {
+        assert_eq!(entry["name"].as_str().expect("a name").chars().count(), 100, "{entry}");
+    }
+    assert_eq!(text_of(&row, "participants"), expected.join(", "));
+
+    let subject = format!("Long subject {}", "q".repeat(1_000 - 13));
+    assert_eq!(subject.chars().count(), 1_000);
+    let long = fx.copy(&message("l1@x", &subject, None, &[], "long"), &target, &meta("l1", T0)).await.expect("the long copy");
+    assert_eq!(text_of(&thread_row(&fx, &fx.thread_of(&long)), "latest_subject"), subject);
+}
+
+/// G221-4 (ruling 18): a delete computes `latest_subject` again from the newest message that stays, and `senders` and
+/// `participants` from the messages that stay, in the order of (`received_at`, `id`).
+#[tokio::test]
+async fn a_delete_computes_the_subject_and_the_senders_again() {
+    let fx = fixture().await;
+    let target = inbox(&fx.ann_box);
+    let ann = serde_json::json!({"address": "ann@example.test", "name": "Ann"});
+    let bob = serde_json::json!({"address": "bob@example.test", "name": "Bob Builder"});
+    let copy = |id: &'static str, subject: &'static str, reply: Option<&'static str>, from: &'static str, at: i64| {
+        let target = target.clone();
+        let fx = &fx;
+        async move {
+            let raw = message_from(&format!("{id}@x"), subject, reply, from, id);
+            fx.thread_of(&fx.copy(&raw, &target, &meta(id, at)).await.expect("the copy"))
+        }
+    };
+
+    let x = copy("x1", "Budget", None, "Ann <ann@example.test>", T0).await;
+    copy("x2", "Re: Budget", Some("x1@x"), "Bob Builder <bob@example.test>", T0 + MINUTE_MS).await;
+    delete_message(&fx.system(), &test_id("x2"), &fx.ann).expect("the delete of the newest");
+    let row = thread_row(&fx, &x);
+    assert_eq!(text_of(&row, "latest_subject"), "Budget");
+    assert_eq!(senders_of(&row), serde_json::json!([ann]));
+    assert_eq!(text_of(&row, "participants"), "ann@example.test");
+
+    let y = copy("y1", "Budget", None, "Ann <ann@example.test>", T0).await;
+    copy("y2", "Re: Budget", Some("y1@x"), "Bob Builder <bob@example.test>", T0 + MINUTE_MS).await;
+    delete_message(&fx.system(), &test_id("y1"), &fx.ann).expect("the delete of the older");
+    let row = thread_row(&fx, &y);
+    assert_eq!(text_of(&row, "latest_subject"), "Re: Budget");
+    assert_eq!(senders_of(&row), serde_json::json!([bob]));
+    assert_eq!(text_of(&row, "participants"), "bob@example.test");
+
+    let z = copy("z1", "Order", None, "Ann <ann@example.test>", T0).await;
+    copy("z3", "Re: Order", Some("z1@x"), "Cat <cat@example.test>", T0 + 2 * MINUTE_MS).await;
+    copy("z2", "Re: Order", Some("z1@x"), "Bob Builder <bob@example.test>", T0 + MINUTE_MS).await;
+    let before = thread_row(&fx, &z);
+    assert_eq!(sender_addresses(&before), ["ann@example.test", "cat@example.test", "bob@example.test"], "a copy appends");
+    delete_message(&fx.system(), &test_id("z3"), &fx.ann).expect("the delete of z3");
+    let row = thread_row(&fx, &z);
+    assert_eq!(sender_addresses(&row), ["ann@example.test", "bob@example.test"], "the order of received_at");
+    assert_eq!(text_of(&row, "participants"), "ann@example.test, bob@example.test");
+    assert_eq!(text_of(&row, "latest_subject"), "Re: Order");
+}
+
+/// G221-5 (ruling 16): a draft is in no thread, so a draft that replies in a thread changes none of the fields of the
+/// list row of the thread, and not its `_version`.
+#[tokio::test]
+async fn a_draft_changes_no_thread_list_field() {
+    let fx = fixture().await;
+    add_bob_to_ann(&fx);
+    let first = message_from("d1@x", "Budget", None, "Ann <ann@example.test>", "one");
+    let thread = fx.thread_of(&fx.copy(&first, &inbox(&fx.ann_box), &meta("d1", T0)).await.expect("the first"));
+    let before = thread_row(&fx, &thread);
+
+    let raw = message_from("d2@x", "Re: Budget secret", Some("d1@x"), "Bob Builder <bob@example.test>", "a draft");
+    let drafts = target_in(&fx.ann_box, SpecialFolder::Drafts, true);
+    let outcome = fx.copy(&raw, &drafts, &draft_meta("d2", &fx.bob, T0 + MINUTE_MS)).await.expect("the draft");
+    assert_eq!(outcome, CopyOutcome::Stored { message: test_id("d2"), thread: None });
+    let after = thread_row(&fx, &thread);
+    for field in ["latest_subject", "senders", "participants", "_version"] {
+        assert_eq!(after.get(field), before.get(field), "{field}");
+    }
+    assert_eq!(text_of(&after, "latest_subject"), "Budget");
 }

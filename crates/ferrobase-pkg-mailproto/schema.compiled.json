@@ -2390,6 +2390,14 @@
         "participants": {
           "type": "text",
           "required": false
+        },
+        "latest_subject": {
+          "type": "text",
+          "required": false
+        },
+        "senders": {
+          "type": "json",
+          "required": false
         }
       },
       "indexes": [

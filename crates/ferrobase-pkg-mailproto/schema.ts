@@ -45,6 +45,8 @@ import {
 //   each member reads it and each writer changes its state row (`messages.sent_by` keeps who wrote it). The draft marker
 //   of a state row is a null `thread`, which only the server writes.
 // - A manager reads each shared mailbox and its `members` rows, not its mail.
+// - A thread row has what a list row needs: the subject of the newest message and the names of the senders; a draft is
+//   in no thread.
 // - The cost of each rule in `exists` (at most 8; a join step counts 2) is in the comment of the rule. `member` costs 3
 //   and `writer` costs 6. `states.update` and `folders.update` are at 8 of 8.
 
@@ -349,6 +351,14 @@ const threads = collection({
         message_count: int({ required: true, default: 0 }),
         has_attachments: bool({ required: true, default: false }),
         participants: text(),
+        // The subject of the newest message (the one that sets `snippet`), decoded, in its own case and with its
+        // prefixes: at most 1,000 characters. `subject` stays the grouping key. Only the server writes it, at each copy
+        // and delete (lane mail-gaps, rulings 17 and 18).
+        latest_subject: text(),
+        // The senders of the thread: an array of at most 10 `{address, name}` objects, one for each sender address, in
+        // the order of `participants`. `name` is the first name that the thread has for the address (at most 100
+        // characters), or "" when it has none. Only the server writes it, at each copy and delete (ruling 17).
+        senders: json(),
     },
     indexes: [{ fields: ['mailbox', 'latest_at'] }],
     rules: {

@@ -3390,7 +3390,7 @@ The secrets are `relay.password`, `postmark.serverToken`, `postmark.webhookSecre
 | `profiles` | The `email_name`, the personal mailbox and the default identity of each user who is not a guest |
 | `identities` | An address that a user may send as |
 | `folders` | The folders of a mailbox, shared by its members: six special folders and the folders that writers made |
-| `threads`, `thread_states` | Threads, and one summary of each thread (unread, total, flagged, folders) |
+| `threads`, `thread_states` | Threads (the subject of the newest message, the senders with their names, a snippet), and one summary of each thread (unread, total, flagged, folders) |
 | `messages` | The index of each message (see below) |
 | `states` | The folder and the flags of a message: one row for each message, shared by the members |
 | `deliveries` | The state of each outbound recipient |
@@ -3466,7 +3466,7 @@ A manager can add themself to the `members` of any mailbox, personal or shared, 
 - Rust code of a peer imports with `ferrobase_pkg_mailproto::http::import::import_message(inst, user, mailbox, raw, options)`. It checks that `user` is a writer of `mailbox`. It has the folder and `receivedAt` rules, the `maxMessageBytes` limit, the strict quota, the duplicate check and the results of the route. It does not take one of the 4 import places, and it reads no body: the peer holds the bytes and bounds its own memory and time. Server code (JS) has no import API.
 - **The `states` delete rule.** Only server code deletes a `states` row, and only when the caller is a writer and the row has `deleted = true`. A client sync delete is refused (the session kind is `user`, `api_token` or `impersonation`). Server code must use the routes above or `delete_message`: a state delete alone keeps the message row and its bytes in the quota.
 
-**Large rows: use windows.** `body_text` and `attachment_text` are fields of `messages` (up to `maxIndexedTextBytes` each), and sync sends each field. So a subscription to `messages` can send up to 2 MiB for each row. List `threads` (or `thread_states`) for a mailbox view. Subscribe to `messages` with a window (`orderBy` and `limit`, see "Ordered and limited queries") or by keys, never to a whole mailbox.
+**Large rows: use windows.** `body_text` and `attachment_text` are fields of `messages` (up to `maxIndexedTextBytes` each), and sync sends each field. So a subscription to `messages` can send up to 2 MiB for each row. List `threads` (or `thread_states`) for a mailbox view. A `threads` row has `latest_subject` (the subject of the newest message) and `senders` (at most 10 `{address, name}`), so a list row needs no `messages` row. Subscribe to `messages` with a window (`orderBy` and `limit`, see "Ordered and limited queries") or by keys, never to a whole mailbox.
 
 **Search.** `messages` has a search index (see "Search") on `subject`, `from_address`, `from_name`, `to_text`, `body_text` and `attachment_text`, with the analyzer `words` and the prefix index. A search finds words, not parts of words; with `prefix: true` the last word can be the start of a word. The read rule applies: a user finds only the messages of a mailbox where the user is a member.
 
@@ -3684,6 +3684,7 @@ The built-in heuristics and their scores:
 | `mail_dmarc_temperror` | `info` line | A DMARC `temperror` with a policy that applies, or with no known policy, gave `451 4.7.1` (or `junk` on the webhook path). It names the transaction id and the policy |
 | `mail_clamav_failed`, `mail_rspamd_failed` | `warn` line | A ClamAV scan or an rspamd check failed. It names a code and the transaction id |
 | `mail_store_stale`, `mail_delete_stale`, `mail_threads_stale`, `mail_extract_stale` | `warn` line | A write lost each retry to other writers |
+| `mail_thread_senders_bad` | `warn` line | A stored `senders` value was not valid; it was written again. It names the thread id |
 | `mail_smtp_spool_failed` | `warn` line | A write or a read of an SMTP spool file failed, or the free disk space cannot be read |
 | `mail_smtp_spool_full` | `debug` line | The data of a message did not fit in `spoolBudget` (`452 4.3.1`) |
 | `mail_smtp_data_refused`, `mail_smtp_rcpt_refused`, `mail_smtp_data_accepted` | `debug` line | A refused message (with the reply code), a refused recipient, an accepted message |
