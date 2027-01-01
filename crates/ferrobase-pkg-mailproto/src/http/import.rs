@@ -8,7 +8,8 @@
 //! with `Retry-After: 1`); the type (else 415 `mail_bad_type`); the query (400 `mail_bad_folder`, `mail_bad_flag`,
 //! `mail_bad_time` or `mail_bad_query`); the read of the mailbox as the caller (404, the same as no mailbox); the caller
 //! is a writer of the mailbox (403 `forbidden`). Only then does it read the body, at most `maxMessageBytes` (413
-//! `mail_too_large`), and call [`import_message`].
+//! `mail_too_large`) and at a mean rate of at least [`IMPORT_MIN_RATE`] after [`IMPORT_BODY_GRACE`] (408
+//! `mail_body_slow`), and call [`import_message`].
 //!
 //! [`import_message`] uses the parse and store path of a delivery: `put_message` (our own `Authentication-Results`
 //! headers go first) and one `store_copy` with a strict quota. It runs no filter, writes no trace block, no after-commit
@@ -16,15 +17,19 @@
 //! sends nothing. After the commit the id of a new copy goes to the extraction queue.
 
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use bytes::{Bytes, BytesMut};
 use ferrobase_data::files::PutError;
 use ferrobase_packages::package_data::DataError;
+use http_body::Body as _;
 use serde_json::json;
 
 use crate::extract::job::parse_limits;
@@ -40,6 +45,14 @@ use crate::store::deliver::{CopyMeta, CopyOutcome, CopyTarget, QuotaMode, StateT
 /// The most imports of one instance whose bytes are in memory at one time (ruling 12): each holds up to two times
 /// `maxMessageBytes` (the body and the stripped copy).
 pub const IMPORT_CONCURRENCY: usize = 4;
+
+/// The time that the body of an import may take before [`IMPORT_MIN_RATE`] counts: the default grace of the body of a
+/// JS route (`routes.streamGraceMs`).
+pub const IMPORT_BODY_GRACE: Duration = Duration::from_secs(30);
+
+/// The least mean rate of the body of an import after the grace, in bytes per second: the default of a JS route
+/// (`routes.streamMinBytesPerSecond`).
+pub const IMPORT_MIN_RATE: u64 = 16 * 1024;
 
 /// The most milliseconds that an explicit `receivedAt` may be after now (ruling 11).
 const AHEAD_MS: i64 = 86_400_000;
@@ -249,7 +262,10 @@ pub async fn import_message(
         }
         Ok(Ok(CopyOutcome::Duplicate { message })) => Ok(ImportOutcome { message, duplicate: true }),
         Ok(Err(refusal)) => Err(refusal),
-        Err(_) => Err(ImportRefusal::Busy),
+        Err(_) => {
+            tracing::warn!(event = "mail_import_failed", code = "mail_task_failed", "the store step of an import did not end");
+            Err(ImportRefusal::Busy)
+        }
     }
 }
 
@@ -307,20 +323,55 @@ async fn check_writer(inst: &MailInstance, user: &str, mailbox: &str) -> Result<
         Ok(Ok(true)) => Ok(()),
         Ok(Ok(false)) => Err(refusal_of(ImportRefusal::NotWriter)),
         Ok(Err(fault)) => Err(refusal_of(read_refusal(&fault))),
-        Err(_) => Err(refusal_of(ImportRefusal::Busy)),
+        Err(_) => {
+            tracing::warn!(event = "mail_import_failed", code = "mail_task_failed", "the writer check of an import did not end");
+            Err(refusal_of(ImportRefusal::Busy))
+        }
     }
 }
 
-/// The body of an import: at most `limit` bytes. A `Content-Length` above the limit is refused before any byte is read;
-/// else the read stops at the first chunk past the limit.
-async fn body_of(headers: &HeaderMap, body: Body, limit: u64) -> Result<axum::body::Bytes, Refused> {
+/// The time that a body may take when `read` bytes of it came: [`IMPORT_BODY_GRACE`], and one second for each
+/// [`IMPORT_MIN_RATE`] bytes. The import holds a place while it reads, so a slow body must end (security: a member with
+/// four connections that send one byte at a time would else hold each place of the instance).
+fn allowed(read: u64) -> Duration {
+    IMPORT_BODY_GRACE.saturating_add(Duration::from_millis(read.saturating_mul(1000) / IMPORT_MIN_RATE))
+}
+
+/// The body of an import: at most `limit` bytes, at a mean rate of at least [`IMPORT_MIN_RATE`] after the grace
+/// ([`allowed`], on the clock of Tokio). A `Content-Length` above the limit is refused before any byte is read; else
+/// the read stops at the first chunk past the limit.
+///
+/// # Errors
+/// 413 `mail_too_large`; 408 `mail_body_slow` when the next bytes do not come in the time of [`allowed`]; 400
+/// `mail_body_cut` when the body ends with an error (the client went). The place of the import goes with the refusal.
+async fn body_of(headers: &HeaderMap, mut body: Body, limit: u64) -> Result<Bytes, Refused> {
     let declared = headers.get(header::CONTENT_LENGTH).and_then(|value| value.to_str().ok()).and_then(|text| text.parse::<u64>().ok());
     if declared.is_some_and(|length| length > limit) {
         return Err(refusal_of(ImportRefusal::TooLarge));
     }
-    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-    // A body that ends early (the client went) also fails here; its answer reaches nobody.
-    axum::body::to_bytes(body, limit).await.map_err(|_| refusal_of(ImportRefusal::TooLarge))
+    let started = tokio::time::Instant::now();
+    let mut raw = BytesMut::new();
+    loop {
+        let read = u64::try_from(raw.len()).unwrap_or(u64::MAX);
+        let next = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx));
+        // `timeout` takes a wait that is too large for an `Instant` as no bound, with no overflow.
+        let Ok(frame) = tokio::time::timeout(allowed(read).saturating_sub(started.elapsed()), next).await else {
+            return Err(refusal(StatusCode::REQUEST_TIMEOUT, "mail_body_slow"));
+        };
+        let data = match frame {
+            None => return Ok(raw.freeze()),
+            Some(Err(_)) => return Err(refusal(StatusCode::BAD_REQUEST, "mail_body_cut")),
+            Some(Ok(frame)) => match frame.into_data() {
+                Ok(data) => data,
+                // A trailer frame has no bytes of the message.
+                Err(_) => continue,
+            },
+        };
+        if read.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX)) > limit {
+            return Err(refusal_of(ImportRefusal::TooLarge));
+        }
+        raw.extend_from_slice(&data);
+    }
 }
 
 /// `POST /api/mailproto/mailboxes/{id}/import` (ruling 11).
@@ -383,6 +434,15 @@ mod tests {
         for bad in [0, -1, now + AHEAD_MS + 1, i64::MIN] {
             assert_eq!(check_time(bad, now), Err(ImportRefusal::BadTime), "{bad}");
         }
+    }
+
+    /// The time of a body: the grace with no byte, one second more for each `IMPORT_MIN_RATE` bytes.
+    #[test]
+    fn the_body_time_grows_with_the_bytes() {
+        assert_eq!(allowed(0), IMPORT_BODY_GRACE);
+        assert_eq!(allowed(IMPORT_MIN_RATE), IMPORT_BODY_GRACE + Duration::from_secs(1));
+        assert_eq!(allowed(26_214_400), IMPORT_BODY_GRACE + Duration::from_millis(1_600_000));
+        assert!(allowed(u64::MAX) > IMPORT_BODY_GRACE, "no overflow");
     }
 
     /// The defaults of an empty query, and `sent` as a folder.

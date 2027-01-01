@@ -7,7 +7,10 @@
 //!
 //! Test rules: no sleep, no poll, no random input, no time bound. Each "refused" case has a twin that passes.
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -16,7 +19,7 @@ use bytes::Bytes;
 use ferrobase_data::{Expr, Row, Scalar, Value, test_id};
 use ferrobase_packages::package_data::PackageFiles;
 use ferrobase_pkg_mailproto::folders::{SpecialIds, ensure_special};
-use ferrobase_pkg_mailproto::http::import::IMPORT_CONCURRENCY;
+use ferrobase_pkg_mailproto::http::import::{IMPORT_BODY_GRACE, IMPORT_CONCURRENCY, ImportOptions, ImportRefusal, import_message};
 use ferrobase_pkg_mailproto::http::{EMPTY_PAGE, routes};
 use ferrobase_pkg_mailproto::ids::ClockIds;
 use ferrobase_pkg_mailproto::model::{Direction, SpecialFolder, Verdict};
@@ -683,4 +686,65 @@ async fn a_fifth_import_at_once_is_busy() {
 
     drop(held);
     fx.imported(&fx.bob_box, "", &raw_of(1)).await;
+}
+
+/// The bound of the tests that wait on the paused clock of Tokio: far past each wait of the route.
+const HANG_GUARD: Duration = Duration::from_secs(3600);
+
+/// A body that gives no frame and does not end: a client that stops in the middle of its body.
+struct StalledBody;
+
+impl http_body::Body for StalledBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        Poll::Pending
+    }
+}
+
+/// A body that sends no byte after its headers: 408 `mail_body_slow` once the grace ends, no row, and the place of the
+/// import is free again (each of the 4 places can be taken). The clock of Tokio is paused for the request, so the wait
+/// takes no real time. The twin: an import after it passes.
+#[tokio::test]
+async fn a_stalled_body_frees_its_place() {
+    let fx = fixture().await;
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/mailproto/mailboxes/{}/import", fx.bob_box))
+        .header(header::CONTENT_TYPE, "message/rfc822")
+        .header(header::AUTHORIZATION, &fx.bob_bearer)
+        .body(Body::new(StalledBody))
+        .expect("a request");
+
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let answer = tokio::time::timeout(HANG_GUARD, fx.router.clone().oneshot(request)).await;
+    let waited = started.elapsed();
+    tokio::time::resume();
+    let answer = answer.ok().map(|answer| answer.expect("an answer"));
+    assert_eq!(answer.as_ref().map(Response::status), Some(StatusCode::REQUEST_TIMEOUT), "the route ends the stalled body");
+    let (_, body) = answer_of(answer.expect("an answer")).await;
+    assert_eq!(code_of(&body), "mail_body_slow", "{body}");
+    assert!(waited >= IMPORT_BODY_GRACE, "the grace was given: {waited:?}");
+    assert!(fx.messages_of(&fx.bob_box).is_empty(), "no row");
+    drop(fx.inst.hold_imports_for_tests());
+
+    fx.imported(&fx.bob_box, "", &raw_of(1)).await;
+}
+
+/// The peer API checks the writer itself (ruling 14): cat, a reader of the shared mailbox, gets `NotWriter` and no row.
+/// The twin: bob imports the same bytes.
+#[tokio::test]
+async fn the_peer_api_checks_the_writer() {
+    let fx = fixture().await;
+    let raw = raw_of(1);
+
+    let refused = import_message(&fx.inst, &fx.cat, &fx.shared_box, &raw, ImportOptions::default()).await;
+    assert_eq!(refused, Err(ImportRefusal::NotWriter));
+    assert!(fx.messages_of(&fx.shared_box).is_empty(), "no row");
+
+    let outcome = import_message(&fx.inst, &fx.bob, &fx.shared_box, &raw, ImportOptions::default()).await.expect("bob imports");
+    assert!(!outcome.duplicate);
+    assert!(fx.message(&outcome.message).is_some(), "the row of bob's import");
 }
