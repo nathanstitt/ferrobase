@@ -614,6 +614,27 @@ fn parent_plan(db: &Database) -> Vec<String> {
     .unwrap()
 }
 
+/// The same run through system writes, the path of mail delivery and of the imports and seeds of Rust packages.
+#[test]
+fn a_large_system_import_into_a_young_table_gets_new_statistics() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let clock = TestClock::at(1_700_000_000_000);
+    let db = open_children(dir.path(), &clock);
+    write_children(&db, (0..2).map(|n| child(n, "p0000")).collect());
+    db.optimize_now().unwrap();
+    let rows: Vec<Op> = (2..10_002).map(|n| child(n, &format!("p{:04}", n % 1000))).collect();
+    for chunk in rows.chunks(500) {
+        db.system_write(chunk.to_vec(), |_| Ok(())).unwrap();
+    }
+
+    let plan = parent_plan(&db);
+    assert!(
+        plan.iter().any(|line| line.starts_with("SEARCH t_items USING") && line.contains("INDEX") && line.contains("(parent=?)"))
+            && !plan.iter().any(|line| line.starts_with("SCAN t_items")),
+        "the read by parent planned with the statistics of the young table: {plan:?}"
+    );
+}
+
 /// TinyCld's run: the statistics come from a table of two rows, then an import of many rows follows on the same day.
 #[test]
 fn a_large_import_into_a_young_table_gets_new_statistics() {

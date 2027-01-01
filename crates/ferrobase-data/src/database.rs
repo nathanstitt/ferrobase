@@ -208,7 +208,7 @@ pub const TRIM_INTERVAL: Duration = Duration::from_secs(3600);
 pub const OPTIMIZE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 
 /// The writer checks the statistics after the write that brings the changed rows since its last check to this number
-/// (write batches, transactions and raw writes). Without it, a table that a large import fills on its first day keeps
+/// (write batches, transactions, raw writes, system writes and offboard writes; not `with_writer` closures). Without it, a table that a large import fills on its first day keeps
 /// the plans of a small table until the daily run.
 pub const OPTIMIZE_GROWTH_ROWS: usize = 1_000;
 
@@ -6583,6 +6583,7 @@ fn writer_loop(
                     Ok(Ok((seq, committed))) => {
                         if committed {
                             let commit_of = (&commit_origin, HookAuthority::Full);
+                            changed_since_check = changed_since_check.saturating_add(capture.recorded());
                             publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), seq, commit_of);
                             published = seq;
                             wal.after_commit();
@@ -6605,6 +6606,7 @@ fn writer_loop(
                     }
                 };
                 changes_after(&conn, auth, changes_from, &*on_user_changes);
+                optimize_when_grown(&conn, (&scope, &stats), &mut changed_since_check);
                 let _ = reply.send(answer);
             }
             WriterCommand::Offboard { actor, caller, first, plan, ops, also, span, reply } => {
@@ -6653,6 +6655,7 @@ fn writer_loop(
                         // is the caller of the origin, so the hooks get `user` = that caller. The CLI, a seed,
                         // `auth.admin.remove` and a self-delete give no caller, so the hooks get `user` = null.
                         let commit_of = (&commit_origin, HookAuthority::Full);
+                        changed_since_check = changed_since_check.saturating_add(capture.recorded());
                         publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), seq, commit_of);
                         published = seq;
                         wal.after_commit();
@@ -6678,6 +6681,7 @@ fn writer_loop(
                     }
                 };
                 changes_after(&conn, auth, changes_from, &*on_user_changes);
+                optimize_when_grown(&conn, (&scope, &stats), &mut changed_since_check);
                 let _ = reply.send(answer);
             }
             WriterCommand::Guard { guard: given, done } => {
