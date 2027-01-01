@@ -531,6 +531,19 @@ async fn a_guest_target_closes_the_rule_address() {
     assert_eq!(message_versions(&fx), before, "no message row changes");
 }
 
+/// Ruling 25: a `rule` row that is closed already moves to the new owner as a `manual` row and stays closed.
+#[tokio::test]
+async fn a_closed_rule_address_moves_and_stays_closed() {
+    let fx = fixture(MailHarness::start(&[]).await).await;
+    let rob = fx.rob();
+    fx.h.system().update(ADDRESSES, &address("rob"), row(&[("closed", Value::Bool(true))]), None).expect("the close");
+    assert_eq!(fx.closed_source("rob"), (true, "rule".to_string()), "the twin: a closed rule row");
+    let answer = fx.delete(&rob, Some(&fx.hal), false).await.expect("the delete");
+    assert_eq!(answer.packages, counts(&[("addressesMoved", 1)]));
+    assert_eq!(fx.address_mailboxes().get(&address("rob")), Some(&fx.hal_box), "rob@ moves to hal");
+    assert_eq!(fx.closed_source("rob"), (true, "manual".to_string()), "rob@ stays closed");
+}
+
 /// G226-9 (ruling 25, controller override): a new owner with no personal mailbox is not refused for a `rule` address
 /// alone: `rob@` is closed on rob's mailbox.
 #[tokio::test]

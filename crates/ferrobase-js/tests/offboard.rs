@@ -127,6 +127,14 @@ hooks.offboard(async (ctx) => {
     }
     if (c === 'reject') { await note(ctx, 'reject'); throw reject('no_heir', 'x') }
     if (c === 'nested') { await note(ctx, 'nested'); return }
+    if (c === 'capped') {
+        try {
+            for (let i = 0; i < 40; i++) await note(ctx, 'x'.repeat(100 * 1024))
+        } catch (error) {
+            if (error.code === 'write_too_large') { __test.mark('offboard-capped'); throw reject('capped_no', 'over the cap') }
+        }
+        return
+    }
     if (c === 'throw') { await note(ctx, 'throw'); throw new Error('boom') }
     if (c === 'loop') { await note(ctx, 'loop'); __test.mark('offboard-loop'); for (;;) {} }
     if (c === 'oom') { await note(ctx, 'oom'); const a = []; for (;;) a.push({ i: a.length }) }
@@ -218,6 +226,9 @@ fn row(fields: &[(&str, Value)]) -> Row {
     fields.iter().map(|(field, value)| ((*field).to_string(), value.clone())).collect()
 }
 
+/// The cap on the change bytes of one transaction: 40 log rows of 100 KiB are over it.
+const CHANGE_CAP: u64 = 2 * 1024 * 1024;
+
 /// The transaction limit for hooks of the tests: the endless hook is stopped at it, well before the wall limit.
 const TRANSACTION_LIMIT: Duration = Duration::from_secs(1);
 
@@ -258,6 +269,7 @@ fn server_with(settings: PoolSettings) -> Server {
         hook_timer: timer.clone(),
         hook_limits,
         packages: Some(Arc::new(access(&["alpha", "beta"]))),
+        max_change_bytes: CHANGE_CAP,
         ..Options::default()
     };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
@@ -512,6 +524,20 @@ fn a_reject_is_offboard_refused() {
         }
         other => panic!("not offboard_refused: {other:?}"),
     }
+    server.unchanged();
+}
+
+/// A hook that goes over the change cap, catches the error and then throws an uncaught `reject` is no refusal: the delete
+/// is `write_too_large` (ruling 26, G226), and nothing stays. The hook rejects only on the code `write_too_large`.
+#[test]
+fn a_reject_after_a_write_over_the_change_cap_is_write_too_large() {
+    let server = server();
+    match server.delete(Delete::keep(json!({ "case": "capped" }))) {
+        Err(WriteError::TooLarge { .. }) => {}
+        other => panic!("not write_too_large: {other:?}"),
+    }
+    // The mark is just before the `reject`: the hook did throw it.
+    server.pool.wait_for_request_for_tests("mark:offboard-capped");
     server.unchanged();
 }
 
