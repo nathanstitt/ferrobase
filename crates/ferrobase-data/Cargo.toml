@@ -76,5 +76,10 @@ path = "tests/main.rs"
 name = "reassign_memory"
 path = "tests/reassign_memory.rs"
 
+# Its own binary, as `reassign_memory`: the memory bar of a set-null of wide rows.
+[[test]]
+name = "set_null_memory"
+path = "tests/set_null_memory.rs"
+
 [lints]
 workspace = true

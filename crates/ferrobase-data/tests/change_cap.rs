@@ -181,6 +181,49 @@ fn a_set_null_action_over_the_cap_rolls_back() {
     assert_eq!(link["folder"], Value::Text(id("f1")), "the set-null rolled back");
 }
 
+/// `count` links of 100 KiB that point to the folder `f1`, each in its own write.
+fn links(fx: &Fx, count: usize) {
+    for index in 0..count {
+        let row: Row = [
+            ("id".to_string(), Value::Text(id(&format!("l{index}")))),
+            ("folder".to_string(), Value::Text(id("f1"))),
+            ("body".to_string(), Value::Text("x".repeat(100 * 1024))),
+        ]
+        .into();
+        fx.db.write_as(&Authority::Full, vec![Op::Insert { collection: name("links"), row }]).unwrap();
+    }
+}
+
+/// Each of the first `count` links has no folder and the version 2.
+fn assert_nulled(fx: &Fx, count: usize) {
+    for index in 0..count {
+        let link = fx.db.get_record(&Authority::Full, &name("links"), &id(&format!("l{index}")).into()).unwrap().unwrap();
+        assert_eq!((&link["folder"], &link["_version"]), (&Value::Null, &Value::Int(2)), "link {index}");
+    }
+}
+
+/// A set-null changes one small value of each row, and raises its version. The wide `body` of a row counts one time
+/// (the row before the change), not for each image of the row: 15 rows of 100 KiB are 1.5 MiB, under the cap.
+#[test]
+fn a_set_null_action_that_changes_small_values_commits() {
+    let fx = Fx::new();
+    links(&fx, 15);
+    let delete = Op::Delete { collection: name("folders"), id: id("f1").into() };
+    fx.db.write_as(&Authority::Full, vec![delete]).unwrap();
+    assert!(!fx.there("folders", "f1"));
+    assert_nulled(&fx, 15);
+}
+
+/// A raw statement that changes one small column: the stamp of the commit changes each row again, and the row still
+/// counts one time.
+#[test]
+fn a_raw_update_of_a_small_column_counts_each_row_once() {
+    let fx = Fx::new();
+    links(&fx, 15);
+    fx.db.sql(Origin::new("raw".into(), None), "UPDATE demo_links SET folder = NULL", &[]).unwrap();
+    assert_nulled(&fx, 15);
+}
+
 /// A hook cannot keep a transaction that a write of the hook put over the cap: the count is of the whole transaction.
 #[test]
 fn a_nested_write_over_the_cap_that_the_hook_catches_still_fails_the_transaction() {
