@@ -180,6 +180,7 @@ fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_
         [
             "_cron",
             "_departures",
+            "_drains",
             "_file_refs",
             "_file_store",
             "_file_thumbs",

@@ -73,6 +73,7 @@ const NAMED_CORE_TABLES: &[&str] = &[
     "_credentials",
     "_cron",
     "_departures",
+    "_drains",
     "_file_refs",
     "_file_store",
     "_file_thumbs",
