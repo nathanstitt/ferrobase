@@ -5,12 +5,15 @@
 use ferrobase_backup::BackupError;
 use ferrobase_backup::copy::{BUSY_TRIES, COPY_STEP_PAGES, CopyHooks, DbCopy, Pacer, RESTARTS_BEFORE_WHOLE, copy_database, open_source};
 use ferrobase_data::connection;
+use nix::fcntl::{FcntlArg, fcntl};
+use nix::libc;
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest as _, Sha256};
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -112,6 +115,103 @@ impl CopyHooks for CancelAfter {
     fn after_step(&self, step: u32) {
         if step == self.step {
             self.flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The variable that makes [`wal_recovery_holder`] a holder: the database file whose WAL index it takes.
+const HOLD: &str = "FERROBASE_TEST_HOLD_WAL_RECOVERY";
+
+/// A `libc` constant of a `flock` field. Its type differs between Linux and macOS.
+fn short(value: impl Into<i32>) -> libc::c_short {
+    libc::c_short::try_from(value.into()).unwrap()
+}
+
+/// The child process of [`Recovery`]. It puts the WAL index in the state of a recovery that runs: it takes the write,
+/// checkpoint and recover locks of the `-shm` file (bytes 120 to 122) and clears the two copies of the index header.
+/// SQLite then answers a reader with `SQLITE_BUSY_RECOVERY` (261). It must be another process: a `fcntl` lock does not
+/// stop its own process. It holds until its stdin ends. In a normal run the variable is not set and it does nothing.
+#[test]
+fn wal_recovery_holder() {
+    let Some(mut name) = std::env::var_os(HOLD) else { return };
+    name.push("-shm");
+    let mut shm = std::fs::OpenOptions::new().read(true).write(true).open(name).unwrap();
+    let lock = libc::flock { l_start: 120, l_len: 3, l_pid: 0, l_type: short(libc::F_WRLCK), l_whence: short(libc::SEEK_SET) };
+    fcntl(&shm, FcntlArg::F_SETLK(&lock)).unwrap();
+    shm.write_all(&[0_u8; 96]).unwrap();
+    println!("held");
+    std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+}
+
+/// A WAL recovery that runs until [`Recovery::end`].
+struct Recovery {
+    process: Child,
+    _lines: BufReader<ChildStdout>,
+}
+
+impl Recovery {
+    fn start(file: &Path) -> Recovery {
+        let module = module_path!().split_once("::").map_or("", |(_, path)| path);
+        let test = format!("{module}::wal_recovery_holder");
+        let mut process = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture", "--test-threads", "1"])
+            .env(HOLD, file)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(process.stdout.take().unwrap());
+        let mut line = String::new();
+        // The harness writes the name of the test before the answer, on the same line.
+        while !line.trim_end().ends_with("held") {
+            line.clear();
+            assert!(lines.read_line(&mut line).unwrap() > 0, "the holder ended: {:?}", process.wait());
+        }
+        Recovery { process, _lines: lines }
+    }
+
+    fn end(mut self) {
+        drop(self.process.stdin.take());
+        assert!(self.process.wait().unwrap().success(), "the holder failed");
+    }
+}
+
+/// A [`Recovery`] of `file` that starts at [`RecoveryHooks::start`] or after the first step, and ends at the wait
+/// number `end_at`.
+struct RecoveryHooks {
+    file: PathBuf,
+    end_at: Option<u32>,
+    calls: AtomicU32,
+    recovery: Mutex<Option<Recovery>>,
+}
+
+impl RecoveryHooks {
+    fn new(file: &Path, end_at: Option<u32>) -> Arc<RecoveryHooks> {
+        Arc::new(RecoveryHooks { file: file.to_path_buf(), end_at, calls: AtomicU32::new(0), recovery: Mutex::new(None) })
+    }
+
+    fn start(&self) {
+        *self.recovery.lock().unwrap() = Some(Recovery::start(&self.file));
+    }
+
+    fn end(&self) {
+        self.recovery.lock().unwrap().take().unwrap().end();
+    }
+}
+
+impl Pacer for RecoveryHooks {
+    fn busy_wait(&self) {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if Some(call) == self.end_at {
+            self.end();
+        }
+    }
+}
+
+impl CopyHooks for RecoveryHooks {
+    fn after_step(&self, step: u32) {
+        if step == 1 {
+            self.start();
         }
     }
 }
@@ -286,6 +386,50 @@ fn busy_is_bounded() {
     let pacer = Arc::new(CommitAt { at: 5, calls: AtomicU32::new(0), other: Mutex::new(Some(other)) });
     let done = copy(source, &dest, Arc::new(AtomicBool::new(false)), Arc::clone(&pacer) as Arc<dyn Pacer>, None).unwrap();
     assert_eq!(pacer.calls.load(Ordering::SeqCst), 5);
+    assert_consistent(&done.path);
+}
+
+#[test]
+fn an_extended_busy_code_is_tried_again() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (file, _writer) = source_db(dir.path(), 100, true);
+    let held = RecoveryHooks::new(&file, Some(5));
+    held.start();
+    let dest = dir.path().join("copy.sqlite");
+    let pacer = Arc::clone(&held) as Arc<dyn Pacer>;
+    let done = copy(open_source(&file).unwrap(), &dest, Arc::new(AtomicBool::new(false)), pacer, None).unwrap();
+    assert_eq!(held.calls.load(Ordering::SeqCst), 5);
+    assert_eq!(done.restarts, 0, "no page was copied before the busy steps");
+    assert_consistent(&done.path);
+}
+
+#[test]
+fn an_extended_busy_code_is_bounded() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (file, _writer) = source_db(dir.path(), 100, true);
+    let held = RecoveryHooks::new(&file, None);
+    held.start();
+    let dest = dir.path().join("copy.sqlite");
+    let pacer = Arc::clone(&held) as Arc<dyn Pacer>;
+    let result = copy(open_source(&file).unwrap(), &dest, Arc::new(AtomicBool::new(false)), pacer, None);
+    assert!(matches!(result, Err(BackupError::Busy)), "{result:?}");
+    assert_eq!(held.calls.load(Ordering::SeqCst), BUSY_TRIES);
+    assert!(!dest.exists());
+    assert!(side_files(&dest).is_empty());
+    held.end();
+}
+
+#[test]
+fn an_extended_busy_code_in_the_middle_restarts_the_copy() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (file, _writer) = source_db(dir.path(), 3_000, true);
+    let held = RecoveryHooks::new(&file, Some(1));
+    let dest = dir.path().join("copy.sqlite");
+    let pacer = Arc::clone(&held) as Arc<dyn Pacer>;
+    let hooks = Arc::clone(&held) as Arc<dyn CopyHooks>;
+    let done = copy(open_source(&file).unwrap(), &dest, Arc::new(AtomicBool::new(false)), pacer, Some(hooks)).unwrap();
+    assert_eq!(held.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(done.restarts, 1, "{done:?}");
     assert_consistent(&done.path);
 }
 
