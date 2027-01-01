@@ -738,6 +738,11 @@ fn the_test_server_has_the_push_ops() {
     assert_eq!(install.status.code(), Some(1), "{}", String::from_utf8_lossy(&install.stderr));
     let answer: Value = serde_json::from_slice(&install.stdout).unwrap();
     assert_eq!(answer["code"], "operations_need_serve", "{answer}");
+    // Lane git: a git spec is refused the same way.
+    let git = ferrobase(&["package", "install", "github:acme/crm", "--app", app, "--data", data, "--json"]).output().unwrap();
+    assert_eq!(git.status.code(), Some(1), "{}", String::from_utf8_lossy(&git.stderr));
+    let answer: Value = serde_json::from_slice(&git.stdout).unwrap();
+    assert_eq!(answer["code"], "operations_need_serve", "{answer}");
     server.end_stdin();
 }
 

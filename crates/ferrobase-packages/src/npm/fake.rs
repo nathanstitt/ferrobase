@@ -104,9 +104,25 @@ impl HoldGate {
 }
 
 /// A held path: the end of the gate and the event of the arrival.
-struct Hold {
+pub(crate) struct Hold {
     release: oneshot::Receiver<()>,
     reached: Arc<Notify>,
+}
+
+impl Hold {
+    /// A gate and its held end.
+    pub(crate) fn new() -> (HoldGate, Hold) {
+        let (sender, receiver) = oneshot::channel();
+        let reached = Arc::new(Notify::new());
+        (HoldGate { release: sender, reached: reached.clone() }, Hold { release: receiver, reached })
+    }
+
+    /// Tells the gate that a request came, and waits for the release.
+    pub(crate) async fn wait(self) {
+        self.reached.notify_one();
+        // A dropped gate lets the answer go too.
+        let _ = self.release.await;
+    }
 }
 
 #[derive(Default)]
@@ -265,10 +281,9 @@ impl FakeRegistry {
     /// The next answer of `path` waits until the gate is released (pre-flight F16).
     #[must_use]
     pub fn hold(&self, path: &str) -> HoldGate {
-        let (sender, receiver) = oneshot::channel();
-        let reached = Arc::new(Notify::new());
-        self.state.inner().holds.insert(path.to_string(), Hold { release: receiver, reached: reached.clone() });
-        HoldGate { release: sender, reached }
+        let (gate, hold) = Hold::new();
+        self.state.inner().holds.insert(path.to_string(), hold);
+        gate
     }
 }
 
@@ -296,9 +311,7 @@ async fn answer(State(state): State<Arc<FakeState>>, request: Request) -> Respon
         return StatusCode::UNAUTHORIZED.into_response();
     }
     if let Some(hold) = hold {
-        hold.reached.notify_one();
-        // A dropped gate lets the answer go too.
-        let _ = hold.release.await;
+        hold.wait().await;
     }
     let fixed = state.inner().answers.get(&path).copied();
     if let Some(status) = fixed {

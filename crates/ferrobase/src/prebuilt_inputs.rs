@@ -197,6 +197,7 @@ mod tests {
             os: Vec::new(),
             cpu: Vec::new(),
             libc: Vec::new(),
+            git: None,
         }
     }
 

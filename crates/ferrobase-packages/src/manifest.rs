@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use ferrobase_data::PackageName;
 
 use crate::npm::NpmName;
+use crate::npm::git::{GitRepo, GitSpec};
 use crate::rust::duration_ms;
 use crate::version::{PackageVersion, VersionRange};
 
@@ -251,7 +252,7 @@ pub struct CompiledManifest {
     pub peer_versions: BTreeMap<String, String>,
     /// The peers that may be absent.
     pub optional_peers: Vec<String>,
-    /// The npm name of each peer that the server may install from npm, by package name.
+    /// The source of each peer that the server may install, by package name: an npm name, or a git spec.
     pub peer_sources: BTreeMap<String, String>,
     /// The schema file.
     pub schema: Option<String>,
@@ -632,26 +633,39 @@ fn check_peer_sources(ctx: &Ctx, peers: &BTreeMap<String, String>, sources: BTre
     if sources.len() > MAX_ENTRIES {
         return Err(ctx.err("manifest_peer_sources", "peerSources", format!("peerSources has more than {MAX_ENTRIES} entries")));
     }
-    // The peer that gave each npm name first: one npm name is one package, and the build and `ferrobase types` would pick
-    // other peers of a duplicate (final review I2 of plan package-imports).
-    let mut givers: BTreeMap<String, &str> = BTreeMap::new();
-    for (peer, npm) in &sources {
+    // The peer that gave each source first: one npm name (or git repo and directory) is one package, and the build and
+    // `ferrobase types` would pick other peers of a duplicate (final review I2 of plan package-imports).
+    let mut givers = BTreeMap::new();
+    for (peer, source) in &sources {
         let field = format!("peerSources.{}", clip(peer));
         if peer == "ferrobase" {
-            return Err(ctx.err("manifest_peer_sources", &field, "ferrobase is not a package; it has no npm name"));
+            // The npm text is the text of npm before git.
+            let what = if matches!(GitSpec::parse_top(source), Ok(Some(_))) { "source" } else { "npm name" };
+            return Err(ctx.err("manifest_peer_sources", &field, format!("ferrobase is not a package; it has no {what}")));
         }
         if !peers.contains_key(peer) {
             return Err(ctx.err("manifest_peer_sources", &field, "a peer source must be a key of peerVersions"));
         }
-        let parsed =
-            NpmName::parse(npm).map_err(|error| ctx.err("manifest_peer_sources", &field, format!("the npm name is not valid: {error}")))?;
-        if let Some(first) = givers.insert(parsed.as_str().to_string(), peer) {
-            let message = format!(
-                "the peers \"{}\" and \"{}\" have one npm name {}; give each peer its own",
-                clip(first),
-                clip(peer),
-                parsed.as_str()
-            );
+        // A git spec has a prefix (RL10); any other text is an npm name, keyed and named as before git.
+        let git = GitSpec::parse_top(source)
+            .map_err(|error| ctx.err("manifest_peer_sources", &field, format!("the git spec is not valid: {}", error.message)))?;
+        // The key is the location of a git spec, whatever its spelling and commit, else the text that the message shows.
+        let (key, shown, what) = match git {
+            Some(spec) => {
+                let location = GitRepo::spec_location(&spec);
+                let text = if location.is_some() { String::new() } else { source.clone() };
+                ((location, text), source.clone(), "git spec")
+            }
+            None => {
+                let parsed = NpmName::parse(source)
+                    .map_err(|error| ctx.err("manifest_peer_sources", &field, format!("the npm name is not valid: {error}")))?;
+                let name = parsed.as_str().to_string();
+                ((None, name.clone()), name, "npm name")
+            }
+        };
+        if let Some(first) = givers.insert(key, peer) {
+            // `ctx.err` cuts the whole message, so the source is not cut here.
+            let message = format!("the peers \"{}\" and \"{}\" have one {what} {shown}; give each peer its own", clip(first), clip(peer));
             return Err(ctx.err("manifest_peer_sources", &field, message));
         }
     }

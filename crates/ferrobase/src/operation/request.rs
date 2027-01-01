@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use ferrobase_packages::{
     grants::GrantSpec,
-    npm::{InstallSpec, Request},
+    npm::{InstallSpec, Request, git::GitSpec},
     plan::ChangeKind,
 };
 
@@ -21,6 +21,9 @@ pub enum Spec {
     NameAt(String, String),
     /// An install from npm: `@scope/name[@<req>]`, `name@<req>` or `npm:name[@<req>]`.
     Npm(InstallSpec),
+    /// An install from git: a text with a git prefix (`github:`, `gitlab:`, `bitbucket:`, `git+https://`, `git+http://`
+    /// for a loopback host of `packages.gitHosts`).
+    Git(GitSpec),
 }
 
 /// The text of a request: the range as written, or the tag.
@@ -38,6 +41,7 @@ impl PartialEq for Spec {
             (Spec::Name(a), Spec::Name(b)) => a == b,
             (Spec::NameAt(a, version), Spec::NameAt(b, other_version)) => a == b && version == other_version,
             (Spec::Npm(a), Spec::Npm(b)) => a.name == b.name && request_text(&a.request) == request_text(&b.request),
+            (Spec::Git(a), Spec::Git(b)) => a.text() == b.text(),
             _ => false,
         }
     }
@@ -46,14 +50,17 @@ impl PartialEq for Spec {
 impl Eq for Spec {}
 
 impl Spec {
-    /// Reads one spec of the command line (ruling 7 of plan 4g), in this order: `npm:` is an npm install (`npm_spec` for
-    /// another kind); for an install, a text that starts with `@` is an npm install; a text that starts with `.` or `/`, or
-    /// that has a `/`, is a local directory; a text with an `@` after its first character is an npm install, and for the
-    /// other kinds a name with `<req>` (`NameAt`); else a bare name.
+    /// Reads one spec of the command line (ruling 7 of plan 4g, S3 of lane git), in this order: `npm:` is an npm install
+    /// (`npm_spec` for another kind); a git prefix (`github:`, `gitlab:`, `bitbucket:`, `git+https://`, `git+http://`) is a
+    /// git install, and the refused git forms (`git+ssh://`, `ssh://`, `git://`, `git@host:`, ...) are refused here; for an
+    /// install, a text that starts with `@` is an npm install; a text that starts with `.` or `/`, or that has a `/`, is a
+    /// local directory (so `owner/repo` is a path, D1); a text with an `@` after its first character is an npm install, and
+    /// for the other kinds a name with `<req>` (`NameAt`); else a bare name.
     ///
     /// # Errors
-    /// The text of a refusal that starts with its code: `npm_spec`, `npm_name`, `npm_range`, `npm_spec_unsupported`, or
-    /// `invalid_spec` for an empty text or a name that is not a package name.
+    /// The text of a refusal that starts with its code: `npm_spec`, `npm_name`, `npm_range`, `npm_spec_unsupported`, a
+    /// code of the git grammar (`git_spec`, `git_spec_unsupported`, `git_url_credentials`), or `invalid_spec` for an empty
+    /// text, a name that is not a package name, or a git spec of a kind other than install.
     pub fn parse(kind: OpKind, text: &str) -> Result<Spec, String> {
         let install = kind == OpKind::Install;
         let npm = |text: &str| match InstallSpec::parse(text) {
@@ -68,6 +75,17 @@ impl Spec {
                 ));
             }
             return npm(text);
+        }
+        // S3: a git prefix comes before the paths, so `github:acme/crm` is no directory (`./github:acme/crm` is one).
+        match GitSpec::parse_top(text) {
+            Ok(Some(_)) if !install => {
+                return Err(format!(
+                    "invalid_spec: {text:?} is a git spec, and only an install takes one; an upgrade names the installed package by its package name"
+                ));
+            }
+            Ok(Some(spec)) => return Ok(Spec::Git(spec)),
+            Ok(None) => {}
+            Err(error) => return Err(error.to_string()),
         }
         if text.starts_with('@') {
             if install {
@@ -192,11 +210,23 @@ pub struct OpRequest {
     /// An automatic upgrade and its way back: each asked npm package keeps its stored range, not the text of the request.
     /// No control-op argument and no CLI flag sets it.
     pub keep_range: bool,
-    /// The version that each named package must have when the operation takes the one-run mutex, else `set_changed`. No
-    /// control-op argument and no CLI flag sets it.
-    pub expect_from: BTreeMap<String, String>,
+    /// What each named package must be when the operation takes the one-run mutex, and what its plan must pick, else
+    /// `set_changed`. No control-op argument and no CLI flag sets it.
+    pub expect_from: BTreeMap<String, Expected>,
     /// Who asked.
     pub actor: Actor,
+}
+
+/// What an automatic upgrade expects of one package ([`OpRequest::expect_from`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expected {
+    /// The installed version.
+    pub version: String,
+    /// The installed commit of a package from git: a move to another commit of the version is a change too.
+    pub sha: Option<String>,
+    /// The commit that the dry run picked for a package from git: the plan of the run must pick it (a tag can move
+    /// between the two plans).
+    pub to_sha: Option<String>,
 }
 
 /// Reads each `--grant` of the command (ruling 11 of plan 4f), before any other step.
@@ -314,5 +344,41 @@ mod tests {
         }
         assert!(Spec::parse(OpKind::Install, "npm:").unwrap_err().starts_with("npm_spec:"));
         assert!(Spec::parse(OpKind::Install, "npm:crm@file:../x").unwrap_err().starts_with("npm_spec_unsupported:"));
+    }
+
+    fn git(text: &str) -> Spec {
+        let Ok(Some(spec)) = GitSpec::parse_top(text) else { panic!("{text} is a git form") };
+        Spec::Git(spec)
+    }
+
+    /// The git forms (S3, D1): a git prefix comes after `npm:` and before every other form; `owner/repo` stays a path, and
+    /// `./github:…` is a directory. Only an install takes a git spec.
+    #[test]
+    fn the_git_forms_of_a_spec() {
+        for text in [
+            "github:acme/crm",
+            "github:acme/crm#v1.0.0",
+            "gitlab:group/sub/repo",
+            "bitbucket:acme/crm",
+            "git+https://git.example/acme/crm.git#main",
+        ] {
+            assert_eq!(Spec::parse(OpKind::Install, text), Ok(git(text)), "{text}");
+        }
+        assert_ne!(git("github:acme/crm#v1"), git("github:acme/crm#v2"));
+        assert_eq!(Spec::parse(OpKind::Install, "acme/crm"), Ok(Spec::Local(PathBuf::from("acme/crm"))));
+        assert_eq!(Spec::parse(OpKind::Install, "./github:acme/crm"), Ok(Spec::Local(PathBuf::from("./github:acme/crm"))));
+        assert_eq!(Spec::parse(OpKind::Install, "npm:github"), Ok(npm("npm:github")));
+        assert_eq!(Spec::parse(OpKind::Install, "git@1.0.0"), Ok(npm("git@1.0.0")));
+        for text in ["git@host:acme/crm", "git+ssh://host/acme/crm", "ssh://host/acme/crm", "git://host/acme/crm"] {
+            let error = Spec::parse(OpKind::Install, text).unwrap_err();
+            assert!(error.starts_with("git_spec_unsupported:"), "{text}: {error}");
+        }
+        let credentials = Spec::parse(OpKind::Install, "git+https://user:secret@git.example/acme/crm").unwrap_err();
+        assert!(credentials.starts_with("git_url_credentials:") && !credentials.contains("secret"), "{credentials}");
+        for kind in [OpKind::Upgrade, OpKind::Downgrade, OpKind::Uninstall] {
+            let error = Spec::parse(kind, "github:acme/crm").unwrap_err();
+            assert!(error.starts_with("invalid_spec:"), "{error}");
+            assert!(error.contains("an upgrade names the installed package by its package name"), "{error}");
+        }
     }
 }

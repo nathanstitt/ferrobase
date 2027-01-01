@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 #[cfg(feature = "test-support")]
 use super::fault::{self, OpFault, TEST_GATE};
 use super::npm;
-use super::request::{Actor, OpKind, OpRefused, OpRequest, Spec, parse_grants};
+use super::request::{Actor, Expected, OpKind, OpRefused, OpRequest, Spec, parse_grants};
 use super::steps::{
     DirSettings, MemoryCheck, OPS_LIST_LIMIT, Planned, free_memory, hold_work, memory_check, plan_step, step_error, step_line, trim_after,
 };
@@ -521,7 +521,7 @@ pub(crate) struct SystemRequest {
     /// [`OpRequest::keep_range`].
     pub(crate) keep_range: bool,
     /// [`OpRequest::expect_from`].
-    pub(crate) expect_from: BTreeMap<String, String>,
+    pub(crate) expect_from: BTreeMap<String, Expected>,
 }
 
 fn supervised() -> AuthError {
@@ -544,16 +544,21 @@ fn specs_of(kind: OpKind, texts: &[String]) -> Result<Vec<Spec>, OpRefused> {
     texts.iter().map(|text| Spec::parse(kind, text).map_err(|text| OpRefused::of_text(&text, "invalid_spec"))).collect()
 }
 
-/// The refusal `set_changed` when a package of `expected` has no row, or another version than the one that it names.
-fn set_changed(expected: &BTreeMap<String, String>, rows: &[ferrobase_data::PackageRow]) -> Option<OpRefused> {
+/// The refusal `set_changed` when a package of `expected` has no row, another version than the one that it names, or
+/// (from git) another commit.
+fn set_changed(expected: &BTreeMap<String, Expected>, rows: &[ferrobase_data::PackageRow]) -> Option<OpRefused> {
+    let same = |row: &ferrobase_data::PackageRow, expected: &Expected| {
+        row.version == expected.version && expected.sha.as_ref().is_none_or(|sha| npm::git_of(row).is_some_and(|source| source.sha == *sha))
+    };
     let changed: Vec<&str> = expected
         .iter()
-        .filter(|(name, version)| !rows.iter().any(|row| row.name == **name && row.version == **version))
+        .filter(|(name, expected)| !rows.iter().any(|row| row.name == **name && same(row, expected)))
         .map(|(name, _)| name.as_str())
         .collect();
     if changed.is_empty() {
         return None;
     }
+    // A move to another commit of the version is a change of the installed version of a package from git.
     let message = format!("the installed version of {} changed since the plan of this operation", changed.join(", "));
     Some(OpRefused::new("set_changed", message))
 }

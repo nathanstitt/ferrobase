@@ -275,10 +275,12 @@ impl Fixture {
         }
     }
 
-    /// The paths below `store/sha512` (each entry) and `store/tmp`.
+    /// The paths of each entry below `store/sha512` (npm tarballs) and `store/ftree-sha512` (git trees), and below
+    /// `store/tmp`.
     pub fn store_entries(&self) -> Vec<PathBuf> {
         let store = self.data().join("packages/store");
         let mut found = entries_below(&store.join("sha512"), 3);
+        found.extend(entries_below(&store.join("ftree-sha512"), 3));
         found.extend(entries_below(&store.join("tmp"), 1));
         found
     }

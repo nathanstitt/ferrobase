@@ -83,6 +83,7 @@ impl Case {
             os: Vec::new(),
             cpu: Vec::new(),
             libc: Vec::new(),
+            git: None,
         }
     }
 
@@ -94,7 +95,7 @@ impl Case {
     }
 
     fn package_dir(&self, name: &str, version: &str) -> PathBuf {
-        self.modules().package_dir(&NpmName::parse(name).expect("name"), &NpmVersion::parse(version).expect("version"))
+        self.modules().package_dir(&NpmName::parse(name).expect("name"), &NpmVersion::parse(version).expect("version"), None)
     }
 
     fn entry(&self, name: &str, version: &str) -> PathBuf {

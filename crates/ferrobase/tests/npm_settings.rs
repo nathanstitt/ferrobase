@@ -13,10 +13,15 @@ use crate::common;
 use ferrobase::{
     AuthStart,
     npm_settings::{DEFAULT_MAX_UNPACKED_MB, DEFAULT_REGISTRY, NpmSecrets, NpmSettings},
+    npm_source::npm_secrets,
     serve_settings,
 };
 use ferrobase_config::{EnvValues, Layers, Registry};
-use ferrobase_packages::npm::NpmName;
+use ferrobase_data::package_lock::GitIdentity;
+use ferrobase_packages::npm::{
+    NpmName,
+    git::{ForgeKind, GitRepo, GitSettings, Trust},
+};
 use zeroize::Zeroizing;
 
 /// The layers of a start with `env` as its env and `toml` as `ferrobase.toml` (no file when it is empty).
@@ -43,6 +48,7 @@ fn secrets(default_token: Option<&str>, hosts: &[&str]) -> NpmSecrets {
     NpmSecrets {
         default_token: default_token.map(|token| Zeroizing::new(token.to_string())),
         host_tokens: hosts.iter().map(|item| Zeroizing::new((*item).to_string())).collect(),
+        git_tokens: Vec::new(),
     }
 }
 
@@ -175,6 +181,14 @@ fn scopes_and_host_tokens_resolve() {
     // `h:80` and `h:443` are one host for the secret store, so they are one host here.
     let text = message(resolve(&layers_of(scopes), secrets(None, &["h.test:80=t1", "H.test:443=t9"])));
     assert!(text.contains("invalid_config") && text.contains("h.test") && !text.contains("t9"), "{text}");
+    // Each item is checked and taken in turn: the first bad item gives the message.
+    let text = message(resolve(&layers_of(scopes), secrets(None, &["not a host=t1", "bare-token-value"])));
+    assert!(text.contains("\"not a host\" in packages.npmTokens is not a host") && !text.contains("bare-token"), "{text}");
+    // A host text that is not a host is named as it is, not by its place.
+    let text = message(resolve(&layers_of(scopes), secrets(None, &["not a host="])));
+    assert!(text.contains("packages.npmTokens: the item of \"not a host\" has no token"), "{text}");
+    let text = message(resolve(&layers_of(scopes), secrets(None, &["not a host=t1\nx"])));
+    assert!(text.contains("packages.npmTokens: the token of \"not a host\" holds a control character"), "{text}");
 
     // The file refuses a scope list that is not a list of items, and takes a list of items.
     let file = layers(&[], "[packages]\nnpmScopes = [\"@acme=https://npm.acme.test/\"]\n", serde_json::Value::Null);
@@ -193,8 +207,14 @@ fn a_token_never_shows_in_debug() {
 
 /// `ferrobase config secret <args>` on `data` with `stdin` as its input.
 fn secret(data: &Path, args: &[&str], stdin: &str) -> Output {
+    secret_with_env(data, args, stdin, &[])
+}
+
+/// [`secret`] with `env` in the environment of the command.
+fn secret_with_env(data: &Path, args: &[&str], stdin: &str, env: &[(&str, &str)]) -> Output {
     let mut command = common::ferrobase(&["config", "secret"]);
     command.args(args).args(["--public-url", "https://a.example", "--json", "--data", data.to_str().expect("path")]);
+    command.envs(env.iter().copied());
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn");
     child.stdin.take().expect("stdin").write_all(stdin.as_bytes()).expect("write");
     child.wait_with_output().expect("output")
@@ -222,7 +242,7 @@ fn a_repeated_secret_key_holds_items() {
 
     // The stored items are the tokens of their hosts.
     let layers = layers(&[("FERROBASE_PACKAGES_NPM_SCOPES", "@acme=https://npm.acme.test/")], "", serde_json::Value::Null);
-    let given = NpmSecrets { default_token: None, host_tokens: items.into_iter().map(Zeroizing::new).collect() };
+    let given = NpmSecrets { default_token: None, host_tokens: items.into_iter().map(Zeroizing::new).collect(), git_tokens: Vec::new() };
     let settings = resolve(&layers, given).expect("resolves");
     assert_eq!(
         settings.registry.token_for(&url("https://npm.acme.test/x")).map(|token| token.as_str().to_string()),
@@ -262,4 +282,111 @@ fn a_repeated_secret_key_holds_items() {
     assert!(!String::from_utf8_lossy(&bare.stdout).contains("bare-token-q10"));
     let plain = secret(data.path(), &["remove", "packages.npmToken", "a.test"], "");
     assert_eq!(plain.status.code(), Some(1));
+}
+
+/// The kind of `host` and the token that a trusted read of its refs sends.
+fn git_host(git: &GitSettings, host: &str) -> (ForgeKind, Option<String>) {
+    let identity = GitIdentity::new(host, "a/b", None, &"0".repeat(40)).expect("an identity");
+    let repo = GitRepo::of_identity(&identity, git).expect("a known host");
+    let token = repo.token_for_hop(git, &repo.refs_url(), Trust::Trusted).map(|token| token.to_string());
+    (repo.kind(), token)
+}
+
+#[test]
+fn git_settings_read_from_env_and_store() {
+    let data = ferrobase_testlog::private_tempdir();
+    let hosts = ("FERROBASE_PACKAGES_GIT_HOSTS", "127.0.0.1:1=gitea,git.example=gitlab");
+    let read = |env: &[(&str, &str)]| {
+        let layers = layers(env, "", serde_json::Value::Null);
+        let secrets = npm_secrets(data.path(), &layers, &layers.env).expect("secrets");
+        resolve(&layers, secrets).expect("resolves").git
+    };
+
+    let env = read(&[hosts, ("FERROBASE_PACKAGES_GIT_TOKENS", "127.0.0.1:1=t1")]);
+    assert_eq!(git_host(&env, "127.0.0.1:1"), (ForgeKind::Gitea, Some("t1".to_string())));
+    assert_eq!(git_host(&env, "git.example"), (ForgeKind::Gitlab, None));
+    assert_eq!(git_host(&env, "github.com"), (ForgeKind::Github, None));
+
+    for item in ["127.0.0.1:1=s1\n", "github.com=s2\n"] {
+        let set = secret_with_env(data.path(), &["set", "packages.gitTokens", "--value-stdin"], item, &[hosts]);
+        assert_eq!(set.status.code(), Some(0), "{}", String::from_utf8_lossy(&set.stdout));
+    }
+    let stored = read(&[hosts]);
+    assert_eq!(git_host(&stored, "127.0.0.1:1").1.as_deref(), Some("s1"));
+    assert_eq!(git_host(&stored, "github.com").1.as_deref(), Some("s2"));
+    assert_eq!(git_host(&stored, "git.example").1, None);
+    // The env hides the stored list.
+    let hidden = read(&[hosts, ("FERROBASE_PACKAGES_GIT_TOKENS", "git.example=t3")]);
+    assert_eq!(git_host(&hidden, "git.example").1.as_deref(), Some("t3"));
+    assert_eq!(git_host(&hidden, "github.com").1, None);
+
+    let removed = secret(data.path(), &["remove", "packages.gitTokens", "127.0.0.1:1"], "");
+    assert_eq!(removed.status.code(), Some(0));
+    let left = read(&[hosts]);
+    assert_eq!(git_host(&left, "127.0.0.1:1").1, None);
+    assert_eq!(git_host(&left, "github.com").1.as_deref(), Some("s2"));
+
+    // The file takes the hosts, which are no secret, and refuses the tokens.
+    let file = layers(&[], "[packages]\ngitHosts = [\"git.example=gitea\"]\n", serde_json::Value::Null);
+    let settings = resolve(&file, secrets(None, &[])).expect("a list in the file");
+    assert_eq!(git_host(&settings.git, "git.example").0, ForgeKind::Gitea);
+    let file = layers(&[], "[packages]\ngitTokens = \"t0k\"\n", serde_json::Value::Null);
+    let text = format!("{:#}", serve_settings::check(&file, &registry()).expect_err("a secret in the file"));
+    assert!(text.contains("packages.gitTokens") && text.contains("is a secret") && !text.contains("t0k"), "{text}");
+}
+
+#[test]
+fn bad_git_items_are_invalid_config() {
+    let refused = |hosts: &str, tokens: &[&str]| {
+        let layers = layers(&[("FERROBASE_PACKAGES_GIT_HOSTS", hosts)], "", serde_json::Value::Null);
+        let mut given = secrets(None, &[]);
+        given.git_tokens = tokens.iter().map(|item| Zeroizing::new((*item).to_string())).collect();
+        message(resolve(&layers, given))
+    };
+    // (hosts, a text of the message)
+    for (hosts, named) in [
+        ("github.com=gitea", "github.com"),
+        ("gitlab.com:443=gitlab", "gitlab.com"),
+        ("git.example=gitea,GIT.example:443=gitlab", "git.example"),
+        ("git.example=github", "git.example"),
+        ("git.example=sourcehut", "git.example"),
+        ("git.example", "item 1"),
+        ("a.test=gitea,bare-secret-value", "item 2"),
+        ("https://u:secret-value@git.example=gitea", "item 1"),
+    ] {
+        let text = refused(hosts, &[]);
+        assert!(text.contains("invalid_config") && text.contains("packages.gitHosts") && text.contains(named), "{hosts}: {text}");
+        assert!(!text.contains("secret-value"), "{hosts}: {text}");
+    }
+    // Each host of these items has an item of packages.gitHosts, so only the refusal under test can fire.
+    let cases: [(&[&str], &str); 8] = [
+        (&["git.example=secret-a", "GIT.example:443=secret-b"], "\"git.example\" is given twice"),
+        (&["git.example:443=secret-a", "git.example=secret-b"], "\"git.example\" is given twice"),
+        (&["bare-secret-value"], "item 1"),
+        (&["a.test=x", "secret-part-two"], "item 2"),
+        (&["git.example="], "git.example"),
+        (&["git.example=secret\nvalue"], "git.example"),
+        (&["https://u:secret-value@git.example=secret-c"], "item 1"),
+        (&["other.example=secret-d"], "the host other.example of packages.gitTokens is not built in and has no item of packages.gitHosts"),
+    ];
+    for (tokens, named) in cases {
+        let text = refused("git.example=gitea,a.test=gitea", tokens);
+        assert!(text.contains("invalid_config") && text.contains("packages.gitTokens") && text.contains(named), "{named}: {text}");
+        assert!(!text.contains("secret-"), "{text}");
+    }
+    // Twins: `h:80` is not `h` (the default port of `h` is 443), and a built-in host takes a token with no host item.
+    let hosts = "git.example=gitea,git.example:80=gitea";
+    let mut given = secrets(None, &[]);
+    given.git_tokens = ["git.example:80=t80", "git.example=t443", "github.com=thub"].map(|item| Zeroizing::new(item.to_string())).into();
+    let twins = resolve(&layers(&[("FERROBASE_PACKAGES_GIT_HOSTS", hosts)], "", serde_json::Value::Null), given).expect("twins");
+    assert_eq!(git_host(&twins.git, "git.example:80").1.as_deref(), Some("t80"));
+    assert_eq!(git_host(&twins.git, "git.example").1.as_deref(), Some("t443"));
+    assert_eq!(git_host(&twins.git, "github.com").1.as_deref(), Some("thub"));
+
+    let mut given = secrets(None, &[]);
+    given.git_tokens = vec![Zeroizing::new("github.com=token-value".to_string())];
+    assert!(format!("{given:?}").contains("git_tokens: 1"), "{given:?}");
+    assert!(!format!("{given:?}").contains("token-value"));
+    let settings = resolve(&layers(&[], "", serde_json::Value::Null), given).expect("resolves");
+    assert!(!format!("{settings:?}").contains("token-value"));
 }

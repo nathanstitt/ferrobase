@@ -4,13 +4,19 @@
 //! bundled name; to a refusal (or no peer edge) for a Ferrobase package; to the app for a pin; to a locked row that
 //! satisfies it (with its locked edges, not walked again); to a row already chosen in this resolve; else to the version
 //! that the packument picks. Peers are decided after the regular edges, one version of each name for the whole set.
+//!
+//! A git edge (lane git) goes nowhere else: never to a pin or a registry row, and no range or peer goes to a git row
+//! (R3). It goes to the locked commit of a locked edge with the same spec text (P4), else to the tree that the spec
+//! picks now; each commit is its own row (R2). Its fetch is trusted only below a trusted git row (R6).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::sync::Arc;
 
-use ferrobase_data::{LockRow, PackageName};
+use ferrobase_data::{GitIdentity, LockRow, PackageName};
 
+use super::git::{GitRepo, GitSpec, GitTree, Trust, git_trust};
+use super::row_key::{RowId, RowKey, edge_id, row_id, row_label};
 use super::{
     DepSpec, Edge, EdgeTarget, FetchError, NpmError, NpmName, NpmRange, NpmVersion, Packument, Platform, Request, VersionMeta, clip,
     edges_json, parse_edges,
@@ -41,6 +47,16 @@ pub trait Metadata {
     /// # Errors
     /// The fetch error.
     fn packument(&mut self, name: &NpmName) -> Result<Arc<Packument>, FetchError>;
+    /// The tree of a git dependency, fetched with `trust` (R6: `Untrusted` sends no token and reaches no private
+    /// origin). The resolver asks each spec and trust once per resolve. An implementation holds one `GitWork` for the
+    /// whole resolve, so that its repo and time budgets count over all the git fetches of the resolve. Default: no git
+    /// source.
+    ///
+    /// # Errors
+    /// The fetch error (the code and the text of the `NpmError` of the loader).
+    fn git_tree(&mut self, _spec: &GitSpec, _trust: Trust) -> Result<Arc<GitTree>, FetchError> {
+        Err(FetchError { code: "git_fetch_failed", message: "this resolve has no git source".into() })
+    }
 }
 
 /// A fixed map of packuments: a name that is not in it is `npm_not_found`.
@@ -57,8 +73,12 @@ pub struct DepsRoot {
     pub package: PackageName,
     /// The npm name.
     pub npm: NpmName,
-    /// The version that the operation chose.
+    /// The version that the operation chose; for a git root, the `meta` of its tree.
     pub meta: VersionMeta,
+    /// The tree of a package from git: its row has the key `RowKey::Git`, the tree value as its integrity and
+    /// `git+https://<identity>` as `resolved`, and its git dependencies are fetched `Trusted`. `None` for a package
+    /// from the registry.
+    pub git: Option<Arc<GitTree>>,
 }
 
 /// The input of `resolve_deps`.
@@ -74,6 +94,9 @@ pub struct DepsInput<'a> {
     pub kept: &'a [PackageName],
     /// The npm names of the Ferrobase packages of the set (installed, chosen, values of `peerSources`).
     pub package_npm_names: &'a BTreeSet<NpmName>,
+    /// The installed packages from git whose record says that they are trusted (R6): the roots of the lock whose git rows
+    /// a trusted fetch may load.
+    pub trusted: &'a BTreeSet<String>,
     /// The platform of the server.
     pub platform: &'a Platform,
 }
@@ -81,10 +104,16 @@ pub struct DepsInput<'a> {
 /// The lock rows of the new set (each root with `package` set, then each dependency), sorted, and the warnings.
 #[derive(Debug, Clone)]
 pub struct Resolved {
-    /// The rows, sorted by name and version.
+    /// The rows, sorted by [`RowId`]: name, then the version text, then the git identity.
     pub rows: Vec<LockRow>,
     /// The warnings (ruling 24), sorted.
     pub warnings: Vec<String>,
+    /// Each git row of the result that this resolve fetched (the git roots too; a reused locked git row is not
+    /// fetched): `(name, <host>/<repo>, sha, token)`, with `token` true when the fetch sent a token (R6). Sorted.
+    pub git_fetches: Vec<(String, String, String, bool)>,
+    /// The trusted git roots of the new set (R6): the kept packages that are recorded as trusted, and the roots whose
+    /// tree a trusted fetch gave. The apply fetches by this set, so it has one rule, here.
+    pub trusted_roots: BTreeSet<String>,
 }
 
 /// A refusal of the resolver: a public code and each failed edge.
@@ -106,12 +135,20 @@ impl DepsRefusal {
 ///
 /// # Errors
 /// `npm_spec_unsupported`, `npm_no_version`, `npm_peer_conflict`, `npm_platform`, `npm_dependency_is_package`,
-/// `npm_integrity_missing`, `npm_case_conflict`, `npm_too_large` (a budget), and a `FetchError` code of a required
-/// dependency.
+/// `npm_integrity_missing`, `npm_case_conflict`, `npm_too_large` (a budget; a git tree counts in the name budget),
+/// `git_spec`, `git_spec_unsupported` (also a git peer spec), `git_name_mismatch`, and a `FetchError` code of a
+/// required dependency (of a git tree too: `git_not_found`, `git_too_many`, `git_too_large`, ...).
 pub fn resolve_deps(input: &DepsInput<'_>, meta: &mut dyn Metadata) -> Result<Resolved, DepsRefusal> {
-    let mut retry = Retry::default();
-    // Each pass that ends in `Again` adds an optional edge to drop or a peer name to pick again, so the passes end; the
-    // pass budget bounds the work that a crafted registry can cause (ruling 29).
+    // The first pass starts from the trusted git rows of the kept trusted packages: each pass adds the whole locked
+    // closure of a kept package, so each of those rows is in the set that the pass finds, and a resolve with no git root
+    // (an npm-only command) needs no second pass for them.
+    let kept_trusted: BTreeSet<String> =
+        input.kept.iter().map(|package| package.as_str().to_owned()).filter(|name| input.trusted.contains(name)).collect();
+    let mut retry = Retry { trusted: git_trust(input.locked, &kept_trusted), ..Retry::default() };
+    // A pass ends in `Again` when it adds an optional edge to drop or a peer name to pick again (each only once, so those
+    // passes end), or when the trusted git rows of its graph are not the set that it used (`raise`, `trust_moved`; that
+    // set can grow and shrink, so only the budget bounds it). The pass budget bounds the work that a crafted registry or forge
+    // can cause (ruling 29); past it the resolve fails closed with `npm_too_large`.
     for _ in 0..MAX_PASSES {
         let mut resolver = Resolver::new(input, &mut *meta, retry);
         resolver.add_kept()?;
@@ -131,8 +168,13 @@ pub fn resolve_deps(input: &DepsInput<'_>, meta: &mut dyn Metadata) -> Result<Re
     Err(DepsRefusal::one("npm_too_large", format!("the resolve needs more than {MAX_PASSES} passes (the pass budget of one resolve)")))
 }
 
-/// A row key: the npm name and the version text.
-type Key = (String, String);
+/// A row key: the npm name and the [`RowKey`] (a git row and a registry row of one version are two keys).
+type Key = RowId;
+
+/// The key of the registry row `name@version`.
+fn registry_key(name: &str, version: &str) -> Key {
+    (name.to_owned(), RowKey::Registry(version.to_owned()))
+}
 
 /// What a pass carries to the next pass of one resolve.
 #[derive(Default)]
@@ -145,6 +187,14 @@ struct Retry {
     hints: BTreeMap<NpmName, Vec<Constraint>>,
     /// The packuments read (the name budget counts them over all passes).
     cache: BTreeMap<NpmName, Arc<Packument>>,
+    /// The git trees asked, by spec text and trust (true for `Trusted`), and the failures: each is fetched once over
+    /// all passes, and the name budget counts them with the packuments (C3).
+    trees: BTreeMap<(String, bool), Result<Arc<GitTree>, FetchError>>,
+    /// The git rows that the last pass found trusted (`git_trust` of its rows, RL11, and each row that a trusted edge
+    /// reached): in this pass an untrusted edge to one of them fetches it trusted, or may reuse its trusted locked row.
+    /// A pass whose rows give another set runs again with that set, so the trust of a row (and the fetches below it)
+    /// is a fixed point of the graph, not of the walk order.
+    trusted: BTreeSet<Key>,
 }
 
 /// The end of one pass.
@@ -194,13 +244,29 @@ struct LockedRow {
     peers: BTreeMap<String, Edge>,
 }
 
+/// The lock rows of a pass and its git fetches `(name, <host>/<repo>, sha, token)`.
+type LockRows = (Vec<LockRow>, Vec<(String, String, String, bool)>);
+
 /// An edge of a row of this resolve, and whether only an optional entry asked for it.
 type Edges = BTreeMap<String, (Edge, bool)>;
 
 /// A row of the result.
 enum Node {
-    /// A row that this resolve picked (and walks).
-    Fresh { meta: Box<VersionMeta>, integrity: String, package: Option<String>, dependencies: Edges, peers: Edges, walked: bool },
+    /// A row that this resolve picked (and walks). A git row has its identity, `resolved` `git+https://<identity>`, the
+    /// trust of its fetch (its git edges are fetched `Trusted` only when it is `Trusted`), and whether the fetch sent a
+    /// token; a registry row has no identity, the tarball URL, `Untrusted` and no token.
+    Fresh {
+        meta: Box<VersionMeta>,
+        integrity: String,
+        package: Option<String>,
+        dependencies: Edges,
+        peers: Edges,
+        walked: bool,
+        git: Option<GitIdentity>,
+        resolved: String,
+        trust: Trust,
+        token: bool,
+    },
     /// A row of the lock, unchanged but for `optional`.
     Locked(Key),
 }
@@ -241,6 +307,9 @@ struct Resolver<'a, 'm> {
     pins: BTreeMap<NpmName, NpmVersion>,
     lock: BTreeMap<Key, LockedRow>,
     lock_versions: BTreeMap<String, Vec<NpmVersion>>,
+    /// The git rows of the lock that a trusted fetch made (`git_trust`, RL11). Each one in the result that no trusted
+    /// path of this resolve reaches is fetched again untrusted at the end (`verify_locked`), whatever path added it.
+    lock_trusted: BTreeSet<Key>,
     retry: Retry,
     /// A peer name must be picked again: the pass ends with `Again`.
     again: bool,
@@ -260,9 +329,10 @@ impl<'a, 'm> Resolver<'a, 'm> {
         let pins = input.pins.iter().map(|pin| (pin.name.clone(), pin.version.clone())).collect();
         let lock = sound_lock(input.locked);
         let mut lock_versions: BTreeMap<String, Vec<NpmVersion>> = BTreeMap::new();
-        for ((name, _), locked) in &lock {
-            // A locked root of a Ferrobase package is never the row of a dependency edge.
-            if locked.row.package.is_none() {
+        for ((name, key), locked) in &lock {
+            // A locked root of a Ferrobase package is never the row of a dependency edge, and a git row never answers a
+            // range (R3, P4): only a git edge reaches it.
+            if locked.row.package.is_none() && matches!(key, RowKey::Registry(_)) {
                 insert_sorted(lock_versions.entry(name.clone()).or_default(), &locked.version);
             }
         }
@@ -272,6 +342,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
             pins,
             lock,
             lock_versions,
+            lock_trusted: git_trust(input.locked, input.trusted),
             retry,
             again: false,
             rows: BTreeMap::new(),
@@ -294,7 +365,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
             let Some(row) = found else {
                 return Err(DepsRefusal::one("npm_metadata", format!("the lock has no root row of the kept package {package}")));
             };
-            let key = (row.name.clone(), row.version.clone());
+            let key = row_id(row);
             if !self.lock.contains_key(&key) {
                 return Err(DepsRefusal::one(
                     "npm_metadata",
@@ -307,17 +378,26 @@ impl<'a, 'm> Resolver<'a, 'm> {
     }
 
     fn add_roots(&mut self) -> Result<(), DepsRefusal> {
-        let mut roots: Vec<&DepsRoot> = self.input.roots.iter().collect();
-        roots.sort_by(|left, right| (&left.npm, &left.meta.version).cmp(&(&right.npm, &right.meta.version)));
-        for root in roots {
-            let key = (root.npm.as_str().to_owned(), root.meta.version.as_str().to_owned());
+        let mut roots: Vec<(Key, &DepsRoot)> = self.input.roots.iter().map(|root| (root_key(root), root)).collect();
+        roots.sort_by(|left, right| left.0.cmp(&right.0));
+        for (key, root) in roots {
             if self.rows.contains_key(&key) {
                 continue;
             }
-            match self.checked(&root.npm, &root.meta) {
-                Ok(integrity) => self.add_fresh(&root.npm, root.meta.clone(), integrity, Some(root.package.as_str().to_owned()))?,
+            let git = root.git.as_deref();
+            // The git edges of a git root are fetched with the trust of its tree (R6): trusted for a spec of the operator,
+            // untrusted for the git `peerSources` of a registry package.
+            let checked = match git {
+                Some(tree) if tree.name != root.npm => Err(name_mismatch(root.npm.as_str(), tree)),
+                _ => self.checked(&root.npm, &root.meta, git),
+            };
+            match checked {
+                Ok(integrity) => {
+                    let package = Some(root.package.as_str().to_owned());
+                    self.add_fresh(&root.npm, root.meta.clone(), integrity, package, git.map(|tree| (tree, tree.trust)))?;
+                }
                 Err(fail) => {
-                    let detail = format!("{}@{}: {}", key.0, key.1, fail.reason);
+                    let detail = format!("{}: {}", meta_label(&key, &root.meta), fail.reason);
                     self.failures.push(Failure { code: fail.code, detail, from: key, group: None });
                 }
             }
@@ -326,8 +406,9 @@ impl<'a, 'm> Resolver<'a, 'm> {
         refuse(failures)
     }
 
-    /// The platform rule and the integrity of a version that is not yet a row.
-    fn checked(&self, name: &NpmName, meta: &VersionMeta) -> Result<String, Fail> {
+    /// The platform rule and the integrity of a version that is not yet a row: for a git row the tree value, never
+    /// `VersionMeta::integrity` (which refuses `ftree-sha512-`).
+    fn checked(&self, name: &NpmName, meta: &VersionMeta, git: Option<&GitTree>) -> Result<String, Fail> {
         if !self.input.platform.matches(meta) {
             let platform = self.input.platform;
             return Err(Fail::new(
@@ -345,7 +426,10 @@ impl<'a, 'm> Resolver<'a, 'm> {
                 ),
             ));
         }
-        Ok(meta.integrity(name)?.to_sri())
+        match git {
+            Some(tree) => Ok(tree.integrity.to_text()),
+            None => Ok(meta.integrity(name)?.to_sri()),
+        }
     }
 
     /// Walks breadth by breadth until no row waits. A failed edge does not stop the walk: only the whole graph says
@@ -390,7 +474,8 @@ impl<'a, 'm> Resolver<'a, 'm> {
         let (Ok(key), Ok(spec)) = (NpmName::parse(entry), DepSpec::parse(spec)) else {
             return None;
         };
-        let (target, request) = spec.target(&key);
+        // A git spec reads no packument.
+        let (target, request) = spec.target(&key)?;
         if self.input.package_npm_names.contains(target) {
             return None;
         }
@@ -399,7 +484,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
                 return None;
             }
             let locked = self.best_locked(target, range);
-            let reused = locked.is_some_and(|version| self.locked_fits_platform(&(target.as_str().to_owned(), version)));
+            let reused = locked.is_some_and(|version| self.locked_fits_platform(&registry_key(target.as_str(), &version)));
             if reused || self.best_chosen(target, range).is_some() {
                 return None;
             }
@@ -414,7 +499,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
             return Ok(());
         };
         let meta = meta.clone();
-        let label = format!("{}@{}", key.0, key.1);
+        let label = self.label(key);
         let regular = regular_entries(&meta);
         let peer_entries: Vec<(&String, &String)> = meta
             .peer_dependencies
@@ -426,7 +511,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
             if self.retry.excluded.contains(&(key.clone(), entry.to_owned())) {
                 continue;
             }
-            match self.resolve_edge(&label, entry, spec)? {
+            match self.resolve_edge(key, &label, entry, spec)? {
                 Ok(edge) => {
                     dependencies.insert(entry.to_owned(), (edge, optional));
                 }
@@ -457,7 +542,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
 
     /// A failed edge: a refusal detail, or the warning of a skipped optional entry.
     fn edge_failed(&mut self, from: &Key, entry: &str, spec: &str, optional: bool, fail: Fail) {
-        let text = format!("{}@{} → {}@{}: {}", from.0, from.1, clip(entry), clip(spec), fail.reason);
+        let text = format!("{} → {}@{}: {}", self.label(from), clip(entry), clip(spec), fail.reason);
         if optional {
             self.warnings.insert(format!("npm_optional_skipped: {text}"));
         } else {
@@ -466,7 +551,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
     }
 
     /// The edge of one regular entry; the outer error is a budget.
-    fn resolve_edge(&mut self, label: &str, entry: &str, spec_text: &str) -> Result<Result<Edge, Fail>, DepsRefusal> {
+    fn resolve_edge(&mut self, from: &Key, label: &str, entry: &str, spec_text: &str) -> Result<Result<Edge, Fail>, DepsRefusal> {
         let key = match NpmName::parse(entry) {
             Ok(key) => key,
             Err(error) => return Ok(Err(error.into())),
@@ -475,18 +560,17 @@ impl<'a, 'm> Resolver<'a, 'm> {
             Ok(spec) => spec,
             Err(error) => return Ok(Err(error.into())),
         };
-        let (target, request) = spec.target(&key);
+        // A git edge never checks a pin (R3).
+        let (target, request) = match (&spec, spec.target(&key)) {
+            (DepSpec::Git(git), _) => return self.git_edge(from, &key, spec_text, git),
+            (_, Some(target)) => target,
+            (_, None) => return Ok(Err(Fail::new("npm_metadata", "a registry spec has no target"))),
+        };
         let target = target.clone();
         let alias = matches!(spec, DepSpec::Alias { .. }).then(|| target.as_str().to_owned());
-        let edge = |to| Edge { range: spec_text.to_owned(), name: alias.clone(), to };
+        let edge = |to| Edge { range: spec_text.to_owned(), name: alias.clone(), to, git: None };
         if self.input.package_npm_names.contains(&target) {
-            return Ok(Err(Fail::new(
-                "npm_dependency_is_package",
-                format!(
-                    "{} is a Ferrobase package; name it in peerDependencies and in peerVersions, and import its exports by its npm name",
-                    target.as_str()
-                ),
-            )));
+            return Ok(Err(is_package(&target)));
         }
         let pin = self.pins.get(&target).cloned();
         if let Some(pin) = &pin {
@@ -517,11 +601,149 @@ impl<'a, 'm> Resolver<'a, 'm> {
         Ok(Ok(edge(EdgeTarget::Version(version))))
     }
 
+    /// The edge of the git entry `key` of the row `from`: the locked commit of a locked edge with the same spec text to
+    /// the same repo and directory (P4), else the tree that the spec picks now. Two commits of one repo are two rows. The
+    /// outer error is a budget.
+    fn git_edge(&mut self, from: &Key, key: &NpmName, spec_text: &str, spec: &GitSpec) -> Result<Result<Edge, Fail>, DepsRefusal> {
+        // Checked before the fetch, so that a refused edge reads no repo; the tree must have this name (below).
+        if self.input.package_npm_names.contains(key) {
+            return Ok(Err(is_package(key)));
+        }
+        let edge = |git: &GitIdentity, version: String| Edge {
+            range: spec_text.to_owned(),
+            name: None,
+            to: EdgeTarget::Version(version),
+            git: Some(git.clone()),
+        };
+        // R6: only a git row of the operator (a git root, or a git row below one) fetches with its token and its
+        // private origins; a git edge below a registry row does not.
+        let mut trust = if self.is_trusted(from) { Trust::Trusted } else { Trust::Untrusted };
+        if let Some((git, version)) = self.locked_git(from, key, spec_text, spec) {
+            let id = (key.as_str().to_owned(), RowKey::Git(git.clone()));
+            // An untrusted edge fetched the row first; with the raise, it reuses this locked row and its closure. A trusted
+            // locked row that an untrusted edge reuses is checked at the end (`verify_locked`).
+            let closure: Vec<Key> = self.lock_closure(id.clone()).into_iter().filter(|row| self.lock_trusted.contains(row)).collect();
+            self.raise(&id, trust, closure);
+            if !self.rows.contains_key(&id) {
+                self.add_locked(id)?;
+            }
+            return Ok(Ok(edge(&git, version)));
+        }
+        let (mut tree, id) = match self.named_tree(key, spec, trust)? {
+            Ok(found) => found,
+            Err(fail) => return Ok(Err(fail)),
+        };
+        // A row that a trusted edge reaches is trusted whatever edge adds it first (RL11): the last pass found it
+        // trusted, so it is fetched again as the operator's, and so is each git edge below it. A failed untrusted fetch
+        // stands (fail closed). A trusted fetch that gives another commit (a branch that moved between the two fetches)
+        // names a row that no trusted path reaches: the edge keeps the row of the untrusted fetch, with the tree of a
+        // trusted fetch of that row, or untrusted when there is none.
+        if trust == Trust::Untrusted && self.retry.trusted.contains(&id) {
+            match self.named_tree(key, spec, Trust::Trusted)? {
+                Ok((raised, raised_id)) if raised_id == id => (tree, trust) = (raised, Trust::Trusted),
+                Ok(_) => {
+                    if let Some(trusted) = self.trusted_tree_of(&id) {
+                        (tree, trust) = (trusted, Trust::Trusted);
+                    }
+                }
+                Err(fail) => return Ok(Err(fail)),
+            }
+        }
+        self.raise(&id, trust, Vec::new());
+        let version = match self.rows.get(&id) {
+            Some(Node::Fresh { meta, .. }) => meta.version.as_str().to_owned(),
+            Some(Node::Locked(_)) => {
+                self.lock.get(&id).map_or_else(|| tree.meta.version.as_str().to_owned(), |locked| locked.row.version.clone())
+            }
+            None => {
+                match self.checked(key, &tree.meta, Some(&tree)) {
+                    Ok(integrity) => self.add_fresh(key, tree.meta.clone(), integrity, None, Some((&tree, trust)))?,
+                    Err(fail) => return Ok(Err(fail)),
+                }
+                tree.meta.version.as_str().to_owned()
+            }
+        };
+        Ok(Ok(edge(&tree.identity, version)))
+    }
+
+    /// The locked row of a git entry `key` whose spec text is `spec_text` (P4): the target of the locked edge `key` of the
+    /// row `from`, else of another locked row, with that spec text, to a sound row of the repo and the directory of
+    /// `spec`, whose locked closure fits this platform. Any commit: a branch that moved keeps its locked commit. An
+    /// untrusted edge reuses a row that a trusted fetch made only when the last pass found its closure trusted;
+    /// else it fetches untrusted, as it would with no lock (fail closed).
+    fn locked_git(&self, from: &Key, key: &NpmName, spec_text: &str, spec: &GitSpec) -> Option<(GitIdentity, String)> {
+        let fits = |edge: &&Edge| {
+            edge.range == spec_text && edge.name.is_none() && edge.git.as_ref().is_some_and(|git| GitRepo::spec_names(spec, git))
+        };
+        let own = self.lock.get(from).and_then(|locked| locked.dependencies.get(key.as_str())).filter(fits);
+        let edge = own.or_else(|| self.lock.values().find_map(|locked| locked.dependencies.get(key.as_str()).filter(fits)))?;
+        let git = edge.git.clone()?;
+        let id = (key.as_str().to_owned(), RowKey::Git(git.clone()));
+        let locked = self.lock.get(&id).filter(|locked| locked.row.package.is_none())?;
+        let untrusted_reach = |row: &Key| self.lock_trusted.contains(row) && !self.retry.trusted.contains(row);
+        if !self.is_trusted(from) && self.lock_closure(id.clone()).iter().any(untrusted_reach) {
+            return None;
+        }
+        self.locked_fits_platform(&id).then(|| (git, locked.row.version.clone()))
+    }
+
+    /// A trusted edge that reaches a fresh git row fetched untrusted: the row (and `closure`, the trusted locked rows
+    /// below its locked row) is trusted in a new pass, and so are the git edges below it (RL11). `finish` checks the
+    /// same rule on the whole graph; this ends the pass early.
+    fn raise(&mut self, id: &Key, trust: Trust, closure: Vec<Key>) {
+        let untrusted = matches!(self.rows.get(id), Some(Node::Fresh { git: Some(_), trust: Trust::Untrusted, .. }));
+        if trust == Trust::Trusted && untrusted {
+            let before = self.retry.trusted.len();
+            self.retry.trusted.insert(id.clone());
+            self.retry.trusted.extend(closure);
+            self.again |= self.retry.trusted.len() > before;
+        }
+    }
+
+    /// True for a fresh git row whose fetch was trusted: its git edges are fetched trusted.
+    fn is_trusted(&self, key: &Key) -> bool {
+        matches!(self.rows.get(key), Some(Node::Fresh { git: Some(_), trust: Trust::Trusted, .. }))
+    }
+
+    /// The tree of the git entry `key` and the key of its row; `git_name_mismatch` when the tree names another
+    /// package. The outer error is the name budget.
+    fn named_tree(&mut self, key: &NpmName, spec: &GitSpec, trust: Trust) -> Result<Result<(Arc<GitTree>, Key), Fail>, DepsRefusal> {
+        let tree = match self.git_tree(spec, trust)? {
+            Ok(tree) => tree,
+            Err(fail) => return Ok(Err(fail)),
+        };
+        if tree.name != *key {
+            return Ok(Err(name_mismatch(key.as_str(), &tree)));
+        }
+        let id = (key.as_str().to_owned(), RowKey::Git(tree.identity.clone()));
+        Ok(Ok((tree, id)))
+    }
+
+    /// A tree of the row `id` that a trusted fetch of this resolve gave, for any spec.
+    fn trusted_tree_of(&self, id: &Key) -> Option<Arc<GitTree>> {
+        self.retry.trees.iter().find_map(|((_, trusted), tree)| {
+            let tree = tree.as_ref().ok().filter(|tree| *trusted && tree.name.as_str() == id.0)?;
+            (id.1 == RowKey::Git(tree.identity.clone())).then(|| Arc::clone(tree))
+        })
+    }
+
+    /// The tree of a git spec, asked once per spec and trust over all passes; the outer error is the name budget.
+    fn git_tree(&mut self, spec: &GitSpec, trust: Trust) -> Result<Result<Arc<GitTree>, Fail>, DepsRefusal> {
+        let ask = (spec.text().to_owned(), trust == Trust::Trusted);
+        if let Some(found) = self.retry.trees.get(&ask) {
+            return Ok(found.clone().map_err(Fail::from));
+        }
+        self.check_name_budget()?;
+        let found = self.meta.git_tree(spec, trust);
+        self.retry.trees.insert(ask, found.clone());
+        Ok(found.map_err(Fail::from))
+    }
+
     /// The version of `target` that a regular request reaches: a locked row, a chosen row, else the pick (a new row).
     fn version_for(&mut self, target: &NpmName, request: &Request) -> Result<Result<String, Fail>, DepsRefusal> {
         if let Request::Range(range) = request {
             if let Some(version) = self.best_locked(target, range) {
-                let key = (target.as_str().to_owned(), version.clone());
+                let key = registry_key(target.as_str(), &version);
                 if self.rows.contains_key(&key) {
                     return Ok(Ok(version));
                 }
@@ -546,9 +768,9 @@ impl<'a, 'm> Resolver<'a, 'm> {
             return Ok(Err(Fail::new("npm_no_version", format!("no version of {} fits {}", target.as_str(), request_text(request)))));
         };
         let version = meta.version.as_str().to_owned();
-        if !self.rows.contains_key(&(target.as_str().to_owned(), version.clone())) {
-            match self.checked(target, meta) {
-                Ok(integrity) => self.add_fresh(target, meta.clone(), integrity, None)?,
+        if !self.rows.contains_key(&registry_key(target.as_str(), &version)) {
+            match self.checked(target, meta, None) {
+                Ok(integrity) => self.add_fresh(target, meta.clone(), integrity, None, None)?,
                 Err(fail) => return Ok(Err(fail)),
             }
         }
@@ -564,10 +786,10 @@ impl<'a, 'm> Resolver<'a, 'm> {
         let Some(meta) = packument.versions.get(version) else {
             return Ok(None);
         };
-        let Ok(integrity) = self.checked(target, meta) else {
+        let Ok(integrity) = self.checked(target, meta, None) else {
             return Ok(None);
         };
-        self.add_fresh(target, meta.clone(), integrity, None)?;
+        self.add_fresh(target, meta.clone(), integrity, None, None)?;
         Ok(Some(version.to_owned()))
     }
 
@@ -582,11 +804,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
             if !seen.insert(key.clone()) {
                 continue;
             }
-            for (entry, edge) in locked.dependencies.iter().chain(&locked.peers) {
-                if let EdgeTarget::Version(version) = &edge.to {
-                    stack.push((edge.target(entry).to_owned(), version.clone()));
-                }
-            }
+            stack.extend(locked.dependencies.iter().chain(&locked.peers).filter_map(|(entry, edge)| edge_id(entry, edge)));
         }
         seen.into_iter().collect()
     }
@@ -617,7 +835,12 @@ impl<'a, 'm> Resolver<'a, 'm> {
             Ok(spec) => spec,
             Err(error) => return Ok(Err(error.into())),
         };
-        let (target, request) = spec.target(&key);
+        // A peer is one version of its name for the whole set: a git row never is one (R3, RL8).
+        let (target, request) = match (&spec, spec.target(&key)) {
+            (DepSpec::Git(_), _) => return Ok(Err(Fail::new("git_spec_unsupported", "a peer takes a registry range"))),
+            (_, Some(target)) => target,
+            (_, None) => return Ok(Err(Fail::new("npm_metadata", "a registry spec has no target"))),
+        };
         let target = target.clone();
         if self.input.package_npm_names.contains(&target) {
             return Ok(Ok(None));
@@ -640,7 +863,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
                     pin.as_str()
                 ));
             }
-            return Ok(Ok(Some(Edge { range: spec_text.to_owned(), name: alias, to: EdgeTarget::App })));
+            return Ok(Ok(Some(Edge { range: spec_text.to_owned(), name: alias, to: EdgeTarget::App, git: None })));
         }
         self.requests.push(PeerRequest {
             from: from.clone(),
@@ -792,8 +1015,8 @@ impl<'a, 'm> Resolver<'a, 'm> {
             return Ok(Err(Fail::new("npm_peer_conflict", String::new())));
         };
         let version = meta.version.as_str().to_owned();
-        match self.checked(name, meta) {
-            Ok(integrity) => self.add_fresh(name, meta.clone(), integrity, None)?,
+        match self.checked(name, meta, None) {
+            Ok(integrity) => self.add_fresh(name, meta.clone(), integrity, None, None)?,
             Err(fail) => return Ok(Err(fail)),
         }
         Ok(Ok(version))
@@ -804,7 +1027,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
         for index in members {
             let reason = format!("no one version of {} satisfies every peer range of the set", name.as_str());
             let request = &self.requests[*index];
-            let text = format!("{}@{} → {}@{}: {reason}", request.from.0, request.from.1, clip(&request.key), clip(&request.spec));
+            let text = format!("{} → {}@{}: {reason}", self.label(&request.from), clip(&request.key), clip(&request.spec));
             let from = request.from.clone();
             self.failures.push(Failure { code: "npm_peer_conflict", detail: text, from, group: Some(name.clone()) });
         }
@@ -819,10 +1042,9 @@ impl<'a, 'm> Resolver<'a, 'm> {
             if request.optional {
                 continue;
             }
+            let from = self.label(&request.from);
             self.warnings.insert(format!(
-                "npm_peer_unmet: {}@{} → {}@{}: the set has {} {}, outside the range; this peer gets its own copy {version}",
-                request.from.0,
-                request.from.1,
+                "npm_peer_unmet: {from} → {}@{}: the set has {} {}, outside the range; this peer gets its own copy {version}",
                 clip(&request.key),
                 clip(&request.spec),
                 name.as_str(),
@@ -835,6 +1057,21 @@ impl<'a, 'm> Resolver<'a, 'm> {
         let request = &self.requests[index];
         let (from, key, spec, optional) = (request.from.clone(), request.key.clone(), request.spec.clone(), request.optional);
         self.edge_failed(&from, &key, &spec, optional, fail);
+    }
+
+    /// The text of a row in a message: `<name>@<version>`, with ` from <identity>` for a git row.
+    fn label(&self, key: &Key) -> String {
+        let version = match (&key.1, self.rows.get(key), self.lock.get(key)) {
+            (RowKey::Registry(version), _, _) => version.clone(),
+            (RowKey::Git(_), Some(Node::Fresh { meta, .. }), _) => meta.version.as_str().to_owned(),
+            (RowKey::Git(_), _, Some(locked)) => locked.row.version.clone(),
+            (RowKey::Git(_), _, None) => return key_text(key),
+        };
+        let git = match &key.1 {
+            RowKey::Git(git) => Some(git),
+            RowKey::Registry(_) => None,
+        };
+        row_label(&key.0, &version, git)
     }
 
     /// The highest locked version of `name` in `range`.
@@ -854,12 +1091,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
         if let Some(packument) = self.retry.cache.get(name) {
             return Ok(Ok(Arc::clone(packument)));
         }
-        if self.retry.cache.len() >= MAX_NAMES {
-            return Err(DepsRefusal::one(
-                "npm_too_large",
-                format!("the resolve reads more than {MAX_NAMES} npm names (the name budget of one resolve)"),
-            ));
-        }
+        self.check_name_budget()?;
         match self.meta.packument(name) {
             Ok(packument) => {
                 self.retry.cache.insert(name.clone(), Arc::clone(&packument));
@@ -867,6 +1099,17 @@ impl<'a, 'm> Resolver<'a, 'm> {
             }
             Err(error) => Ok(Err(error.into())),
         }
+    }
+
+    /// The name budget: the packuments and the git trees that this resolve reads (C3).
+    fn check_name_budget(&self) -> Result<(), DepsRefusal> {
+        if self.retry.cache.len() + self.retry.trees.len() >= MAX_NAMES {
+            return Err(DepsRefusal::one(
+                "npm_too_large",
+                format!("the resolve reads more than {MAX_NAMES} npm names (the name budget of one resolve)"),
+            ));
+        }
+        Ok(())
     }
 
     fn check_row_budget(&self) -> Result<(), DepsRefusal> {
@@ -879,20 +1122,60 @@ impl<'a, 'm> Resolver<'a, 'm> {
         Ok(())
     }
 
-    /// A new row that the walk enters.
-    fn add_fresh(&mut self, name: &NpmName, meta: VersionMeta, integrity: String, package: Option<String>) -> Result<(), DepsRefusal> {
+    /// A new row that the walk enters: a registry row, or the row of the git tree `git` fetched with its trust.
+    fn add_fresh(
+        &mut self,
+        name: &NpmName,
+        meta: VersionMeta,
+        integrity: String,
+        package: Option<String>,
+        git: Option<(&GitTree, Trust)>,
+    ) -> Result<(), DepsRefusal> {
         self.check_row_budget()?;
-        let label = format!("{}@{}", name.as_str(), meta.version.as_str());
+        let key = match git {
+            Some((tree, _)) => (name.as_str().to_owned(), RowKey::Git(tree.identity.clone())),
+            None => registry_key(name.as_str(), meta.version.as_str()),
+        };
+        let label = meta_label(&key, &meta);
         if meta.deprecated {
             self.warnings.insert(format!("npm_deprecated: {label}: the registry marks this version deprecated"));
         }
         if meta.has_install_script {
             self.warnings.insert(format!("npm_install_script_skipped: {label}: its install script does not run"));
         }
-        let key = (name.as_str().to_owned(), meta.version.as_str().to_owned());
-        insert_sorted(self.chosen.entry(key.0.clone()).or_default(), &meta.version);
+        let (git, resolved, trust, token) = match git {
+            Some((tree, trust)) => {
+                // `<code>: <text>` of the tree, with the row that it is about.
+                for warning in &tree.warnings {
+                    // Each warning of the loader is `<code>: <text>`; one of another form keeps its own text, with no
+                    // code made up for it.
+                    let warning = match warning.split_once(": ") {
+                        Some((code, text)) => format!("{code}: {label}: {text}"),
+                        None => warning.clone(),
+                    };
+                    self.warnings.insert(warning);
+                }
+                (Some(tree.identity.clone()), format!("git+https://{}", tree.identity.text()), trust, tree.token)
+            }
+            None => {
+                // A git row never answers a range or a peer (R3): only a registry row is a chosen version of its name.
+                insert_sorted(self.chosen.entry(key.0.clone()).or_default(), &meta.version);
+                (None, meta.tarball.clone(), Trust::Untrusted, false)
+            }
+        };
         self.frontier.push(key.clone());
-        let node = Node::Fresh { meta: Box::new(meta), integrity, package, dependencies: Edges::new(), peers: Edges::new(), walked: false };
+        let node = Node::Fresh {
+            meta: Box::new(meta),
+            integrity,
+            package,
+            dependencies: Edges::new(),
+            peers: Edges::new(),
+            walked: false,
+            git,
+            resolved,
+            trust,
+            token,
+        };
         self.rows.insert(key, node);
         Ok(())
     }
@@ -905,20 +1188,20 @@ impl<'a, 'm> Resolver<'a, 'm> {
                 continue;
             }
             let Some(locked) = self.lock.get(&key) else {
-                return Err(DepsRefusal::one("npm_metadata", format!("the lock has no row {}@{}", clip(&key.0), clip(&key.1))));
+                return Err(DepsRefusal::one("npm_metadata", format!("the lock has no row {}", clip(&key_text(&key)))));
             };
-            for (edge_key, edge) in locked.dependencies.iter().chain(&locked.peers) {
-                if let EdgeTarget::Version(version) = &edge.to {
-                    stack.push((edge.target(edge_key).to_owned(), version.clone()));
-                }
-            }
+            stack.extend(locked.dependencies.iter().chain(&locked.peers).filter_map(|(edge_key, edge)| edge_id(edge_key, edge)));
             for (edge_key, edge) in &locked.peers {
-                if let EdgeTarget::Version(version) = &edge.to {
+                // A git row is never a peer decision (RL8): only a registry peer version binds it.
+                if let (EdgeTarget::Version(version), None) = (&edge.to, &edge.git) {
                     self.forced.entry(edge.target(edge_key).to_owned()).or_default().insert(version.clone());
                 }
             }
             self.check_row_budget()?;
-            insert_sorted(self.chosen.entry(key.0.clone()).or_default(), &locked.version);
+            // A git row never answers a range or a peer (R3, P4): it is no chosen version of its name.
+            if matches!(key.1, RowKey::Registry(_)) {
+                insert_sorted(self.chosen.entry(key.0.clone()).or_default(), &locked.version);
+            }
             self.rows.insert(key.clone(), Node::Locked(key));
         }
         Ok(())
@@ -936,45 +1219,156 @@ impl<'a, 'm> Resolver<'a, 'm> {
                 continue;
             };
             let alias = request.alias.then(|| request.target.as_str().to_owned());
-            let edge = Edge { range: request.spec, name: alias, to: EdgeTarget::Version(version.clone()) };
+            let edge = Edge { range: request.spec, name: alias, to: EdgeTarget::Version(version.clone()), git: None };
             if let Some(Node::Fresh { peers, .. }) = self.rows.get_mut(&request.from) {
                 peers.insert(request.key, (edge, request.optional));
             }
         }
+        // Before the failures: a failure below a row that is fetched untrusted in error can go when the row is raised.
+        let (rows, _) = self.lock_rows(&BTreeSet::new())?;
+        // The trusted roots of the result: the kept packages that are recorded as trusted, and the roots of this resolve
+        // whose tree a trusted fetch gave.
+        let kept = self.input.kept.iter().map(|package| package.as_str().to_owned()).filter(|name| self.input.trusted.contains(name));
+        let fresh = self.input.roots.iter().filter(|root| root.git.as_ref().is_some_and(|tree| tree.trust == Trust::Trusted));
+        let trusted_roots: BTreeSet<String> = kept.chain(fresh.map(|root| root.package.as_str().to_owned())).collect();
+        let found = git_trust(&rows, &trusted_roots);
+        if self.trust_moved(&found)? {
+            return Ok(Pass::Again(self.retry));
+        }
         if !self.failures.is_empty() {
             return self.drop_or_refuse();
         }
+        let verified = self.verify_locked(&found)?;
         let required = self.required();
+        let (rows, mut git_fetches) = self.lock_rows(&required)?;
+        git_fetches.extend(verified);
+        check_case(&rows)?;
+        let mut warnings = self.warnings;
+        warnings.extend(self.retry.dropped);
+        git_fetches.sort();
+        Ok(Pass::Done(Resolved { rows, warnings: warnings.into_iter().collect(), git_fetches, trusted_roots }))
+    }
+
+    /// True when the trusted set of this pass (`found`, the `git_trust` of its rows, RL11) is not the set that the pass
+    /// used, in either direction: the next pass takes `found`. A row leaves the set when the trusted path to it went (an
+    /// optional edge that a failure dropped), so the set does not only grow. With no change of the set, a fresh git row
+    /// that was fetched untrusted and that `found` holds stays as it is (its rows stay untrusted, which fails closed).
+    ///
+    /// # Errors
+    /// `git_auth`: with no change of the set, a fresh git row below the roots that was fetched trusted and that no
+    /// trusted path reaches (R6: its git edges were fetched with the token).
+    fn trust_moved(&mut self, found: &BTreeSet<Key>) -> Result<bool, DepsRefusal> {
+        if *found != self.retry.trusted {
+            self.retry.trusted = found.clone();
+            return Ok(true);
+        }
+        // No resolve reaches this refusal today, so no test does: every root is a row before the walk, and a fresh git
+        // row below the roots is fetched trusted only by an edge of a trusted fresh row (an edge of that row in `rows`,
+        // which `git_trust` follows) or by the raise of an id of `retry.trusted`, which here is `found`. It stays as a
+        // hard error, not a debug assertion: if a change breaks that rule, a row fetched with a token and reached by no
+        // trusted package must refuse the resolve in a release build too (R6).
+        let stale = self.rows.iter().find(|(id, node)| {
+            matches!(node, Node::Fresh { git: Some(_), trust: Trust::Trusted, package: None, .. }) && !found.contains(*id)
+        });
+        match stale {
+            Some(((name, _), _)) => Err(DepsRefusal::one(
+                "git_auth",
+                format!("{}: a git row was fetched with a token, and no trusted package reaches it", clip(name)),
+            )),
+            None => Ok(false),
+        }
+    }
+
+    /// Each locked git row of the result that a trusted fetch made (`lock_trusted`) and that no trusted path of this
+    /// resolve reaches (`found`), whatever path added it (a kept package, a reused registry row, a git edge): its
+    /// commit is fetched again untrusted, with no token, and must give the files of the lock (R6, RL11). A tree that an
+    /// untrusted fetch of this resolve gave for the same commit counts. Gives the git fetch of each.
+    ///
+    /// # Errors
+    /// `git_auth` when the untrusted fetch fails (the text names only the repo), `git_integrity_mismatch` when it gives
+    /// other files; the name budget.
+    fn verify_locked(&mut self, found: &BTreeSet<Key>) -> Result<Vec<(String, String, String, bool)>, DepsRefusal> {
+        let untrusted: Vec<(Key, GitIdentity, String)> = self
+            .rows
+            .iter()
+            .filter(|(id, node)| matches!(node, Node::Locked(_)) && self.lock_trusted.contains(*id) && !found.contains(*id))
+            .filter_map(|(id, _)| match (&id.1, self.lock.get(id)) {
+                (RowKey::Git(git), Some(locked)) => Some((id.clone(), git.clone(), locked.row.integrity.clone())),
+                _ => None,
+            })
+            .collect();
+        let mut fetches = Vec::new();
+        for (id, git, expected) in untrusted {
+            let label = format!("{}/{}", git.host(), git.repo());
+            let same = |tree: &GitTree| tree.identity == git && tree.name.as_str() == id.0 && tree.integrity.to_text() == expected;
+            let seen = self.retry.trees.iter().any(|((_, trusted), tree)| !trusted && tree.as_ref().is_ok_and(|tree| same(tree)));
+            if !seen {
+                let refused = |reason: String| {
+                    DepsRefusal::one(
+                        "git_auth",
+                        format!(
+                            "{}: the lock holds a commit of {label} that was fetched with a token, no trusted package reaches it now, \
+                             and a fetch with no token {reason}",
+                            clip(&id.0)
+                        ),
+                    )
+                };
+                let spec = GitSpec::parse_dep(&format!("git+https://{}", git.text()))
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| refused("cannot be made".to_owned()))?;
+                match self.git_tree(&spec, Trust::Untrusted)? {
+                    Ok(tree) if same(&tree) => {}
+                    Ok(_) => {
+                        return Err(DepsRefusal::one(
+                            "git_integrity_mismatch",
+                            format!("{}: a fetch with no token of the locked commit of {label} gives other files", clip(&id.0)),
+                        ));
+                    }
+                    Err(fail) => return Err(refused(format!("failed ({})", fail.code))),
+                }
+            }
+            fetches.push((id.0.clone(), label, git.sha().to_owned(), false));
+        }
+        Ok(fetches)
+    }
+
+    /// The lock rows of this pass, with `optional` for each row that `required` does not hold, and each git fetch.
+    fn lock_rows(&self, required: &BTreeSet<Key>) -> Result<LockRows, DepsRefusal> {
         let mut rows = Vec::new();
+        let mut git_fetches = Vec::new();
         for (key, node) in &self.rows {
             let optional = !required.contains(key);
             let row = match node {
-                Node::Fresh { meta, integrity, package, dependencies, peers, .. } => LockRow {
-                    name: key.0.clone(),
-                    version: key.1.clone(),
-                    integrity: integrity.clone(),
-                    resolved: meta.tarball.clone(),
-                    package: package.clone(),
-                    dependencies: edges_json(&plain(dependencies)),
-                    peers: edges_json(&plain(peers)),
-                    optional,
-                    os: meta.os.clone(),
-                    cpu: meta.cpu.clone(),
-                    libc: meta.libc.clone(),
-                },
+                Node::Fresh { meta, integrity, package, dependencies, peers, git, resolved, token, .. } => {
+                    if let Some(git) = git {
+                        git_fetches.push((key.0.clone(), format!("{}/{}", git.host(), git.repo()), git.sha().to_owned(), *token));
+                    }
+                    LockRow {
+                        name: key.0.clone(),
+                        version: meta.version.as_str().to_owned(),
+                        integrity: integrity.clone(),
+                        resolved: resolved.clone(),
+                        package: package.clone(),
+                        dependencies: edges_json(&plain(dependencies)),
+                        peers: edges_json(&plain(peers)),
+                        optional,
+                        os: meta.os.clone(),
+                        cpu: meta.cpu.clone(),
+                        libc: meta.libc.clone(),
+                        git: git.clone(),
+                    }
+                }
                 Node::Locked(locked) => {
                     let Some(locked) = self.lock.get(locked) else {
-                        return Err(DepsRefusal::one("npm_metadata", format!("the lock has no row {}@{}", clip(&key.0), clip(&key.1))));
+                        return Err(DepsRefusal::one("npm_metadata", format!("the lock has no row {}", clip(&key_text(key)))));
                     };
                     LockRow { optional, ..locked.row.clone() }
                 }
             };
             rows.push(row);
         }
-        check_case(&rows)?;
-        let mut warnings = self.warnings;
-        warnings.extend(self.retry.dropped);
-        Ok(Pass::Done(Resolved { rows, warnings: warnings.into_iter().collect() }))
+        Ok((rows, git_fetches))
     }
 
     /// npm's rule for a failure: a failed edge that a root reaches through required edges alone refuses the resolve;
@@ -1019,7 +1413,7 @@ impl<'a, 'm> Resolver<'a, 'm> {
             for (parent, entry) in new_drops {
                 let spec = self.edge_spec(&parent, &entry);
                 let warning =
-                    format!("npm_optional_skipped: {}@{} → {}@{}: {}", parent.0, parent.1, clip(&entry), clip(&spec), failure.detail);
+                    format!("npm_optional_skipped: {} → {}@{}: {}", self.label(&parent), clip(&entry), clip(&spec), failure.detail);
                 drops.entry((parent, entry)).or_insert(warning);
             }
             if let Some(group) = failure.group {
@@ -1061,17 +1455,16 @@ impl<'a, 'm> Resolver<'a, 'm> {
         match self.rows.get(key) {
             Some(Node::Fresh { dependencies, peers, .. }) => {
                 for (entry, (edge, optional)) in dependencies.iter().chain(peers) {
-                    if let EdgeTarget::Version(version) = &edge.to {
+                    if let Some(child) = edge_id(entry, edge) {
                         let kind = if *optional { EdgeKind::Optional } else { EdgeKind::Required };
-                        edges.push((entry.clone(), (edge.target(entry).to_owned(), version.clone()), kind));
+                        edges.push((entry.clone(), child, kind));
                     }
                 }
             }
             Some(Node::Locked(locked)) => {
                 if let Some(locked) = self.lock.get(locked) {
                     for (entry, edge) in locked.dependencies.iter().chain(&locked.peers) {
-                        if let EdgeTarget::Version(version) = &edge.to {
-                            let child = (edge.target(entry).to_owned(), version.clone());
+                        if let Some(child) = edge_id(entry, edge) {
                             let optional = self.lock.get(&child).is_some_and(|child| child.row.optional);
                             edges.push((entry.clone(), child, if optional { EdgeKind::Locked } else { EdgeKind::Required }));
                         }
@@ -1146,6 +1539,55 @@ fn regular_entries(meta: &VersionMeta) -> BTreeMap<&str, (&str, bool)> {
     entries
 }
 
+/// The key of the row of a root: `RowKey::Git` for a root from git.
+fn root_key(root: &DepsRoot) -> Key {
+    match &root.git {
+        Some(tree) => (root.npm.as_str().to_owned(), RowKey::Git(tree.identity.clone())),
+        None => registry_key(root.npm.as_str(), root.meta.version.as_str()),
+    }
+}
+
+/// The text of the row `key` of the version `meta`.
+fn meta_label(key: &Key, meta: &VersionMeta) -> String {
+    let git = match &key.1 {
+        RowKey::Git(git) => Some(git),
+        RowKey::Registry(_) => None,
+    };
+    row_label(&key.0, meta.version.as_str(), git)
+}
+
+/// `npm_dependency_is_package`: a regular edge to a Ferrobase package.
+fn is_package(target: &NpmName) -> Fail {
+    Fail::new(
+        "npm_dependency_is_package",
+        format!(
+            "{} is a Ferrobase package; name it in peerDependencies and in peerVersions, and import its exports by its npm name",
+            target.as_str()
+        ),
+    )
+}
+
+/// `git_name_mismatch`: the `package.json` of the tree names another package than the key that asked for it (M2).
+fn name_mismatch(key: &str, tree: &GitTree) -> Fail {
+    Fail::new(
+        "git_name_mismatch",
+        format!(
+            "the package.json of {} names {}, not {}; the key of a git dependency is the name of its package",
+            tree.identity.text(),
+            tree.name.as_str(),
+            clip(key)
+        ),
+    )
+}
+
+/// The text of a key with no row: `<name>@<version>`, or `<name> from <identity>` for a git key.
+fn key_text(key: &Key) -> String {
+    match &key.1 {
+        RowKey::Registry(version) => format!("{}@{version}", key.0),
+        RowKey::Git(git) => format!("{} from {}", key.0, git.text()),
+    }
+}
+
 /// Adds `version` to an ascending list that holds each version once.
 fn insert_sorted(versions: &mut Vec<NpmVersion>, version: &NpmVersion) {
     if let Err(at) = versions.binary_search(version) {
@@ -1164,11 +1606,21 @@ fn request_text(request: &Request) -> String {
     }
 }
 
-/// The rows of the lock that can be reused: each one whose name, version and edges read, and whose every edge reaches a
-/// row that is itself sound (the greatest such set; a cycle of sound rows is sound).
+/// The rows of the lock that can be reused: each one whose name, version and edges read, whose key no other row has, and
+/// whose every edge reaches a row of the version that it names that is itself sound (the greatest such set; a cycle of
+/// sound rows is sound).
 fn sound_lock(rows: &[LockRow]) -> BTreeMap<Key, LockedRow> {
+    let mut count: BTreeMap<Key, usize> = BTreeMap::new();
+    for row in rows {
+        *count.entry(row_id(row)).or_default() += 1;
+    }
     let mut lock = BTreeMap::new();
     for row in rows {
+        let id = row_id(row);
+        // Two rows of one key (one name and one git identity at two versions, a hand edit): neither is sound.
+        if count.get(&id).is_some_and(|rows| *rows > 1) {
+            continue;
+        }
         let read = NpmName::parse(&row.name).ok().and_then(|_| {
             let version = NpmVersion::parse(&row.version).ok()?;
             let dependencies = parse_edges(&row.dependencies).ok()?;
@@ -1176,18 +1628,18 @@ fn sound_lock(rows: &[LockRow]) -> BTreeMap<Key, LockedRow> {
             Some(LockedRow { row: row.clone(), version, dependencies, peers })
         });
         if let Some(locked) = read {
-            lock.insert((row.name.clone(), row.version.clone()), locked);
+            lock.insert(id, locked);
         }
     }
     loop {
+        // An edge is whole when its key names a row of the version that the edge names (a git key holds no version).
+        let whole = |key: &String, edge: &Edge| match (edge_id(key, edge), &edge.to) {
+            (Some(target), EdgeTarget::Version(to)) => lock.get(&target).is_some_and(|locked: &LockedRow| locked.row.version == *to),
+            _ => true,
+        };
         let broken: Vec<Key> = lock
             .iter()
-            .filter(|(_, locked)| {
-                locked.dependencies.iter().chain(&locked.peers).any(|(key, edge)| match &edge.to {
-                    EdgeTarget::Version(version) => !lock.contains_key(&(edge.target(key).to_owned(), version.clone())),
-                    EdgeTarget::App => false,
-                })
-            })
+            .filter(|(_, locked)| locked.dependencies.iter().chain(&locked.peers).any(|(key, edge)| !whole(key, edge)))
             .map(|(key, _)| key.clone())
             .collect();
         if broken.is_empty() {

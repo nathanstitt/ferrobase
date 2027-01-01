@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use chrono::{TimeZone as _, Utc};
 use ferrobase::operator_http::RunBoard;
 use ferrobase::upgrade_settings::{UpgradeSettings, Window};
-use ferrobase::upgrades::attempt::{AttemptContext, BoxFuture, Candidate, OpEnd, OpsError, UpgradeOps};
+use ferrobase::upgrades::attempt::{AttemptContext, BoxFuture, Candidate, Expected, OpEnd, OpsError, UpgradeOps};
 use ferrobase::upgrades::{self, Scheduler};
 use ferrobase_auth::test_support::TestAuth;
 use ferrobase_data::operator_upgrades::window_key;
@@ -22,11 +22,12 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::common::npm_scene::{
-    Fixture, OldCrm, Serving, back_to_1_0_0, crm_version, database, get, registry_env, stored, strings, system_op,
+    Fixture, OldCrm, Serving, back_to_1_0_0, crm_version, database, get, registry, registry_env, stored, strings, system_op,
 };
 use crate::common::operator_scene::patch;
 use crate::common::{auth_json, exit_output, ferrobase, token_for};
 use crate::dev_server::{dev_command, dev_copy, start_dev_command};
+use crate::git_ops::{CRM, NEXT, NEXT_AGAIN, SAME, crm_spec, env_of, forge};
 use crate::remote_support::request;
 
 const HOUR: i64 = 60 * 60 * 1000;
@@ -59,11 +60,11 @@ impl UpgradeOps for NoPackages {
         unused()
     }
 
-    fn dry_set(&self, _: &[String]) -> BoxFuture<Result<(), OpsError>> {
+    fn dry_set(&self, _: &[String]) -> BoxFuture<Result<BTreeMap<String, String>, OpsError>> {
         unused()
     }
 
-    fn run_set(&self, _: &[String], _: BTreeMap<String, String>) -> BoxFuture<Result<String, OpsError>> {
+    fn run_set(&self, _: &[String], _: BTreeMap<String, Expected>) -> BoxFuture<Result<String, OpsError>> {
         unused()
     }
 
@@ -243,6 +244,116 @@ async fn an_automatic_upgrade_keeps_the_stored_range() {
     let rows = crm.op_rows();
     let last = rows.last().unwrap();
     assert_eq!((last[1].as_str(), last[2].as_str()), ("upgrade", "system"), "{rows:?}");
+}
+
+/// A server with `env` on which `crm` is installed from git by `semver:^1` at the tag `v1.0.0`; then the tag `v1.1.0`
+/// is added. The forge is kept alive for the attempt.
+async fn git_crm(env: &[(&'static str, &str)]) -> (OldCrm, ferrobase_packages::npm::git::fake::FakeForge) {
+    let (registry, forge) = (registry().await, forge().await);
+    forge.set_ref("refs/tags/v1.0.0", CRM);
+    let fixture = Arc::new(Fixture::new());
+    let mut all = env_of(&registry, &forge);
+    all.extend(env.iter().map(|(name, value)| (*name, (*value).to_string())));
+    let serving = fixture.serve(&all);
+    let data = fixture.data().to_path_buf();
+    let token = ferrobase_log::spawn_blocking(move || token_for(&data, "ann")).await.unwrap();
+    fixture.op_async(&["install", &crm_spec(&forge, "semver:^1")]).await.done();
+    forge.set_ref("refs/tags/v1.1.0", NEXT);
+    (OldCrm { registry, fixture, serving, token }, forge)
+}
+
+/// The version of `crm`, and the `ref` and the `sha` of its source.
+fn git_stored(crm: &OldCrm) -> (String, Value, Value) {
+    let rows = strings(&database(crm.fixture.data()), "SELECT version, source FROM _packages WHERE name = 'crm'", []);
+    let source: Value = serde_json::from_str(&rows[0][1]).unwrap();
+    (rows[0][0].clone(), source["ref"].clone(), source["sha"].clone())
+}
+
+/// U3: a package from git whose stored ref is `semver:^1` moves to the highest tag in its range, and keeps the ref.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_semver_git_package_upgrades_in_its_window() {
+    let (crm, _forge) = git_crm(&[]).await;
+    let (_, run) = auto_upgrade(&crm, window_now(60)).await;
+    assert_eq!((run.state.as_str(), run.error.as_str()), ("done", ""), "{}", run.result);
+    assert_eq!(run.result["packages"], moved(), "{}", run.result);
+    assert_eq!(git_stored(&crm), ("1.1.0".to_string(), json!("semver:^1"), json!(NEXT)));
+}
+
+/// The way back of a git set that cannot serve is a downgrade to the installed commit: the old commit serves again, and
+/// the stored `semver:` ref stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swap_failure_of_a_git_set_goes_back_to_the_old_commit() {
+    let (crm, _forge) = git_crm(&[("FERROBASE_TEST_OP_FAULT", "swap-panic-early-upgrade")]).await;
+    let (_, run) = auto_upgrade(&crm, window_now(60)).await;
+    assert_eq!((run.state.as_str(), run.error.as_str()), ("done_with_errors", "swap_failed"), "{}", run.result);
+    assert_eq!(run.result["wayBack"]["kind"], "downgraded", "{}", run.result);
+    assert_eq!(git_stored(&crm), ("1.0.0".to_string(), json!("semver:^1"), json!(CRM)));
+    assert_eq!(get(&crm.serving.url("/api/crm/hello")), (200, "crm 1.0.0 debug-4.0.0+ms-2.1.0".to_string()));
+    assert_eq!(set_state(&crm, "crm@1.1.0"), [["failed"]]);
+    let rows = crm.op_rows();
+    let kinds: Vec<&str> = rows.iter().map(|row| row[1].as_str()).collect();
+    assert_eq!(kinds, ["install", "upgrade", "downgrade"], "{rows:?}");
+}
+
+/// The refs path of acme/crm on the fake forge.
+const CRM_REFS: &str = "/acme/crm.git/info/refs";
+
+/// Writes the commit `sha` in the source of `crm`: the record of a move of the operator to another commit of the
+/// installed version. No operation can run while a dry run of the attempt holds the one-run mutex, so the test writes it.
+fn set_sha(crm: &OldCrm, sha: &str) {
+    let conn = ferrobase_data::connection::open(crm.fixture.data().join("db/data.sqlite")).unwrap();
+    let changed = conn.execute("UPDATE _packages SET source = json_set(source, '$.sha', ?1) WHERE name = 'crm'", [sha]).unwrap();
+    assert_eq!(changed, 1);
+}
+
+/// M3: the operator moves a git package to another commit of the installed version after the attempt read the
+/// candidates. The run is `set_changed`, so no upgrade and no way back runs, and the commit of the operator stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_to_another_commit_of_the_version_is_set_changed() {
+    let (crm, forge) = git_crm(&[]).await;
+    let gate = forge.hold(CRM_REFS);
+    let drive = async {
+        // The first refs request of the attempt is of its dry upgrade, after the candidates.
+        gate.reached().await;
+        set_sha(&crm, SAME);
+        gate.release();
+    };
+    let ((_, run), ()) = tokio::time::timeout(HANG_GUARD, async { tokio::join!(auto_upgrade(&crm, window_now(60)), drive) })
+        .await
+        .expect("the attempt did not end");
+    assert_eq!((run.state.as_str(), run.error.as_str()), ("failed", "set_changed"), "{}", run.result);
+    assert_eq!(git_stored(&crm), ("1.0.0".to_string(), json!("semver:^1"), json!(SAME)));
+    let rows = crm.op_rows();
+    let kinds: Vec<&str> = rows.iter().map(|row| row[1].as_str()).collect();
+    assert_eq!(kinds, ["install"], "{rows:?}");
+}
+
+/// M3 (NOTE 6): the tag of the new version moves after the dry run of the set. The plan of the run picks another commit
+/// than the dry run did, so the run is `set_changed` and installs nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tag_that_moves_after_the_dry_run_is_set_changed() {
+    let (crm, forge) = git_crm(&[]).await;
+    let drive = async {
+        let mut gate = forge.hold(CRM_REFS);
+        loop {
+            gate.reached().await;
+            // The set is `attempting` just before the run starts: this refs request is of the plan of the run.
+            if set_state(&crm, "crm@1.1.0") == [["attempting"]] {
+                forge.set_ref("refs/tags/v1.1.0", NEXT_AGAIN);
+                gate.release();
+                break;
+            }
+            let next = forge.hold(CRM_REFS);
+            gate.release();
+            gate = next;
+        }
+    };
+    let ((_, run), ()) = tokio::time::timeout(HANG_GUARD, async { tokio::join!(auto_upgrade(&crm, window_now(60)), drive) })
+        .await
+        .expect("the attempt did not end");
+    assert_eq!((run.state.as_str(), run.error.as_str()), ("failed", "set_changed"), "{}", run.result);
+    assert_eq!(git_stored(&crm), ("1.0.0".to_string(), json!("semver:^1"), json!(CRM)));
+    assert_eq!(get(&crm.serving.url("/api/crm/hello")), (200, "crm 1.0.0 debug-4.0.0+ms-2.1.0".to_string()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

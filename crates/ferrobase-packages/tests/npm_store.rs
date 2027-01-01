@@ -392,8 +392,8 @@ fn the_trim_keeps_what_is_named() {
     fs::set_permissions(left.join("sub"), fs::Permissions::from_mode(0o555)).expect("leftover mode");
 
     let keep: BTreeSet<String> = [hexes[1].clone()].into_iter().collect();
-    let report = store.trim(&keep).expect("trim");
-    let mut removed = vec![hexes[0].clone(), hexes[2].clone()];
+    let report = store.trim(&keep, &BTreeSet::new()).expect("trim");
+    let mut removed = vec![format!("sha512/{}", hexes[0]), format!("sha512/{}", hexes[2])];
     removed.sort();
     assert_eq!(report.removed, removed);
     for gone in [&tarballs[0], &tarballs[2]] {

@@ -6,9 +6,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use ferrobase_data::Database;
 use serde_json::Value;
 
-use super::attempt::{BoxFuture, Candidate, OpEnd, OpsError, UpgradeOps};
+use ferrobase_packages::npm::git::{Committish, Selector};
+
+use super::attempt::{BoxFuture, Candidate, Expected, GitCandidate, OpEnd, OpsError, UpgradeOps};
 use crate::operation::live::{Operations, SystemRequest, TaskEnd};
-use crate::operation::npm::is_operator_npm;
+use crate::operation::npm::{GitSource, git_of, is_operator_git, is_operator_npm};
 use crate::operation::request::OpKind;
 
 /// The package operations of `serve` for the automatic upgrades.
@@ -57,11 +59,34 @@ impl Inner {
     }
 }
 
-fn request(specs: Vec<String>, dry_run: bool, expect_from: BTreeMap<String, String>) -> SystemRequest {
+fn request(specs: Vec<String>, dry_run: bool, expect_from: BTreeMap<String, Expected>) -> SystemRequest {
     SystemRequest { specs, dry_run, keep_range: true, expect_from }
 }
 
-/// A downgrade takes an exact version with no `=`: `<name>@<version>`.
+/// What an attempt needs of the stored ref of a package from git (U3). The stored text alone tells a branch from a tag
+/// only in the full form `refs/tags/<tag>`: each other ref can be a branch, so it counts as one that moves. A ref that
+/// does not parse neither moves nor is `semver:`: the attempt leaves it out with its own reason.
+fn git_candidate(source: &GitSource) -> GitCandidate {
+    let selector = match &source.committish {
+        None => Some(Selector::Default),
+        Some(text) => Committish::parse(text).ok().map(|committish| committish.selector),
+    };
+    let (semver, moving) = match &selector {
+        Some(Selector::Semver(_)) => (true, false),
+        Some(Selector::Default) => (false, true),
+        Some(Selector::Ref(name)) => (false, !name.starts_with("refs/tags/")),
+        Some(Selector::Sha(_)) | None => (false, false),
+    };
+    GitCandidate { semver, moving, unparsable: selector.is_none(), sha: source.sha.clone() }
+}
+
+/// The commit that `plan` picks for each operator package from git, by package name.
+fn planned_shas(plan: &Value) -> BTreeMap<String, String> {
+    let packages = plan["npm"]["packages"].as_array().map_or(&[][..], Vec::as_slice);
+    packages.iter().filter_map(|one| Some((one["package"].as_str()?.to_string(), one["git"]["sha"].as_str()?.to_string()))).collect()
+}
+
+/// A downgrade takes an exact version with no `=`: `<name>@<version>`. A way back of git (`<name>@<sha>`) stays as it is.
 fn exact(specs: &[String]) -> Vec<String> {
     specs.iter().map(|spec| spec.replacen("@=", "@", 1)).collect()
 }
@@ -75,8 +100,13 @@ impl UpgradeOps for OperationsOps {
                 tracing::error!(event = "auto_upgrade_read_failed", error = %failed, "auto_upgrade_read_failed");
                 error("storage")
             })?;
-            let operator = rows.into_iter().filter(is_operator_npm);
-            Ok(operator.map(|row| Candidate { name: row.name, version: row.version }).collect())
+            let operator = rows.into_iter().filter(|row| is_operator_npm(row) || is_operator_git(row));
+            Ok(operator
+                .map(|row| {
+                    let git = git_of(&row).map(|source| git_candidate(&source));
+                    Candidate { name: row.name, version: row.version, git }
+                })
+                .collect())
         })
     }
 
@@ -92,7 +122,7 @@ impl UpgradeOps for OperationsOps {
         })
     }
 
-    fn dry_set(&self, specs: &[String]) -> BoxFuture<Result<(), OpsError>> {
+    fn dry_set(&self, specs: &[String]) -> BoxFuture<Result<BTreeMap<String, String>, OpsError>> {
         let specs = specs.to_vec();
         self.call(|inner| async move {
             let (answer, _) = inner.system(OpKind::Upgrade, request(specs, true, BTreeMap::new())).await?;
@@ -101,11 +131,11 @@ impl UpgradeOps for OperationsOps {
             if grants.is_some_and(|lines| lines.iter().any(|line| line["state"] == "missing")) {
                 return Err(error("grant_missing"));
             }
-            Ok(())
+            Ok(planned_shas(&answer["plan"]))
         })
     }
 
-    fn run_set(&self, specs: &[String], expect: BTreeMap<String, String>) -> BoxFuture<Result<String, OpsError>> {
+    fn run_set(&self, specs: &[String], expect: BTreeMap<String, Expected>) -> BoxFuture<Result<String, OpsError>> {
         let specs = specs.to_vec();
         self.call(|inner| async move { inner.start(OpKind::Upgrade, request(specs, false, expect)).await })
     }
@@ -132,5 +162,50 @@ impl UpgradeOps for OperationsOps {
     fn run_downgrade(&self, specs: &[String]) -> BoxFuture<Result<String, OpsError>> {
         let specs = exact(specs);
         self.call(|inner| async move { inner.start(OpKind::Downgrade, request(specs, false, BTreeMap::new())).await })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHA: &str = "1111111111111111111111111111111111111111";
+
+    fn kind_of(committish: Option<&str>) -> (bool, bool, bool) {
+        let source = GitSource {
+            spec: "github:acme/crm".to_string(),
+            committish: committish.map(str::to_string),
+            path: None,
+            sha: SHA.to_string(),
+            integrity: "ftree-sha512-x".to_string(),
+            trusted: true,
+        };
+        let candidate = git_candidate(&source);
+        assert_eq!(candidate.sha, SHA);
+        (candidate.semver, candidate.moving, candidate.unparsable)
+    }
+
+    /// `(semver, moving, unparsable)` of each stored ref: only `refs/tags/` tells a tag from a branch.
+    #[test]
+    fn the_stored_ref_gives_the_kind_of_a_candidate() {
+        let cases = [
+            (None, (false, true, false)),
+            (Some("main"), (false, true, false)),
+            (Some("refs/heads/main"), (false, true, false)),
+            (Some("v1.0.0"), (false, true, false)),
+            (Some("refs/tags/v1.0.0"), (false, false, false)),
+            (Some(SHA), (false, false, false)),
+            (Some("semver:^1"), (true, false, false)),
+            (Some("semver:not a range"), (false, false, true)),
+            (Some("a..b"), (false, false, true)),
+        ];
+        for (committish, expected) in cases {
+            assert_eq!(kind_of(committish), expected, "{committish:?}");
+        }
+    }
+
+    #[test]
+    fn a_way_back_of_git_keeps_its_commit() {
+        assert_eq!(exact(&["a@=1.0.0".to_string(), format!("crm@{SHA}")]), ["a@1.0.0".to_string(), format!("crm@{SHA}")]);
     }
 }

@@ -264,6 +264,7 @@ pub(crate) fn plan_base_set(conn: &rusqlite::Connection, app: &App, allow: &Allo
         binary: &binary,
         operator: false,
         grants: GrantInput::default(),
+        same_version: &BTreeSet::new(),
     };
     let mut plan = ferrobase_packages::plan::plan(&input).map_err(|refusal| OpRefused {
         code: refusal.code.to_string(),

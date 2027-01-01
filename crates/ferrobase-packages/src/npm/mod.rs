@@ -1,11 +1,12 @@
-//! The npm source of packages: names, versions, ranges and specs; the integrity of a tarball, its safe unpack and the
-//! store of unpacked tarballs; the registry client; the dependency resolver and the edges of a lock row; the module tree
+//! The npm source of packages: names, versions, ranges and specs; the integrity of a tarball or a git tree, their safe
+//! unpack and the store of unpacked tarballs and trees; the registry client; the dependency resolver and the edges of a lock row; the module tree
 //! that the builds walk.
 
 mod deps;
 mod edge;
 #[cfg(feature = "test-support")]
 pub mod fake;
+pub mod git;
 mod integrity;
 mod modules;
 mod name;
@@ -13,6 +14,7 @@ mod packument;
 #[cfg(feature = "test-support")]
 pub mod rawtar;
 mod registry;
+pub mod row_key;
 mod semver;
 mod spec;
 pub mod store;
@@ -20,15 +22,18 @@ mod tarball;
 
 pub use deps::{AppPin, DepsInput, DepsRefusal, DepsRoot, Metadata, Resolved, resolve_deps};
 pub use edge::{Edge, EdgeTarget, edges_json, parse_edges};
-pub use integrity::Integrity;
+pub use integrity::{Integrity, RowIntegrity};
 pub use modules::{LinkFn, MODULE_TREE_MARKER, MaterializeReport, Modules, ModulesError};
 pub use name::{NpmName, parse_scope};
 pub use packument::{Packument, Platform, VersionMeta};
 pub use registry::{FetchError, HttpRegistry, MAX_PACKUMENT_BYTES, Registry, RegistrySettings, host_token_key};
+pub use row_key::{
+    RowId, RowKey, edge_id, entry_dir_name, git_commit_text, identity_link_name, is_source_link_name, row_id, source_link_name,
+};
 pub use semver::{NpmRange, NpmVersion};
 pub use spec::{DepSpec, InstallSpec, Request};
 pub use store::{Store, StoreError, TrimReport};
-pub use tarball::{TarballError, UnpackLimits, UnpackReport};
+pub use tarball::{GitUnpack, TarballError, UnpackLimits, UnpackReport};
 
 /// The longest piece of input that an error message holds, in characters.
 const CLIP_CHARS: usize = 120;

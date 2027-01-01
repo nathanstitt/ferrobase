@@ -212,21 +212,46 @@ fn metadata(name: &NpmName, reason: impl std::fmt::Display) -> NpmError {
 
 /// One version entry, or `None` for an entry that is skipped.
 fn read_version(key: &str, entry: &Value) -> Result<Option<VersionMeta>, String> {
-    let Ok(version) = NpmVersion::parse(key) else {
+    if NpmVersion::parse(key).is_err() {
         return Ok(None);
-    };
+    }
     let entry = entry.as_object().ok_or("the entry is not an object")?;
     if entry.get("version").and_then(Value::as_str) != Some(key) {
         return Ok(None);
     }
+    let dist = entry.get("dist").and_then(Value::as_object).ok_or("dist is missing")?;
+    let tarball = dist.get("tarball").and_then(Value::as_str).ok_or("dist.tarball is missing")?.to_owned();
+    let integrity = optional_string(dist.get("integrity"), "dist.integrity")?;
+    let shasum = optional_string(dist.get("shasum"), "dist.shasum")?;
+    let mut meta = read_fields(entry, tarball, integrity)?;
+    meta.shasum = shasum;
+    Ok(Some(meta))
+}
+
+impl VersionMeta {
+    /// The fields of the `package.json` of a git tree. `resolved` is `git+https://<identity>`, `integrity` the tree
+    /// value; the version must be a semver version. The name is not read here (the loader checks it).
+    ///
+    /// # Errors
+    /// The reason: not JSON, not an object, no `version` or one that is no version, a field of a wrong type.
+    pub fn from_package_json(bytes: &[u8], resolved: String, integrity: String) -> Result<VersionMeta, String> {
+        let root: Value =
+            ferrobase_json::from_slice(bytes).map_err(|error| format!("package.json is not JSON ({})", clip(&error.to_string())))?;
+        let entry = root.as_object().ok_or("package.json is not an object")?;
+        read_fields(entry, resolved, Some(integrity))
+    }
+}
+
+/// The fields of one version entry of a packument, or of a `package.json`: all but `dist`, which the caller reads.
+fn read_fields(entry: &Map<String, Value>, tarball: String, integrity: Option<String>) -> Result<VersionMeta, String> {
+    let text = entry.get("version").and_then(Value::as_str).ok_or("version is missing or not a string")?;
+    let version = NpmVersion::parse(text).map_err(|_| format!("the version \"{}\" is not a semver version", clip(text)))?;
     let dependencies = string_map(entry.get("dependencies"), "dependencies")?;
     let optional_dependencies = string_map(entry.get("optionalDependencies"), "optionalDependencies")?;
     let mut peer_dependencies = string_map(entry.get("peerDependencies"), "peerDependencies")?;
     let optional_peers = optional_peers(entry.get("peerDependenciesMeta"), &mut peer_dependencies)?;
     let bundled = bundled(entry, &dependencies)?;
-    let dist = entry.get("dist").and_then(Value::as_object).ok_or("dist is missing")?;
-    let tarball = dist.get("tarball").and_then(Value::as_str).ok_or("dist.tarball is missing")?.to_owned();
-    Ok(Some(VersionMeta {
+    Ok(VersionMeta {
         version,
         dependencies,
         optional_dependencies,
@@ -239,9 +264,9 @@ fn read_version(key: &str, entry: &Value) -> Result<Option<VersionMeta>, String>
         deprecated: deprecated(entry.get("deprecated"))?,
         has_install_script: boolean(entry.get("hasInstallScript"), "hasInstallScript")?,
         tarball,
-        integrity: optional_string(dist.get("integrity"), "dist.integrity")?,
-        shasum: optional_string(dist.get("shasum"), "dist.shasum")?,
-    }))
+        integrity,
+        shasum: None,
+    })
 }
 
 /// The optional peers; a name that is not in `peers` is added there with the range `*` (npm's reading).

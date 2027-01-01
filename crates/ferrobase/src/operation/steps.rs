@@ -302,9 +302,7 @@ fn operator_row(manifest: &CompiledManifest, source: String, old: Option<&Packag
 fn files_gone(row: &PackageRow, rust: &RustPackages, data: &Path) -> bool {
     match row.kind.as_str() {
         "rust" => rust.find(&row.name).is_none(),
-        _ if npm::npm_of(row).is_some() => {
-            !data.join("packages").join("sources").join(&row.name).join(&row.version).join("manifest.ts").is_file()
-        }
+        _ if npm::uses_lock(row) => !npm::source_link_path(data, row).join("manifest.ts").is_file(),
         _ => stored_dir(row).is_none_or(|dir| !dir.join("manifest.ts").is_file()),
     }
 }
@@ -316,9 +314,9 @@ async fn asked(app_dir: &Path, data: &Path, request: &OpRequest, rows: &[Package
         let installed = |name: &str| rows.iter().find(|row| row.name == name);
         match (request.kind, spec) {
             // The npm plan gives the changes of an npm install, and of an upgrade or a downgrade of an npm package.
-            (_, Spec::Npm(_)) => {}
+            (_, Spec::Npm(_) | Spec::Git(_)) => {}
             (OpKind::Upgrade | OpKind::Downgrade, Spec::Name(name) | Spec::NameAt(name, _))
-                if installed(name).is_some_and(|row| npm::npm_of(row).is_some()) => {}
+                if installed(name).is_some_and(npm::uses_lock) => {}
             (OpKind::Uninstall, Spec::Name(name)) => {
                 let package = PackageName::parse(name).map_err(|error| OpRefused::new("invalid_spec", error.to_string()))?;
                 if let Some(row) = installed(name)
@@ -365,7 +363,7 @@ async fn asked(app_dir: &Path, data: &Path, request: &OpRequest, rows: &[Package
             }
             (kind, spec) => {
                 let (path, version) = match spec {
-                    Spec::Npm(_) => continue,
+                    Spec::Npm(_) | Spec::Git(_) => continue,
                     Spec::Local(path) => (path.clone(), None),
                     Spec::Name(name) | Spec::NameAt(name, _) => {
                         let row =
@@ -770,6 +768,8 @@ async fn plan_inner(
     }
     let installed = installed_of(&rows)?;
     let binary = PackageVersion::parse(env!("CARGO_PKG_VERSION")).map_err(|error| internal(anyhow::anyhow!("{error}")))?;
+    let no_same_version = BTreeSet::new();
+    let same_version = npm_work.as_ref().and_then(|(_, found)| found.as_ref()).map_or(&no_same_version, |found| &found.same_version);
     let input = PlanInput {
         kind: request.kind.change_kind(),
         installed: &installed,
@@ -777,6 +777,7 @@ async fn plan_inner(
         binary: &binary,
         operator: true,
         grants: GrantInput { given: &request.grants, all: request.grant_all },
+        same_version,
     };
     let mut plan: Plan = ferrobase_packages::plan::plan(&input).map_err(|refusal| OpRefused {
         code: refusal.code.to_string(),
@@ -1431,8 +1432,8 @@ pub(crate) fn tree_of_the_lock(data: &Path, app_dir: &Path) -> anyhow::Result<()
     }
     tracing::info!(event = "npm_tree_of_the_lock", "npm_tree_of_the_lock: the module tree is made from the lock before the load");
     npm::trim_npm(data, app_dir).map_err(|error| match error.downcast_ref::<ModulesError>() {
-        Some(ModulesError::StoreMissing(name, version)) => anyhow::anyhow!(
-            "package_store_missing: {name}@{version} is in the lockfile and not in the store, so the module tree of the lock cannot be made and nothing was changed; run `ferrobase package fetch` (or start `serve`), which fetches it again"
+        Some(ModulesError::StoreMissing(label)) => anyhow::anyhow!(
+            "package_store_missing: {label} is in the lockfile and not in the store, so the module tree of the lock cannot be made and nothing was changed; run `ferrobase package fetch` (or start `serve`), which fetches it again"
         ),
         _ => error,
     })

@@ -131,12 +131,19 @@ impl Real {
     fn resolve(&self) -> Result<Resolved, DepsRefusal> {
         let app = name("acme-app");
         let meta = self.packuments.get(&app).and_then(|packument| packument.versions.get("1.0.0")).expect("the root version").clone();
-        let roots = [DepsRoot { package: PackageName::parse("crm").expect("package"), npm: app.clone(), meta }];
+        let roots = [DepsRoot { package: PackageName::parse("crm").expect("package"), npm: app.clone(), meta, git: None }];
         let pins = [AppPin { name: name("react"), version: NpmVersion::parse("19.1.0").expect("version") }];
         let package_npm_names = BTreeSet::from([app]);
         let platform = linux();
-        let input =
-            DepsInput { roots: &roots, pins: &pins, locked: &[], kept: &[], package_npm_names: &package_npm_names, platform: &platform };
+        let input = DepsInput {
+            roots: &roots,
+            pins: &pins,
+            locked: &[],
+            kept: &[],
+            package_npm_names: &package_npm_names,
+            trusted: &BTreeSet::new(),
+            platform: &platform,
+        };
         resolve_deps(&input, &mut self.packuments.clone())
     }
 
@@ -178,10 +185,10 @@ fn the_real_packuments_parse_and_pick() {
     assert!(debug.versions.len() > 50, "{} versions", debug.versions.len());
     let key = name("debug");
     let caret = DepSpec::parse("^4").expect("range");
-    let picked = debug.pick(&caret.target(&key).1).expect("^4 picks a version");
+    let picked = debug.pick(&caret.target(&key).expect("a registry spec").1).expect("^4 picks a version");
     assert_eq!(picked.version.as_str(), debug.dist_tags["latest"], "a range that latest satisfies picks latest");
     let exact = DepSpec::parse("4.4.1").expect("range");
-    assert_eq!(debug.pick(&exact.target(&key).1).map(|meta| meta.version.as_str()), Some("4.4.1"));
+    assert_eq!(debug.pick(&exact.target(&key).expect("a registry spec").1).map(|meta| meta.version.as_str()), Some("4.4.1"));
     assert!(debug.versions.get("4.4.1").is_some_and(|meta| meta.dependencies.contains_key("ms")));
     for (text, version) in TARBALLS {
         let meta = recorded_packument(text).versions.get(version).cloned().unwrap_or_else(|| panic!("{text}@{version} is recorded"));
@@ -261,7 +268,7 @@ async fn the_real_tarballs_unpack() {
     let report = modules.materialize(&store, &resolved.rows, app.path()).expect("the module tree is made");
     assert_eq!(report.made.len(), resolved.rows.len(), "{report:?}");
     // The `exports` map of `nanoid` is in its package.json, and its files are in the tree.
-    let nanoid = modules.package_dir(&name("nanoid"), &NpmVersion::parse("5.1.5").expect("version"));
+    let nanoid = modules.package_dir(&name("nanoid"), &NpmVersion::parse("5.1.5").expect("version"), None);
     let manifest = fs::read_to_string(nanoid.join("package.json")).expect("package.json");
     assert!(manifest.contains("\"exports\""), "nanoid has an exports map");
     make_writable_for_tests(data.path()).expect("writable");

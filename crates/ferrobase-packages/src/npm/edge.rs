@@ -1,10 +1,12 @@
 //! The edges of a lock row (ruling 15). **\[hard\]**
 //!
-//! The form: `{"<key>": {"range": "<as written>", "name": "<target>", "to": "<version>" | "app"}}`, compact, keys in
-//! order, `name` only for an alias and written between `range` and `to`.
+//! The form: `{"<key>": {"range": "<as written>", "name": "<target>", "to": "<version>" | "app", "git": "<identity>"}}`,
+//! compact, keys in order, `name` only for an alias and written between `range` and `to`, `git` only for an edge to a
+//! git row and written after `to`. An edge has `name` or `git`, never both, and a `git` edge goes to a version.
 
 use std::collections::BTreeMap;
 
+use ferrobase_data::GitIdentity;
 use serde_json::Value;
 
 use super::{NpmError, NpmName, NpmVersion, clip};
@@ -30,6 +32,8 @@ pub struct Edge {
     pub name: Option<String>,
     /// Where the edge goes.
     pub to: EdgeTarget,
+    /// The identity of the git row that the edge goes to; `None` for a registry row or the app.
+    pub git: Option<GitIdentity>,
 }
 
 impl Edge {
@@ -51,7 +55,8 @@ pub fn edges_json(edges: &BTreeMap<String, Edge>) -> String {
                 EdgeTarget::Version(version) => quoted(version),
                 EdgeTarget::App => quoted(APP),
             };
-            format!("{}:{{\"range\":{}{name},\"to\":{to}}}", quoted(key), quoted(&edge.range))
+            let git = edge.git.as_ref().map_or_default(|git| format!(",\"git\":{}", quoted(&git.text())));
+            format!("{}:{{\"range\":{}{name},\"to\":{to}{git}}}", quoted(key), quoted(&edge.range))
         })
         .collect();
     format!("{{{}}}", items.join(","))
@@ -66,7 +71,8 @@ fn quoted(text: &str) -> String {
 ///
 /// # Errors
 /// `npm_metadata` for another form: not an object, an edge with a missing, extra or non-text field, a key or an alias
-/// `name` that is not an npm name, a `to` that is neither `app` nor a version.
+/// `name` that is not an npm name, a `to` that is neither `app` nor a version, a `git` that is not an identity, a `git`
+/// with a `name` or with the `to` `app`.
 pub fn parse_edges(text: &str) -> Result<BTreeMap<String, Edge>, NpmError> {
     let root: Value = ferrobase_json::from_str(text).map_err(|_| bad(text, "not JSON"))?;
     let root = root.as_object().ok_or_else(|| bad(text, "not an object"))?;
@@ -74,8 +80,8 @@ pub fn parse_edges(text: &str) -> Result<BTreeMap<String, Edge>, NpmError> {
     for (key, value) in root {
         NpmName::parse(key).map_err(|_| bad(text, "a key is not an npm name"))?;
         let fields = value.as_object().ok_or_else(|| bad(text, "an edge is not an object"))?;
-        if fields.keys().any(|field| !matches!(field.as_str(), "range" | "name" | "to")) {
-            return Err(bad(text, "an edge has a field other than range, name and to"));
+        if fields.keys().any(|field| !matches!(field.as_str(), "range" | "name" | "to" | "git")) {
+            return Err(bad(text, "an edge has a field other than range, name, to and git"));
         }
         let field = |name: &str| -> Result<Option<String>, NpmError> {
             match fields.get(name) {
@@ -96,7 +102,13 @@ pub fn parse_edges(text: &str) -> Result<BTreeMap<String, Edge>, NpmError> {
                 EdgeTarget::Version(to)
             }
         };
-        edges.insert(key.clone(), Edge { range, name, to });
+        let git = match field("git")? {
+            None => None,
+            Some(_) if name.is_some() => return Err(bad(text, "an edge has both name and git")),
+            Some(_) if to == EdgeTarget::App => return Err(bad(text, "a git edge goes to the app")),
+            Some(git) => Some(GitIdentity::parse(&git).map_err(|reason| bad(text, &format!("the git of an edge: {reason}")))?),
+        };
+        edges.insert(key.clone(), Edge { range, name, to, git });
     }
     Ok(edges)
 }
