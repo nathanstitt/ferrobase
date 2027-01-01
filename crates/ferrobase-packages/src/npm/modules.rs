@@ -364,7 +364,8 @@ impl Modules {
     /// for two siblings of one directory with one lower-case form (`case_conflicts`, the rule of the resolver too);
     /// `Duplicate` for two rows with one [`RowId`] (one name and version, or one name and git identity); `EdgeMissing`
     /// for an edge whose `(to, git)` names no row; `StoreMissing` for a row whose store entry is not there;
-    /// `NotAPackage` for a store entry whose `package.json` is not a regular file; `PinMissing` for an `app` edge whose `<app>/node_modules/<name>` is not there; `Io` for a failed write.
+    /// `NotAPackage` for a store entry whose `package.json` is not a regular file; `PinMissing` for an `app` edge whose
+    /// `<app>/node_modules/<name>` is not there; `Io` for a failed write.
     pub fn materialize(&self, store: &Store, rows: &[LockRow], app: &Path) -> Result<MaterializeReport, ModulesError> {
         if let Some((first, second)) = case_conflicts(rows).into_iter().next() {
             return Err(ModulesError::Case(first, second));
