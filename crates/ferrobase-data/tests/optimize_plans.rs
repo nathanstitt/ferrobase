@@ -1,6 +1,7 @@
 //! `PRAGMA optimize` (design 9 and ruling 15 of plan user-sql-read): `Database::optimize_now` writes `sqlite_stat1` on
 //! the writer, outside change capture, and logs one `sql_optimize` event; the writer runs it again before a write batch
-//! once [`OPTIMIZE_INTERVAL`] has passed, and then re-analyzes a table that grew. A reader of the pool that holds older
+//! once [`OPTIMIZE_INTERVAL`] has passed, and then re-analyzes a table that grew. It also checks them after the write
+//! that brings the changed rows to `OPTIMIZE_GROWTH_ROWS`. A reader of the pool that holds older
 //! statistics is closed, so the next read plans with the new ones. With statistics present, the read statements of sync
 //! and of the rule compiler keep their index plans (the condition of the controller): a subscription snapshot and a delta,
 //! a window and its delta, an aggregate, the rows of ids, a key read and its delta, the expanded forms of the two
@@ -566,4 +567,120 @@ fn a_reader_with_older_statistics_is_not_reused() {
     })
     .unwrap();
     assert_eq!(db.idle_readers_for_tests(), 0, "a reader of the generation before the optimize went back to the pool");
+}
+
+/// One collection with one index on `parent`: after a large import, a read by `parent` must use it.
+fn children_schema() -> Schema {
+    let json = r#"{
+        "formatVersion": 7,
+        "collections": {
+            "items": {
+                "fields": { "parent": { "type": "text", "required": false } },
+                "indexes": [{ "fields": ["parent"], "unique": false }],
+                "rules": {}
+            }
+        }
+    }"#;
+    Schema::from_compiled(&PackageName::parse("t").unwrap(), json).unwrap()
+}
+
+fn open_children(dir: &std::path::Path, clock: &TestClock) -> Database {
+    let options = Options { clock: Arc::new(clock.clone()), ..Options::default() };
+    let db = Database::open(&dir.join("data"), children_schema(), options).unwrap();
+    let ddl = support::ddl(&children_schema());
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    db
+}
+
+fn child(n: usize, parent: &str) -> Op {
+    let row = row_of(&[("id", Value::Text(test_id(&format!("c{n:06}")))), ("parent", Value::Text(parent.into()))]);
+    Op::Insert { collection: ferrobase_data::CollectionName::parse("t/items").unwrap(), row }
+}
+
+/// Writes `ops` through the write path, in batches of 500.
+fn write_children(db: &Database, ops: Vec<Op>) {
+    for chunk in ops.chunks(500) {
+        db.write_as(&Authority::Full, chunk.to_vec()).unwrap();
+    }
+}
+
+/// The plan of a read of one `parent`, on a reader of the pool.
+fn parent_plan(db: &Database) -> Vec<String> {
+    db.read_for_tests(|conn| {
+        let mut statement = conn.prepare(r#"EXPLAIN QUERY PLAN SELECT "id" FROM "t_items" WHERE "parent" = ?1"#)?;
+        let rows = statement.query_map(["p0007"], |row| row.get::<_, String>(3))?;
+        rows.collect()
+    })
+    .unwrap()
+}
+
+/// TinyCld's run: the statistics come from a table of two rows, then an import of many rows follows on the same day.
+#[test]
+fn a_large_import_into_a_young_table_gets_new_statistics() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let clock = TestClock::at(1_700_000_000_000);
+    let db = open_children(dir.path(), &clock);
+    write_children(&db, (0..2).map(|n| child(n, "p0000")).collect());
+    db.optimize_now().unwrap();
+    write_children(&db, vec![child(2, "p0000")]);
+    write_children(&db, (3..10_003).map(|n| child(n, &format!("p{:04}", n % 1000))).collect());
+
+    let plan = parent_plan(&db);
+    assert!(
+        plan.iter().any(|line| line.starts_with("SEARCH t_items USING") && line.contains("INDEX") && line.contains("(parent=?)"))
+            && !plan.iter().any(|line| line.starts_with("SCAN t_items")),
+        "the read by parent planned with the statistics of the young table: {plan:?}"
+    );
+}
+
+/// The check of the statistics costs reads, so it runs only after 1,000 changed rows.
+#[test]
+fn a_small_write_runs_no_optimize() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let clock = TestClock::at(1_700_000_000_000);
+    let db = open_children(dir.path(), &clock);
+    db.optimize_now().unwrap();
+    db.with_writer(|conn| conn.trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT, Some(record_writer))).unwrap();
+    writer_statements(&db);
+
+    let rows: Vec<Op> = (0..999).map(|n| child(n, "p0000")).collect();
+    for chunk in rows.chunks(333) {
+        db.write_as(&Authority::Full, chunk.to_vec()).unwrap();
+    }
+    let statements = writer_statements(&db);
+    assert!(!statements.iter().any(|sql| sql.trim_start().starts_with("PRAGMA optimize")), "a check before 1,000 rows: {statements:#?}");
+
+    write_children(&db, vec![child(999, "p0000")]);
+    let statements = writer_statements(&db);
+    let insert = statements.iter().position(|sql| sql.starts_with("INSERT") && sql.contains("\"t_items\""));
+    let check = statements.iter().position(|sql| sql.trim_start().starts_with("PRAGMA optimize = 0x10003"));
+    assert!(
+        matches!((insert, check), (Some(insert), Some(check)) if insert < check),
+        "no check after the commit of the 1,000th row: {statements:#?}"
+    );
+}
+
+/// SQLite writes no statistics for an empty table, so each debug pass lists it again. A growth check that changed no
+/// statistics must not flush the pooled readers, and logs at `debug` only.
+#[test]
+fn a_growth_check_with_no_new_statistics_is_quiet() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let clock = TestClock::at(1_700_000_000_000);
+    let db = open_children(dir.path(), &clock);
+    db.optimize_now().unwrap();
+    let growth = |from: usize| {
+        let (log, ()) = ferrobase_testlog::capture(|| write_children(&db, (from..from + 1_000).map(|n| child(n, "p0000")).collect()));
+        let events = log.events_named("sql_optimize");
+        assert_eq!(events.len(), 1, "{:#?}", log.events);
+        assert_eq!(events[0].field("reason"), Some("growth"));
+        events[0].level
+    };
+    assert_eq!(growth(0), tracing::Level::INFO, "the table got its first statistics");
+    // the reader of the pool after this read is of the newest statistics
+    parent_plan(&db);
+    let opened = db.readers_opened_for_tests();
+
+    assert_eq!(growth(1_000), tracing::Level::DEBUG, "the table did not grow 10 times");
+    parent_plan(&db);
+    assert_eq!(db.readers_opened_for_tests(), opened, "the check closed the pooled reader");
 }
