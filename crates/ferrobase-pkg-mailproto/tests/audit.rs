@@ -8,6 +8,8 @@
 //! are `sub`s on `audit` over the sync socket of the harness's server.
 //!
 //! Test rules: no sleep, no poll, no time bound but `HANG_GUARD` (in the sync client), no random input.
+use std::collections::BTreeSet;
+
 use bytes::Bytes;
 use ferrobase_data::{Expr, Row, Scalar, Value, test_id};
 use ferrobase_pkg_mailproto::MailSettings;
@@ -25,6 +27,8 @@ use serde_json::json;
 const MAILBOXES: &str = "mailproto/mailboxes";
 const MEMBERS: &str = "mailproto/members";
 const STATES: &str = "mailproto/states";
+const ADDRESSES: &str = "mailproto/addresses";
+const DOMAINS: &str = "mailproto/domains";
 
 const LIMITS: ParseLimits = ParseLimits { max_parts: 256, max_text_bytes: 1 << 20, max_message_bytes: 26_214_400 };
 const LIMIT: u64 = 26_214_400;
@@ -259,4 +263,173 @@ async fn a_manager_reads_no_history_of_a_shared_message() {
 
     delete_message(&fx.h.system(), &fx.message, &fx.alice).expect("alice's expunge");
     assert_eq!(snapshot_rows(&subscribe(&mut mia, &mut held, "m2", &history).await), Vec::new(), "after the expunge");
+}
+
+/// One audit row as the store holds it.
+struct Stored {
+    op: String,
+    record: String,
+    actor_kind: String,
+    actor: Option<String>,
+    changes: serde_json::Value,
+    parent: Option<String>,
+}
+
+impl Fx {
+    /// The audit rows of `collection`.
+    fn audit_rows(&self, collection: &str) -> Vec<Stored> {
+        let collection = collection.to_string();
+        self.h
+            .database()
+            .with_writer(move |conn| {
+                let mut statement = conn
+                    .prepare("SELECT op, record, actor_kind, actor, changes, parent FROM audit WHERE collection = ?1 ORDER BY at, id")
+                    .expect("the statement");
+                let rows = statement
+                    .query_map([collection], |row| {
+                        let changes: String = row.get(4)?;
+                        Ok(Stored {
+                            op: row.get(0)?,
+                            record: row.get(1)?,
+                            actor_kind: row.get(2)?,
+                            actor: row.get(3)?,
+                            changes: serde_json::from_str(&changes).expect("the changes"),
+                            parent: row.get(5)?,
+                        })
+                    })
+                    .expect("the query");
+                rows.collect::<Result<Vec<_>, _>>().expect("the rows")
+            })
+            .expect("the writer")
+    }
+
+    /// (op, recorded fields, parent) of each audit row of `record`.
+    fn history(&self, collection: &str, record: &str) -> BTreeSet<(String, BTreeSet<String>, Option<String>)> {
+        let rows = self.audit_rows(collection).into_iter().filter(|row| row.record == record);
+        rows.map(|row| (row.op, fields_of(&row.changes), row.parent)).collect()
+    }
+
+    /// The recorded fields of each `update` row of `record`.
+    fn updates(&self, collection: &str, record: &str) -> Vec<BTreeSet<String>> {
+        let rows = self.audit_rows(collection).into_iter().filter(|row| row.record == record && row.op == "update");
+        rows.map(|row| fields_of(&row.changes)).collect()
+    }
+}
+
+fn fields_of(changes: &serde_json::Value) -> BTreeSet<String> {
+    changes.as_object().expect("the changes are an object").keys().cloned().collect()
+}
+
+fn entry(op: &str, fields: &[&str], parent: Option<&str>) -> (String, BTreeSet<String>, Option<String>) {
+    (op.to_string(), fields.iter().map(ToString::to_string).collect(), parent.map(ToString::to_string))
+}
+
+/// One sync write of `ops`, which must pass.
+async fn sync_write(client: &mut Client, id: &str, ops: serde_json::Value) {
+    let answer = client.write(id, ops).await;
+    assert_eq!(answer["ok"], true, "{answer}");
+}
+
+/// A manager makes, renames and deletes a shared mailbox: one history row for each, by that manager. A manager reads
+/// them also after the delete; a member who is not a manager reads none.
+#[tokio::test]
+async fn a_mailbox_create_rename_and_delete_have_history() {
+    let fx = fixture().await;
+    let (ann, ann_bearer) = fx.h.signed_user("admin").await;
+    let mut ann_socket = fx.socket(&ann_bearer).await;
+    let sales = test_id("box-sales");
+    let made = json!({"id": sales, "kind": "shared", "name": "sales"});
+    sync_write(&mut ann_socket, "w1", json!([{"op": "insert", "collection": MAILBOXES, "row": made}])).await;
+    sync_write(&mut ann_socket, "w2", json!([{"op": "update", "collection": MAILBOXES, "id": sales, "set": {"name": "deals"}}])).await;
+    sync_write(&mut ann_socket, "w3", json!([{"op": "delete", "collection": MAILBOXES, "id": sales}])).await;
+
+    let expected = BTreeSet::from([
+        entry("create", &["kind", "name"], None),
+        entry("update", &["name"], None),
+        entry("delete", &["kind", "name", "display_name", "owner", "quota_bytes"], None),
+    ]);
+    assert_eq!(fx.history(MAILBOXES, &sales), expected);
+    for row in fx.audit_rows(MAILBOXES).into_iter().filter(|row| row.record == sales) {
+        assert_eq!((row.actor_kind.as_str(), row.actor.as_deref()), ("user", Some(ann.as_str())), "{}", row.op);
+    }
+
+    let filter = json!({"_and": [{"collection": {"_eq": MAILBOXES}}, {"record": {"_eq": sales}}]});
+    let mut dave = fx.socket(&fx.dave_bearer).await;
+    let mut dave_held = Held::default();
+    assert_eq!(snapshot_rows(&subscribe(&mut dave, &mut dave_held, "d", &filter).await), Vec::new(), "dave is no manager");
+    let mut held = Held::default();
+    let snapshot = subscribe(&mut ann_socket, &mut held, "a", &filter).await;
+    let ops: BTreeSet<String> = snapshot_rows(&snapshot).into_iter().map(|(op, ..)| op.to_string()).collect();
+    assert_eq!(ops, BTreeSet::from(["\"create\"", "\"delete\"", "\"update\""].map(str::to_string)), "{snapshot}");
+}
+
+/// A delivery changes only the counters of a mailbox, which the history does not record. A change of the display name
+/// is recorded, with only that field.
+#[tokio::test]
+async fn a_delivery_writes_no_mailbox_history() {
+    let fx = fixture().await;
+    let team = test_id("box-team");
+    let mailbox = fx.h.system().get(MAILBOXES, &team).expect("the read").expect("the mailbox");
+    assert_eq!(mailbox.get("message_count"), Some(&Value::Int(1)), "the delivery changed the counters");
+    assert_eq!(fx.updates(MAILBOXES, &team), Vec::<BTreeSet<String>>::new(), "the delivery");
+
+    fx.h.system().update(MAILBOXES, &team, row(&[("display_name", text("The team"))]), None).expect("the rename");
+    assert_eq!(fx.updates(MAILBOXES, &team), [BTreeSet::from(["display_name".to_string()])]);
+}
+
+/// The member, address and domain writes of a manager have history, with the recorded fields and the parent: the
+/// mailbox of a member row and the domain of an address.
+#[tokio::test]
+async fn members_addresses_and_domains_have_history() {
+    let fx = fixture().await;
+    let (dave, _) = fx.h.signed_user("member").await;
+    let (ann, ann_bearer) = fx.h.signed_user("admin").await;
+    let mut ann_socket = fx.socket(&ann_bearer).await;
+    let team = test_id("box-team");
+    let (member, domain, address) = (test_id("team-dave"), test_id("sales-domain"), test_id("sales-addr"));
+    // A change of a `members` row needs another owner row of the mailbox (the rule of the collection).
+    let owner = row(&[("id", text(&test_id("team-ann"))), ("mailbox", text(&team)), ("user", text(&ann)), ("role", text("owner"))]);
+    fx.h.system().insert(MEMBERS, owner).expect("the owner row");
+
+    let made = json!({"id": member, "mailbox": team, "user": dave, "role": "member"});
+    sync_write(&mut ann_socket, "w1", json!([{"op": "insert", "collection": MEMBERS, "row": made}])).await;
+    let made = json!({"id": domain, "name": "sales.test"});
+    sync_write(&mut ann_socket, "w2", json!([{"op": "insert", "collection": DOMAINS, "row": made}])).await;
+    let made = json!({"id": address, "local_part": "sales", "domain": domain, "mailbox": team});
+    sync_write(&mut ann_socket, "w3", json!([{"op": "insert", "collection": ADDRESSES, "row": made}])).await;
+    sync_write(&mut ann_socket, "w4", json!([{"op": "update", "collection": MEMBERS, "id": member, "set": {"role": "reader"}}])).await;
+    sync_write(&mut ann_socket, "w5", json!([{"op": "delete", "collection": MEMBERS, "id": member}])).await;
+
+    let parent = Some(team.as_str());
+    let expected = BTreeSet::from([
+        entry("create", &["mailbox", "user", "role"], parent),
+        entry("update", &["role"], parent),
+        entry("delete", &["mailbox", "user", "group_id", "role"], parent),
+    ]);
+    assert_eq!(fx.history(MEMBERS, &member), expected, "members");
+    let expected = BTreeSet::from([entry("create", &["local_part", "domain", "mailbox", "source"], Some(domain.as_str()))]);
+    assert_eq!(fx.history(ADDRESSES, &address), expected, "addresses");
+    let expected = BTreeSet::from([entry("create", &["name", "status", "coverage", "inbound", "outbound"], None)]);
+    assert_eq!(fx.history(DOMAINS, &domain), expected, "domains");
+    for (collection, record) in [(MEMBERS, &member), (ADDRESSES, &address), (DOMAINS, &domain)] {
+        for row in fx.audit_rows(collection).into_iter().filter(|row| row.record == *record) {
+            assert_eq!(row.actor.as_deref(), Some(ann.as_str()), "{collection} {}", row.op);
+        }
+    }
+}
+
+/// A DNS check writes only `checks` and `checked_at`, which the history does not record. A change of the status is
+/// recorded.
+#[tokio::test]
+async fn a_dns_check_writes_no_domain_history() {
+    let fx = fixture().await;
+    let domain = test_id("sales-domain");
+    let system = fx.h.system();
+    system.insert(DOMAINS, row(&[("id", text(&domain)), ("name", text("sales.test"))])).expect("the domain");
+    let checked = row(&[("checked_at", Value::Int(T0)), ("checks", Value::Json(json!({"mx": true})))]);
+    system.update(DOMAINS, &domain, checked, None).expect("the check");
+    assert_eq!(fx.updates(DOMAINS, &domain), Vec::<BTreeSet<String>>::new(), "the check");
+
+    system.update(DOMAINS, &domain, row(&[("status", text("active"))]), None).expect("the status");
+    assert_eq!(fx.updates(DOMAINS, &domain), [BTreeSet::from(["status".to_string()])]);
 }
