@@ -150,15 +150,19 @@ describe('ordered and limited live queries on the real server', () => {
         const moved = subFrames().slice(before)
         const afterMove = { subs: subFrames().length, live: liveSubs() }
 
+        // The repairs are served from the live windows (lane g194). The first delete leaves 4 rows, so the repair adds
+        // one window after `e`, which reads ahead by the 4 rows the chain holds (f g h i); the second delete leaves 7.
         expect(steady).toEqual({ subs: 1, live: 1 })
-        expect(afterTwoDeletes).toEqual({ subs: 3, live: 1, limits: [5, 5, 5] })
+        expect(afterTwoDeletes).toEqual({ subs: 2, live: 2, limits: [5, 4] })
+        // The move to 10 rows is a cursor page after `g` of 5 rows; the chain holds h and i after it, so one window after
+        // `i` comes, of 7 rows (the rows the chain holds).
         expect(moved).toHaveLength(1)
-        expect(moved[0]?.where).toEqual({ title: { _gt: 'g' } })
-        expect(moved[0]?.limit).toBe(5)
-        expect(afterMove).toEqual({ subs: 4, live: 2 })
+        expect(moved[0]?.where).toEqual({ title: { _gt: 'i' } })
+        expect(moved[0]?.limit).toBe(7)
+        expect(afterMove).toEqual({ subs: 3, live: 3 })
     })
 
-    it('10 deletes in a window of 5, one at a time: the window stays right, and one server subscription stays live', async () => {
+    it('10 deletes in a window of 5, one at a time: the window stays right, and the chain adds a window only when it runs short', async () => {
         const bob = await writer(twentyNotes())
         const { view, preload, shows, idle } = firstNotes(5)
         await preload()
@@ -171,8 +175,10 @@ describe('ordered and limited live queries on the real server', () => {
             await idle()
         }
         await shows('a b m n o')
+        // The repairs are served from the live windows: a window of read-ahead comes only when the chain runs short, so
+        // 10 deletes take 3 more windows (4, 8 and the open rest of the 20 rows), all live.
         const measured = { subs: subFrames().length, live: liveSubs() }
-        expect(measured).toEqual({ subs: 11, live: 1 })
+        expect(measured).toEqual({ subs: 4, live: 4 })
     })
 
     it('a shared window: two live queries hold one window; after deletes inside it each repairs, and a later query gets the full limit', async () => {
@@ -203,16 +209,16 @@ describe('ordered and limited live queries on the real server', () => {
             await waitFor(() => titlesOf(second) === expected, `the second query to show "${expected}" (it shows "${titlesOf(second)}")`)
             await idle()
         }
-        // Each query repairs its own window after each delete (fact E): 2 repairs each, all with limit 5.
-        // The shared window ends when both have released it; each query keeps its last repair.
-        expect({ subs: subFrames().length, live: liveSubs(), limits: subFrames().map((frame) => frame.limit) }).toEqual({ subs: 5, live: 2, limits: [5, 5, 5, 5, 5] })
+        // Each query repairs its own window after each delete (fact E), and the live chain serves both: the first
+        // repair adds one window of read-ahead after `e` (4 rows), and every other repair needs no sub.
+        expect({ subs: subFrames().length, live: liveSubs(), limits: subFrames().map((frame) => frame.limit) }).toEqual({ subs: 2, live: 2, limits: [5, 4] })
 
         const third = window5()
         await third.preload()
         await waitFor(() => titlesOf(third) === 'a b e f g', `the third query to show "a b e f g" (it shows "${titlesOf(third)}")`)
         await idle()
-        expect(subFrames()).toHaveLength(6)
-        expect(subFrames().at(-1)?.limit).toBe(5)
+        // The third query joins the chain, which holds 7 rows: no sub.
+        expect(subFrames()).toHaveLength(2)
     })
 
     it('ties at the end: the window holds every row of the end value', async () => {
