@@ -193,6 +193,8 @@ fn the_pick_rules() {
     for stranger in [sha('4'), sha('3')] {
         assert_eq!(picked(&built, &stranger).map_or_default(|picked| picked.warnings).len(), 1, "{stranger}");
     }
+    // The branch keeps its own commit: a peeled entry replaces only the SHA of a tag.
+    assert_eq!(picked(&built, &a).map(|picked| picked.warnings), Ok(Vec::new()));
 
     // A committish that was not parsed cannot reach a stranger ref either.
     for name in ["refs/pull/1/head", "refs/merge-requests/1/head", "refs/remotes/origin/x", "refs/pull-requests/1/from"] {

@@ -99,7 +99,7 @@ fn pick_sha(adv: &Advertisement, sha: &Sha40) -> Picked {
     let mut picked = Picked::new(sha, PickedKind::Sha);
     // Only the commit of a branch or a tag counts: not a tag object (its peeled commit counts), not the tip of `HEAD`
     // alone, of a note ref or of the refs that hold the commits of other people.
-    let commit_of = |name: &String| (name.starts_with(HEADS) || name.starts_with(TAGS)) && !adv.peeled.contains_key(name);
+    let commit_of = |name: &String| name.starts_with(HEADS) || (name.starts_with(TAGS) && !adv.peeled.contains_key(name));
     let peeled = adv.peeled.iter().filter(|(name, _)| name.starts_with(TAGS)).map(|(_, tip)| tip);
     let mut tips = adv.refs.iter().filter(|(name, _)| commit_of(name)).map(|(_, tip)| tip).chain(peeled);
     if !tips.any(|tip| tip == sha) {
