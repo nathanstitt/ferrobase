@@ -247,10 +247,17 @@ const addresses = collection({
         group_id: relation('user_groups', { onDelete: 'cascade' }),
         source: enumOf(['manual', 'rule'], { required: true, default: 'manual' }),
         // A closed address takes no mail and sends none, and it keeps its name (G226). It is how an address is
-        // removed: a delete would rewrite `delivered_to` of each message that names it. A manager reopens it.
+        // removed: a delete would rewrite `delivered_to` of each message that names it. A manager or a shared owner
+        // reopens it.
         closed: bool({ required: true, default: false }),
     },
-    indexes: [{ fields: ['local_part', 'domain'], unique: true }, { fields: ['mailbox'] }, { fields: ['group_id'] }],
+    // `domain` makes the `exists` of `domains.delete` and the domain cascade an index read.
+    indexes: [
+        { fields: ['local_part', 'domain'], unique: true },
+        { fields: ['mailbox'] },
+        { fields: ['group_id'] },
+        { fields: ['domain'] },
+    ],
     rules: {
         read: aMailUser,
         // An owner who is not a manager cannot take the catch-all, a role name or the email name of a user: those

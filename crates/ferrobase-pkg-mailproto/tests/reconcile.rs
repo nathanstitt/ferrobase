@@ -930,6 +930,7 @@ async fn a_closed_address_is_given_to_nobody_else() {
     fx.run(ReconcileReason::Hourly).await;
     let closed = fx.address_row("lea", &fx.a);
     assert_eq!((text_of(&closed, "mailbox"), closed.get("closed")), (lea_box.as_str(), Some(&Value::Bool(true))), "lea@ is closed");
+    assert_eq!(text_of(&closed, "source"), "manual", "the offboard step closes it as manual, so no run reopens it");
     let version = int_of(&closed, "_version");
 
     let leo = fx.h.make_user_with("leo", "member", Some("lea@corp.test"), None);

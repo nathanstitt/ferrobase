@@ -500,7 +500,8 @@ impl World {
     }
 
     /// Clears the email name of the profile of each deleted user (core spec 6a). The profile stays. The local part stays
-    /// taken while an address row (closed) holds it. A failure is logged with the id of the profile, and the name stays taken until a run clears it.
+    /// taken while an address row (closed) holds it. A failure is logged with the id of the profile, and the name stays
+    /// taken until a run clears it.
     fn free_names(&mut self, data: &PackageData) {
         for user in self.users.iter().filter(|user| user.deleted) {
             let Some(profile) = self.profiles.get_mut(&user.id) else { continue };

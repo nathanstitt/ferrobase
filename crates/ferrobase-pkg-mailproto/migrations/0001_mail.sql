@@ -14,6 +14,7 @@ CREATE TABLE "mailproto_addresses" (
 CREATE UNIQUE INDEX "ix_mailproto_addresses:local_part,domain" ON "mailproto_addresses" ("local_part", "domain");
 CREATE INDEX "ix_mailproto_addresses:mailbox" ON "mailproto_addresses" ("mailbox");
 CREATE INDEX "ix_mailproto_addresses:group_id" ON "mailproto_addresses" ("group_id");
+CREATE INDEX "ix_mailproto_addresses:domain" ON "mailproto_addresses" ("domain");
 CREATE INDEX "ix_mailproto_addresses:_seq" ON "mailproto_addresses" ("_seq");
 CREATE TABLE "mailproto_deliveries" (
     "id" TEXT PRIMARY KEY NOT NULL,

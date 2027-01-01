@@ -961,6 +961,12 @@
             "group_id"
           ],
           "unique": false
+        },
+        {
+          "fields": [
+            "domain"
+          ],
+          "unique": false
         }
       ],
       "rules": {

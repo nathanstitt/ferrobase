@@ -1,13 +1,17 @@
 //! The offboard step of mail (plan offboard, D6; rulings C2, C5, C6): in the transaction of a user delete, the leaver's
-//! identities go; in Transfer mode the `rule` addresses of the leaver's personal mailbox go and its `manual` addresses go
-//! to the personal mailbox of the new owner; in Keep mode each `rule` and `manual` address of it is closed in place
-//! (`closed = true`, `source = 'manual'`, same mailbox). The new owner becomes an owner of each shared mailbox that has
-//! the leaver as its only owner (Transfer only). The old mail of the personal mailbox stays, and nobody gets access to
-//! it: the step adds no member row to the personal mailbox.
+//! identities go; in Transfer mode the `manual` and the `rule` addresses of the leaver's personal mailbox go to the
+//! personal mailbox of the new owner, as `manual` rows (ruling 25 of the mail-gaps plan); in Keep mode each `rule` and
+//! `manual` address of it is closed in place (`closed = true`, `source = 'manual'`, same mailbox). A new owner who is a
+//! guest or has no personal mailbox gets no address: the `rule` addresses are then closed as in Keep mode (the `manual`
+//! ones refuse the delete). The new owner becomes an owner of each shared mailbox that has the leaver as its only owner
+//! (Transfer only). The old mail of the personal mailbox stays, and nobody gets access to it: the step adds no member row
+//! to the personal mailbox.
 //!
-//! Keep mode deletes no address (G226, ruling 20 of the mail-gaps plan): a delete sets `delivered_to` to null in each
-//! message that names the address, and for a busy address that rewrite is over the change cap of one write, so the whole
-//! user delete failed. A close writes one row. A closed row takes no mail and keeps its name; a manager can reopen it.
+//! The step deletes no address (G226, rulings 20 and 25 of the mail-gaps plan): a delete sets `delivered_to` to null in
+//! each message that names the address, and for a busy address that rewrite is over the change cap of one write, so the
+//! whole user delete failed. A close or a move writes one row. A closed row takes no mail and keeps its name; a manager
+//! can reopen it. A moved `rule` row becomes `manual`, so the reconciler never changes it, and it keeps its name too:
+//! the new owner's own `rule` address, profile and default identity do not change.
 //!
 //! The step reads only through [`OffboardContext::read`] (bound SQL under the layer of the package) and writes only
 //! through [`OffboardContext::write`]. Any other database handle sends a command to the writer, which runs this step,
@@ -29,10 +33,12 @@ use crate::rows::{ADDRESSES, IDENTITIES, MEMBERS};
 /// The core role of a guest.
 const GUEST: &str = "guest";
 
-/// The refusal reason of a new owner who is a guest (D6).
+/// The refusal reason of a new owner who is a guest (D6), when the leaver has a `manual` address or a sole-owned shared
+/// mailbox. A `rule` address alone is no reason: it is closed (ruling 25 of the mail-gaps plan).
 pub const TARGET_GUEST: &str = "mail_target_guest";
 
-/// The refusal reason of a new owner with no personal mailbox (D6).
+/// The refusal reason of a new owner with no personal mailbox (D6), when the leaver has a `manual` address. A `rule`
+/// address alone is no reason: it is closed (ruling 25 of the mail-gaps plan).
 pub const TARGET_NO_MAILBOX: &str = "mail_target_no_mailbox";
 
 /// The `manual` and the `rule` addresses of the personal mailboxes of the user ?1, in id order.
@@ -41,8 +47,8 @@ const PERSONAL_ADDRESSES: &str = "SELECT a.\"id\", a.\"source\" FROM \"mailproto
      WHERE b.\"kind\" = 'personal' AND b.\"owner\" = ?1 ORDER BY a.\"id\"";
 
 /// The identities that the delete of the user ?1 removes: the user's own, and each identity (of any user) that sends
-/// from a personal mailbox of the user or with an address of it. Those addresses are closed, go, or move to another
-/// mailbox, so an identity of them would send as a closed address or name a mailbox that the address left.
+/// from a personal mailbox of the user or with an address of it. Those addresses are closed or move to another mailbox,
+/// so an identity of them would send as a closed address or name a mailbox that the address left.
 const GONE_IDENTITIES: &str = "SELECT i.\"id\" FROM \"mailproto_identities\" i WHERE i.\"user\" = ?1 \
      OR i.\"mailbox\" IN (SELECT b.\"id\" FROM \"mailproto_mailboxes\" b WHERE b.\"kind\" = 'personal' AND b.\"owner\" = ?1) \
      OR i.\"address\" IN (SELECT a.\"id\" FROM \"mailproto_addresses\" a JOIN \"mailproto_mailboxes\" b ON b.\"id\" = a.\"mailbox\" \
@@ -85,6 +91,8 @@ struct Found {
 struct Heir {
     /// The id of the new owner.
     id: String,
+    /// Whether the new owner is a guest: a guest gets no address, also with a personal mailbox.
+    guest: bool,
     /// The personal mailbox of the new owner.
     personal: Option<String>,
     /// For each sole-owned mailbox, the id of the direct member row of the new owner, when it has one.
@@ -100,7 +108,7 @@ pub(crate) fn run(cx: &mut OffboardContext<'_, '_>, ids: &dyn RowIds) -> Result<
     let heir = match &to {
         Some((id, role)) => {
             refuse_for(role, &found)?;
-            let heir = cx.read(|conn| heir_of(conn, id, &found.sole_owned))?;
+            let heir = cx.read(|conn| heir_of(conn, id, role == GUEST, &found.sole_owned))?;
             if !found.manual.is_empty() && heir.personal.is_none() {
                 return Err(refused(TARGET_NO_MAILBOX, "the new owner has no personal mailbox yet, so the addresses cannot move to it"));
             }
@@ -144,7 +152,7 @@ fn find(conn: &Connection, leaver: &str) -> rusqlite::Result<Found> {
 }
 
 /// The reads of the new owner `heir`: the personal mailbox, and the direct row in each mailbox of `sole_owned`.
-fn heir_of(conn: &Connection, heir: &str, sole_owned: &[String]) -> rusqlite::Result<Heir> {
+fn heir_of(conn: &Connection, heir: &str, guest: bool, sole_owned: &[String]) -> rusqlite::Result<Heir> {
     let personal = ids_of(conn, PERSONAL_MAILBOX, heir)?.into_iter().next();
     let mut statement = conn.prepare(DIRECT_ROW)?;
     let mut rows = Vec::new();
@@ -153,7 +161,7 @@ fn heir_of(conn: &Connection, heir: &str, sole_owned: &[String]) -> rusqlite::Re
         let direct = found.next().transpose()?;
         rows.push((mailbox.clone(), direct));
     }
-    Ok(Heir { id: heir.to_string(), personal, rows })
+    Ok(Heir { id: heir.to_string(), guest, personal, rows })
 }
 
 /// The first column (a text) of each row of `sql` with the parameter `value`.
@@ -164,37 +172,34 @@ fn ids_of(conn: &Connection, sql: &str, value: &str) -> rusqlite::Result<Vec<Str
 }
 
 /// The ops of the step and its counts (only the counts that are not zero). The identities go first, so that no
-/// cascade of an address delete removes an identity that the count did not see. Keep mode (no `heir`) closes each
-/// `rule` and `manual` address in place (`{closed: true, source: 'manual'}`) and deletes none: a delete would rewrite
-/// `delivered_to` of each message that names the address (G226, ruling 20). Transfer mode deletes the `rule` addresses
-/// and moves the `manual` ones.
+/// cascade removes an identity that the count did not see. No address is deleted: a delete would rewrite `delivered_to`
+/// of each message that names the address (G226, rulings 20 and 25). With a new owner who has a personal mailbox and is
+/// no guest, each `manual` address moves to that mailbox and each `rule` address moves as a `manual` row
+/// (`{mailbox, source: 'manual'}`). Else (Keep mode, a guest, or no personal mailbox) each address is closed in place
+/// (`{closed: true, source: 'manual'}`); `run` refused the last two cases when a `manual` address would be closed.
 fn ops_of(found: &Found, heir: Option<&Heir>, ids: &dyn RowIds) -> Result<(Vec<Op>, OffboardCounts), OffboardError> {
     let (identities, addresses, members) = (collection(IDENTITIES)?, collection(ADDRESSES)?, collection(MEMBERS)?);
-    let delete = |collection: &CollectionName, id: &str| Op::Delete { collection: collection.clone(), id: RowId::from(id.to_string()) };
-    let close = |id: &str| {
-        let set =
-            [("closed".to_string(), Value::Bool(true)), ("source".to_string(), Value::Text("manual".to_string()))].into_iter().collect();
-        Op::Update { collection: addresses.clone(), id: RowId::from(id.to_string()), set }
+    let update = |id: &str, set: Vec<(&str, Value)>| Op::Update {
+        collection: addresses.clone(),
+        id: RowId::from(id.to_string()),
+        set: set.into_iter().map(|(key, value)| (key.to_string(), value)).collect(),
     };
-    let mut ops: Vec<Op> = found.identities.iter().map(|id| delete(&identities, id)).collect();
-    match heir {
-        Some(_) => ops.extend(found.rule.iter().map(|id| delete(&addresses, id))),
-        None => ops.extend(found.rule.iter().map(|id| close(id))),
-    }
+    let manual = || Value::Text("manual".to_string());
+    let mut ops: Vec<Op> =
+        found.identities.iter().map(|id| Op::Delete { collection: identities.clone(), id: RowId::from(id.clone()) }).collect();
     let mut counts = OffboardCounts::new();
-    let mut moved = 0;
-    let mut closed = found.rule.len();
-    match heir.and_then(|heir| heir.personal.as_deref()) {
+    let (mut moved, mut closed) = (0, 0);
+    match heir.filter(|heir| !heir.guest).and_then(|heir| heir.personal.as_deref()) {
         Some(mailbox) => {
-            for id in &found.manual {
-                let set = [("mailbox".to_string(), Value::Text(mailbox.to_string()))].into_iter().collect();
-                ops.push(Op::Update { collection: addresses.clone(), id: RowId::from(id.clone()), set });
-            }
-            moved = found.manual.len();
+            let to = || Value::Text(mailbox.to_string());
+            ops.extend(found.rule.iter().map(|id| update(id, vec![("mailbox", to()), ("source", manual())])));
+            ops.extend(found.manual.iter().map(|id| update(id, vec![("mailbox", to())])));
+            moved = found.rule.len() + found.manual.len();
         }
         None => {
-            ops.extend(found.manual.iter().map(|id| close(id)));
-            closed += found.manual.len();
+            let close = |id: &String| update(id, vec![("closed", Value::Bool(true)), ("source", manual())]);
+            ops.extend(found.rule.iter().chain(&found.manual).map(close));
+            closed = found.rule.len() + found.manual.len();
         }
     }
     let mut handed_over = 0;
