@@ -40,7 +40,7 @@ use super::{Logged, OpRoute, OperatorCaller, OperatorService, serve, stopped};
 use crate::data_http::errors::ApiError;
 use crate::data_http::{DataApi, PREFIX, Refusal, json_answer, read_body, run_held};
 use crate::operation::live::SystemRequest;
-use crate::operation::request::OpKind;
+use crate::operation::request::{Expected, OpKind};
 
 /// The function of a test change with no `fn`.
 const DEFAULT_FUNCTION: &str = "test_change";
@@ -143,6 +143,8 @@ pub(super) async fn system_op(
     // The wait of an operation holds no place of a request in flight.
     drop(checked);
     let failed = |error| super::auth_refusal(&error, request_id);
+    // The test form names a version only.
+    let expect_from = expect_from.into_iter().map(|(name, version)| (name, Expected { version, sha: None, to_sha: None })).collect();
     let (answer, task_end) =
         operations.run_system(kind, SystemRequest { specs, dry_run, keep_range, expect_from }).await.map_err(failed)?;
     match (answer.get("operation").and_then(Value::as_str), task_end) {

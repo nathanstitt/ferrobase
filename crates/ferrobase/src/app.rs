@@ -28,12 +28,17 @@ pub enum PackageSource {
     },
     /// A Rust package of the binary.
     Rust(Arc<dyn RustPackage>),
-    /// An npm package of the base set that the package manager of the app installed (ruling 20 of plan 4g).
+    /// An npm package of the base set that the package manager of the app installed (ruling 20 of plan 4g), or an operator
+    /// package from npm or from git, in the module tree of the data directory.
     Npm {
-        /// The canonical package directory `<app>/node_modules/<npm name>`.
+        /// The canonical package directory `<app>/node_modules/<npm name>`, or the target of the link
+        /// `<data>/packages/sources/<name>/<link name>` (`<version>`, or `<version>_git_<16 hex>` for a git package).
         dir: PathBuf,
-        /// The npm name that `ferrobase.packages` gives.
+        /// The npm name that `ferrobase.packages` gives, the source of an operator row, or the `name` of the
+        /// `package.json` of a package from git.
         npm: NpmName,
+        /// The stored source JSON of an operator package from git (section 8); `None` for any other package.
+        git: Option<serde_json::Value>,
     },
 }
 
@@ -84,6 +89,8 @@ impl Package {
             (PackageSource::Rust(rust), _) => serde_json::json!({ "builtin": rust.decl().crate_name }),
             (PackageSource::Local { .. }, Origin::App) => serde_json::json!({ "local": format!("packages/{}", self.name) }),
             (PackageSource::Local { dir }, Origin::Operator) => serde_json::json!({ "local": dir.to_string_lossy() }),
+            // The stored source of a package from git: its spec, its commit and its tree value (no resolved text).
+            (PackageSource::Npm { git: Some(git), .. }, _) => git.clone(),
             // Ruling 21 of plan 4g: the package manager of the app owns the integrity of what it installed.
             (PackageSource::Npm { npm, .. }, _) => serde_json::json!({ "npm": npm.as_str(), "integrity": null }),
         }
@@ -296,20 +303,29 @@ fn source_gone(name: &str, path: &str, why: &str) -> anyhow::Error {
     )
 }
 
-/// The operator package of an npm row: its directory is the link `<data>/packages/sources/<name>/<version>` (ruling 16 of
-/// plan 4g), which names the package directory of the module tree. A link that is gone, or a directory with another
-/// package, is `package_source_gone`.
+/// Where an operator row of the module tree comes from.
+enum TreeSource<'a> {
+    /// npm: the npm name of its source.
+    Npm(&'a str),
+    /// git: its stored source JSON; the npm name is the `name` of the `package.json` of its directory (RL6).
+    Git(serde_json::Value),
+}
+
+/// The operator package of an npm or a git row: its directory is the link `<data>/packages/sources/<name>/<link name>`
+/// (ruling 16 of plan 4g; `<version>`, or `<version>_git_<16 hex of its commit>` for a git row), which names the package
+/// directory of the module tree. A link that is gone, or a directory with another package, is `package_source_gone`.
 async fn npm_operator_package(
     app: &Path,
     data: Option<&Path>,
     row: &PackageRow,
-    npm: &str,
+    from: TreeSource<'_>,
     name: PackageName,
 ) -> anyhow::Result<(Package, CompiledManifest)> {
+    let kind = if matches!(from, TreeSource::Git(_)) { "git" } else { "npm" };
     let Some(data) = data else {
-        bail!("the operator package {} comes from npm, and this load has no data directory to find its files in", row.name);
+        bail!("the operator package {} comes from {kind}, and this load has no data directory to find its files in", row.name);
     };
-    let link = data.join("packages").join("sources").join(&row.name).join(&row.version);
+    let link = crate::operation::npm::source_link_path(data, row);
     let shown = link.to_string_lossy().into_owned();
     let dir = link.canonicalize().map_err(|_| source_gone(&row.name, &shown, "that link is gone"))?;
     // A link that someone changed must not make the server load code from outside the module tree.
@@ -320,8 +336,19 @@ async fn npm_operator_package(
     if !dir.join("manifest.ts").is_file() {
         return Err(source_gone(&row.name, &shown, "that directory has no manifest.ts now"));
     }
-    let npm =
-        NpmName::parse(npm).with_context(|| format!("the source of the package {} names {npm:?}, which is not an npm name", row.name))?;
+    let (npm, git) = match from {
+        TreeSource::Npm(npm) => {
+            let npm = NpmName::parse(npm)
+                .with_context(|| format!("the source of the package {} names {npm:?}, which is not an npm name", row.name))?;
+            (npm, None)
+        }
+        TreeSource::Git(git) => {
+            let label = format!("the package.json of the package {} from git", row.name);
+            let read = read_package_json(&dir, &row.name, &label).map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?;
+            let npm = read.name.ok_or_else(|| source_gone(&row.name, &shown, "that directory has no package.json with a name"))?;
+            (npm, Some(git))
+        }
+    };
     let label = format!("node_modules/{}/manifest.ts", npm.as_str());
     let manifest = crate::manifest::load_manifest_dir(app, &dir, npm.as_str(), &label).await?;
     if manifest.name != row.name {
@@ -330,7 +357,10 @@ async fn npm_operator_package(
     let stored = Grants::parse(&row.grants)
         .map_err(|error| anyhow::anyhow!("the column grants of the package {} is not valid: {error}", row.name))?;
     let grants = Grants::effective(&stored, &asked_of(&manifest));
-    Ok((Package { name, source: PackageSource::Npm { dir, npm }, manifest: manifest.clone(), origin: Origin::Operator, grants }, manifest))
+    Ok((
+        Package { name, source: PackageSource::Npm { dir, npm, git }, manifest: manifest.clone(), origin: Origin::Operator, grants },
+        manifest,
+    ))
 }
 
 /// The packages that the operator rows of `_packages` name, with their manifests (rulings 4 and 36 of plan 4c). A Rust
@@ -364,7 +394,11 @@ async fn operator_packages(
         let source: serde_json::Value =
             ferrobase_json::from_str(&row.source).with_context(|| format!("the source of the package {} is not JSON", row.name))?;
         if let Some(npm) = source.get("npm").and_then(serde_json::Value::as_str) {
-            found.push(npm_operator_package(app, data, row, npm, name).await?);
+            found.push(npm_operator_package(app, data, row, TreeSource::Npm(npm), name).await?);
+            continue;
+        }
+        if source.get("git").is_some_and(serde_json::Value::is_string) {
+            found.push(npm_operator_package(app, data, row, TreeSource::Git(source), name).await?);
             continue;
         }
         let Some(path) = source.get("local").and_then(serde_json::Value::as_str) else {
@@ -752,7 +786,7 @@ pub(crate) fn package_imports_of(dir: &Path, packages: &[Package]) -> anyhow::Re
                 let Some(ClientDir { dir: link, companion: Some(companion), .. }) = client_dir_of(dir, package) else { continue };
                 (Some(companion), link, ferrobase_build::PackageExports::default())
             }
-            PackageSource::Npm { dir: package_dir, npm } => {
+            PackageSource::Npm { dir: package_dir, npm, .. } => {
                 let label = format!("node_modules/{}/package.json", npm.as_str());
                 match read_package_json(package_dir, name, &label) {
                     Ok(read) => (Some(npm.as_str().to_string()), package_dir.clone(), read.exports),
@@ -880,7 +914,7 @@ pub(crate) async fn installed_set(
         let grants = asked_of(&manifest);
         by_name.insert(
             manifest.name.clone(),
-            Package { name, source: PackageSource::Npm { dir: package_dir, npm }, manifest, origin: Origin::App, grants },
+            Package { name, source: PackageSource::Npm { dir: package_dir, npm, git: None }, manifest, origin: Origin::App, grants },
         );
     }
     for (package, manifest) in installed {

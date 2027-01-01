@@ -1,9 +1,10 @@
 //! The module tree of the npm packages: `<data>/packages/modules/` (ruling 16). **\[hard\]**
 //!
-//! `modules/<dir>@<version>/node_modules/<name>/` holds a hard link of each regular file of the store entry of a lock
-//! row (a copy, mode 0444, when the hard link fails with `EXDEV` or `EPERM`); a symbolic link of the store entry is made
-//! again with `symlink` (pre-flight F31). `modules/<dir>@<version>/node_modules/<key>` is a link for each edge of the
-//! row: a relative link to the package directory of the target row, or an absolute link to the app's copy of a pin.
+//! The entry of a lock row is `modules/<dir>@<version>/` (a git row: `modules/<dir>@<version>_git_<16 hex>/`,
+//! `row_key::entry_dir_name`). `modules/<entry>/node_modules/<name>/` holds a hard link of each regular file of the
+//! store entry of the row (a copy, mode 0444, when the hard link fails with `EXDEV` or `EPERM`); a symbolic link of the
+//! store entry is made again with `symlink` (pre-flight F31). `modules/<entry>/node_modules/<key>` is a link for each
+//! edge of the row: a relative link to the package directory of the target row, or an absolute link to the app's copy of a pin.
 //! An entry is made in `modules/tmp/<ulid>/` and renamed into place; an entry that differs from its row is replaced by
 //! rename (pre-flight F25). Each path is made from parsed names only: a name of a row or an edge that
 //! `NpmName::parse` refuses never names a path.
@@ -18,12 +19,12 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-use ferrobase_data::package_lock::LockRow;
+use ferrobase_data::package_lock::{GitIdentity, LockRow};
 use ferrobase_data::{PackageName, UlidMaker};
 use sha2::{Digest, Sha512};
 
-use super::{Edge, EdgeTarget, Integrity, NpmError, NpmName, NpmVersion, Store, clip, parse_edges};
-use crate::version::PackageVersion;
+use super::row_key::{RowId, edge_id, entry_dir_name, row_id, row_label};
+use super::{Edge, EdgeTarget, NpmError, NpmName, NpmVersion, RowIntegrity, Store, clip, parse_edges};
 
 /// The most tries to make a new directory in `tmp/` (each try takes the next ULID).
 const MAX_TMP_TRIES: u32 = 16;
@@ -53,9 +54,9 @@ pub enum ModulesError {
     /// Two names (of rows, or of the links of one entry) that differ only in case.
     #[error("npm_case_conflict: {0} and {1} have one directory name on a case-insensitive file system")]
     Case(String, String),
-    /// A row whose store entry is not there.
-    #[error("package_store_missing: {0}@{1} is in the lockfile and not in the store")]
-    StoreMissing(String, String),
+    /// A row whose store entry is not there: `<name>@<version>`, with ` from <identity>` for a git row.
+    #[error("package_store_missing: {0} is in the lockfile and not in the store")]
+    StoreMissing(String),
     /// An `app` edge whose pin the app does not have.
     #[error("npm_pin_missing: {0} is a pin of an edge and the app has no node_modules/{0}")]
     PinMissing(String),
@@ -66,18 +67,20 @@ pub enum ModulesError {
     /// An edge of the row `{0}` goes to `{1}`, which no row of the lockfile is: its link would go to nothing.
     #[error("npm_lock_edge: an edge of {0} goes to {1}, which is not in the lockfile")]
     EdgeMissing(String, String),
-    /// Two rows of the lockfile with one `<name>@<version>`.
+    /// Two rows of the lockfile with one `(name, version, git)`.
     #[error("npm_lock_duplicate: the lockfile has two rows for {0}")]
     Duplicate(String),
-    /// The store entry of a row has no `package.json` that is a regular file.
-    #[error("npm_not_a_package: the tarball of {0}@{1} has no package.json that is a file")]
-    NotAPackage(String, String),
+    /// The store entry of a row (`the tarball of <name>@<version>`, or `the tree of <name>@<version> from <identity>`
+    /// for a git row) has no `package.json` that is a regular file.
+    #[error("npm_not_a_package: {0} has no package.json that is a file")]
+    NotAPackage(String),
     /// A write of the module tree failed.
     #[error("cannot write the module tree: {0}")]
     Io(String),
 }
 
-/// What one `materialize` did: the `<name>@<version>` of each entry made (new or replaced) and kept, sorted.
+/// What one `materialize` did: the `<name>@<version>` (with ` from <identity>` for a git row) of each entry made (new or
+/// replaced) and kept, sorted.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MaterializeReport {
     /// The entries made.
@@ -102,7 +105,7 @@ struct Planned {
     store: PathBuf,
     /// The path parts of each edge key below `node_modules/`, and the target of its link.
     links: BTreeMap<Vec<String>, PathBuf>,
-    /// The hex of the integrity of the row, written in the entry's stamp file.
+    /// The name of the row's store entry ([`stamp_of`]), written in the entry's stamp file.
     stamp: String,
 }
 
@@ -111,13 +114,24 @@ struct Planned {
 /// copies with equal bytes.
 const STAMP: &str = ".integrity";
 
+/// The stamp text of the store entry `entry` of `integrity`: the hex of a tarball entry (the form of today), and
+/// `ftree-sha512/<hex>` of a tree entry, so a stamp never names an entry of the other namespace.
+fn stamp_of(integrity: &RowIntegrity, entry: &Path) -> String {
+    let hex = entry.file_name().map_or_default(|hex| hex.to_string_lossy().into_owned());
+    match integrity {
+        RowIntegrity::Tarball(_) => hex,
+        RowIntegrity::Tree(_) => format!("ftree-sha512/{hex}"),
+    }
+}
+
 /// The one rule of `npm_case_conflict`, from the layout of the module tree; the resolver (`deps.rs`) and
 /// [`Modules::materialize`] both call it, so a plan never accepts a set that the build refuses. Two names conflict when
 /// they are different and equal after lower case, and are siblings in one directory:
 ///
-/// - in `modules/`: the entry `<dir>@<version>` of each row (one name at two versions is two directories);
-/// - in `modules/<dir>@<version>/node_modules/`: the row's own name and the key of each edge (a key equal to the own
-///   name, a dependency on another version of itself, is one path too).
+/// - in `modules/`: the entry ([`entry_dir_name`]) of each row (one name at two versions, or a git row and a registry
+///   row of one version, is two directories);
+/// - in the entry's `node_modules/`: the row's own name and the key of each edge (a key equal to the own name, a
+///   dependency on another version of itself, is one path too).
 ///
 /// Returns each pair as the paths that would be one, sorted. A name, a key or an edge JSON that does not parse is
 /// skipped: the parse of each refuses it.
@@ -126,8 +140,8 @@ pub(crate) fn case_conflicts(rows: &[LockRow]) -> Vec<(String, String)> {
     let mut entries: BTreeMap<String, String> = BTreeMap::new();
     for row in rows {
         let Ok(name) = NpmName::parse(&row.name) else { continue };
-        let label = format!("{}@{}", row.name, row.version);
-        let folded = format!("{}@{}", name.case_key(), row.version.to_ascii_lowercase());
+        let label = row_label(&row.name, &row.version, row.git.as_ref());
+        let folded = entry_dir_name(&name, &row.version, row.git.as_ref()).to_ascii_lowercase();
         match entries.get(&folded) {
             Some(first) if *first != label => found.push((first.clone(), label.clone())),
             Some(_) => {}
@@ -303,11 +317,11 @@ impl Modules {
         Ok(Modules { root, data, ids: Mutex::new(UlidMaker::default()), link })
     }
 
-    /// `modules/<dir>@<version>/node_modules/<name>`.
+    /// `modules/<entry>/node_modules/<name>`, where `<entry>` is the [`entry_dir_name`] of the row (`git` for a git row).
     #[must_use]
-    pub fn package_dir(&self, name: &NpmName, version: &NpmVersion) -> PathBuf {
+    pub fn package_dir(&self, name: &NpmName, version: &NpmVersion, git: Option<&GitIdentity>) -> PathBuf {
         let parts = owned_parts(name);
-        join_parts(&self.root.join(format!("{}@{}", name.dir_part(), version.as_str())).join("node_modules"), &parts)
+        join_parts(&self.root.join(entry_dir_name(name, version.as_str(), git)).join("node_modules"), &parts)
     }
 
     /// True when the entry of `row` is there and was made from the row's store entry: its stamp `.integrity` names that
@@ -317,13 +331,13 @@ impl Modules {
     #[must_use]
     pub fn has_files_of(&self, store: &Store, row: &LockRow) -> bool {
         let (Ok(name), Ok(version), Ok(integrity)) =
-            (NpmName::parse(&row.name), NpmVersion::parse(&row.version), Integrity::parse(&row.integrity))
+            (NpmName::parse(&row.name), NpmVersion::parse(&row.version), RowIntegrity::of_row(row))
         else {
             return false;
         };
-        let entry = store.entry_dir(&integrity);
-        let stamp = entry.file_name().map_or_default(|hex| hex.to_string_lossy().into_owned());
-        self.has_stamped_files(&format!("{}@{}", name.dir_part(), version.as_str()), &owned_parts(&name), &entry, &stamp)
+        let entry = store.entry_of(&integrity);
+        let stamp = stamp_of(&integrity, &entry);
+        self.has_stamped_files(&entry_dir_name(&name, version.as_str(), row.git.as_ref()), &owned_parts(&name), &entry, &stamp)
     }
 
     /// True when the entry `dir` has the stamp `stamp` and the `package.json` of the store entry `store` as its package
@@ -348,41 +362,45 @@ impl Modules {
     /// # Errors
     /// [`ModulesError`]: `Name` for a name, a version, an integrity or an edge JSON that the npm layer refuses; `Case`
     /// for two siblings of one directory with one lower-case form (`case_conflicts`, the rule of the resolver too);
-    /// `Duplicate` for two
-    /// rows with one name and version; `EdgeMissing` for an edge to a version that no row has; `StoreMissing` for a row
-    /// whose store entry is not there; `NotAPackage` for a store entry whose `package.json` is not a regular file;
-    /// `PinMissing` for an `app` edge whose `<app>/node_modules/<name>` is not there; `Io` for a failed write.
+    /// `Duplicate` for two rows with one [`RowId`] (one name and version, or one name and git identity); `EdgeMissing`
+    /// for an edge whose `(to, git)` names no row; `StoreMissing` for a row whose store entry is not there;
+    /// `NotAPackage` for a store entry whose `package.json` is not a regular file; `PinMissing` for an `app` edge whose
+    /// `<app>/node_modules/<name>` is not there; `Io` for a failed write.
     pub fn materialize(&self, store: &Store, rows: &[LockRow], app: &Path) -> Result<MaterializeReport, ModulesError> {
         if let Some((first, second)) = case_conflicts(rows).into_iter().next() {
             return Err(ModulesError::Case(first, second));
         }
-        let mut planned: BTreeMap<String, Planned> = BTreeMap::new();
-        let keys: BTreeSet<(&str, &str)> = rows.iter().map(|row| (row.name.as_str(), row.version.as_str())).collect();
+        let mut planned: BTreeMap<RowId, Planned> = BTreeMap::new();
+        // A git key holds no version, so the map keeps it: an edge must name the version of the row of its key.
+        let keys: BTreeMap<RowId, &str> = rows.iter().map(|row| (row_id(row), row.version.as_str())).collect();
         for row in rows {
             let next = Self::plan(store, row, app, &keys)?;
-            if planned.contains_key(&next.label) {
+            let id = row_id(row);
+            if planned.contains_key(&id) {
                 return Err(ModulesError::Duplicate(next.label));
             }
-            planned.insert(next.label.clone(), next);
+            planned.insert(id, next);
         }
         private_dirs().create(self.root.join(TMP)).map_err(|error| io_error(&error))?;
         let mut report = MaterializeReport::default();
-        for (label, entry) in planned {
+        for entry in planned.into_values() {
             if self.is_complete(&entry) {
-                report.kept.push(label);
+                report.kept.push(entry.label);
             } else {
                 self.make(&entry)?;
-                report.made.push(label);
+                report.made.push(entry.label);
             }
         }
+        report.made.sort();
+        report.kept.sort();
         Ok(report)
     }
 
-    /// Checks one row and computes its entry. `keys` holds the `(name, version)` of each row of the set.
-    fn plan(store: &Store, row: &LockRow, app: &Path, keys: &BTreeSet<(&str, &str)>) -> Result<Planned, ModulesError> {
+    /// Checks one row and computes its entry. `keys` holds the [`RowId`] of each row of the set, with its version.
+    fn plan(store: &Store, row: &LockRow, app: &Path, keys: &BTreeMap<RowId, &str>) -> Result<Planned, ModulesError> {
         let name = NpmName::parse(&row.name).map_err(ModulesError::Name)?;
         let version = checked_version(&row.version)?;
-        let integrity = Integrity::parse(&row.integrity).map_err(ModulesError::Name)?;
+        let integrity = RowIntegrity::of_row(row).map_err(ModulesError::Name)?;
         let mut edges = checked_edges(&row.dependencies)?;
         for (key, edge) in checked_edges(&row.peers)? {
             edges.entry(key).or_insert(edge);
@@ -396,10 +414,10 @@ impl Modules {
             let target = match &edge.to {
                 EdgeTarget::Version(to) => {
                     let to = checked_version(to)?;
-                    if !keys.contains(&(target_name.as_str(), to.as_str())) {
+                    if !edge_id(key, edge).is_some_and(|id| keys.get(&id).is_some_and(|found| *found == to.as_str())) {
                         return Err(ModulesError::EdgeMissing(
-                            format!("{}@{}", name.as_str(), version.as_str()),
-                            format!("{}@{}", target_name.as_str(), to.as_str()),
+                            row_label(name.as_str(), version.as_str(), row.git.as_ref()),
+                            row_label(target_name.as_str(), to.as_str(), edge.git.as_ref()),
                         ));
                     }
                     // From `node_modules/<key>` (one more level for a scope) up to `modules/`.
@@ -407,7 +425,8 @@ impl Modules {
                     for _ in 0..=key_name.path_parts().len() {
                         target.push("..");
                     }
-                    join_parts(&target.join(format!("{}@{}", target_name.dir_part(), to.as_str())).join("node_modules"), &target_parts)
+                    let dir = entry_dir_name(&target_name, to.as_str(), edge.git.as_ref());
+                    join_parts(&target.join(dir).join("node_modules"), &target_parts)
                 }
                 EdgeTarget::App => join_parts(&app.join("node_modules"), &target_parts)
                     .canonicalize()
@@ -415,22 +434,24 @@ impl Modules {
             };
             links.insert(owned_parts(&key_name), target);
         }
-        if !store.contains(&integrity) {
-            return Err(ModulesError::StoreMissing(name.as_str().to_owned(), version.as_str().to_owned()));
+        let label = row_label(name.as_str(), version.as_str(), row.git.as_ref());
+        if !store.contains_of(&integrity) {
+            return Err(ModulesError::StoreMissing(label));
         }
         // An entry is complete by its `package.json`; one that is a link, or none, could never be, and the entry would
         // be made again at each start.
-        let manifest = store.entry_dir(&integrity).join("package.json");
-        if !fs::symlink_metadata(&manifest).is_ok_and(|metadata| metadata.file_type().is_file()) {
-            return Err(ModulesError::NotAPackage(name.as_str().to_owned(), version.as_str().to_owned()));
+        let entry = store.entry_of(&integrity);
+        if !fs::symlink_metadata(entry.join("package.json")).is_ok_and(|metadata| metadata.file_type().is_file()) {
+            // The text of npm before git: `the tarball of <name>@<version>`.
+            let what = if row.git.is_some() { "the tree of" } else { "the tarball of" };
+            return Err(ModulesError::NotAPackage(format!("{what} {label}")));
         }
-        let entry = store.entry_dir(&integrity);
         Ok(Planned {
-            label: format!("{}@{}", name.as_str(), version.as_str()),
+            label,
             version: version.as_str().to_owned(),
-            dir: format!("{}@{}", name.dir_part(), version.as_str()),
+            dir: entry_dir_name(&name, version.as_str(), row.git.as_ref()),
             parts: owned_parts(&name),
-            stamp: entry.file_name().map_or_default(|hex| hex.to_string_lossy().into_owned()),
+            stamp: stamp_of(&integrity, &entry),
             store: entry,
             links,
             npm: name,
@@ -565,16 +586,18 @@ impl Modules {
         Err(last_error.unwrap_or_else(|| io::Error::other("no free name in modules/tmp")))
     }
 
-    /// `<data>/packages/sources/<package>/<version>` → `package_dir`; replaces a link that points elsewhere. `dir` is a
+    /// `<data>/packages/sources/<package>/<link>` → `package_dir`, where `link` is a [`super::source_link_name`] (the
+    /// version, or for a package from git the version and its commit); replaces a link that points elsewhere. `dir` is a
     /// directory below `modules/` (a `package_dir`), so a source link never leaves the tree. The caller holds the one-run
     /// mutex, or the data-directory lock with no server.
     ///
     /// # Errors
-    /// `InvalidInput` for a version that is not a package version, or a `dir` that is not below `modules/` (also one
-    /// with a `.` or `..` part); `AlreadyExists` when the path is not a link; else an I/O error.
-    pub fn link_source(&self, package: &PackageName, version: &str, dir: &Path) -> io::Result<PathBuf> {
-        PackageVersion::parse(version)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("\"{}\" is not a package version", clip(version))))?;
+    /// `InvalidInput` for a link name that `source_link_name` does not give, or a `dir` that is not below `modules/` (also
+    /// one with a `.` or `..` part); `AlreadyExists` when the path is not a link; else an I/O error.
+    pub fn link_source(&self, package: &PackageName, name: &str, dir: &Path) -> io::Result<PathBuf> {
+        if !super::is_source_link_name(name) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("\"{}\" is not a source link name", clip(name))));
+        }
         let below = dir.strip_prefix(&self.root).is_ok_and(|rest| {
             rest.components().next().is_some() && rest.components().all(|part| matches!(part, std::path::Component::Normal(_)))
         });
@@ -583,7 +606,7 @@ impl Modules {
         }
         let parent = self.data.join("sources").join(package.as_str());
         private_dirs().create(&parent)?;
-        let link = parent.join(version);
+        let link = parent.join(name);
         match fs::symlink_metadata(&link) {
             Ok(metadata) if !metadata.file_type().is_symlink() => {
                 return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} is not a link", link.display())));
@@ -591,9 +614,9 @@ impl Modules {
             Ok(_) if fs::read_link(&link)? == dir => return Ok(link),
             _ => {}
         }
-        // A new link renamed over the old one, so the path always names a package directory. `<version>.new` is no
-        // package version, so a trim deletes one that a stop left.
-        let new = parent.join(format!("{version}.new"));
+        // A new link renamed over the old one, so the path always names a package directory. `<name>.new` is no
+        // link name, so a trim deletes one that a stop left.
+        let new = parent.join(format!("{name}.new"));
         if fs::symlink_metadata(&new).is_ok() {
             fs::remove_file(&new)?;
         }
@@ -602,8 +625,9 @@ impl Modules {
         Ok(link)
     }
 
-    /// Deletes each entry that no row names, each `sources/` link that `keep_sources` lacks, and `modules/tmp`. Returns
-    /// the directory name of each deleted entry and `sources/<package>/<version>` of each deleted link, sorted.
+    /// Deletes each entry that no row names, each `sources/` link that `keep_sources` (`(package, link name)`, the names of
+    /// `link_source`) lacks, and `modules/tmp`. Returns the directory name of each deleted entry and
+    /// `sources/<package>/<link name>` of each deleted link, sorted.
     ///
     /// The trim never changes a mode: the files of an entry are hard links of the store files. The caller first makes
     /// the tree of the lock rows that the database holds with `materialize` (pre-flight F25), so that after a failed
@@ -616,7 +640,7 @@ impl Modules {
     pub fn trim(&self, rows: &[LockRow], keep_sources: &[(String, String)]) -> io::Result<Vec<String>> {
         let keep: BTreeSet<String> = rows
             .iter()
-            .filter_map(|row| NpmName::parse(&row.name).ok().map(|name| format!("{}@{}", name.dir_part(), row.version)))
+            .filter_map(|row| NpmName::parse(&row.name).ok().map(|name| entry_dir_name(&name, &row.version, row.git.as_ref())))
             .collect();
         let mut removed = Vec::new();
         for item in fs::read_dir(&self.root)? {

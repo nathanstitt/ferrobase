@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use ferrobase_data::{LockRow, PackageName};
+use ferrobase_data::{GitIdentity, LockRow, PackageName};
 use ferrobase_packages::npm::{
     AppPin, DepsInput, DepsRefusal, DepsRoot, Edge, EdgeTarget, FetchError, Metadata, NpmName, NpmVersion, Packument, Platform, Resolved,
     edges_json, parse_edges, resolve_deps,
@@ -55,7 +55,7 @@ fn map(packuments: Vec<Arc<Packument>>) -> Map {
 fn root(package: &str, npm: &str, version: &str, body: &str) -> DepsRoot {
     let packument = packument(npm, &[(version, body)]);
     let meta = packument.versions.get(version).expect("version").clone();
-    DepsRoot { package: PackageName::parse(package).expect("package"), npm: name(npm), meta }
+    DepsRoot { package: PackageName::parse(package).expect("package"), npm: name(npm), meta, git: None }
 }
 
 fn pin(text: &str, version: &str) -> AppPin {
@@ -75,6 +75,7 @@ fn lock_row(package: Option<&str>, npm: &str, version: &str, dependencies: &str,
         os: Vec::new(),
         cpu: Vec::new(),
         libc: Vec::new(),
+        git: None,
     }
 }
 
@@ -101,6 +102,7 @@ impl Case {
             locked: &self.locked,
             kept: &self.kept,
             package_npm_names: &self.packages,
+            trusted: &BTreeSet::new(),
             platform: &self.platform,
         };
         resolve_deps(&input, meta)
@@ -216,10 +218,13 @@ fn locked_rows_are_kept() {
 fn unsupported_and_platform() {
     let crm = |body: &str| Case::new(vec![root("crm", "@acme/crm", "1.0.0", body)]);
 
+    // A git spec is a git edge (lane git, Task 7): a map of packuments has no git source.
     let refusal = crm(r#", "dependencies": {"r": "github:u/r"}"#).refused(Map::new());
-    assert_eq!(refusal.code, "npm_spec_unsupported");
-    assert!(detail_has(&refusal, "@acme/crm@1.0.0 → r@github:u/r: "), "{refusal:?}");
-    assert!(detail_has(&refusal, "git"), "{refusal:?}");
+    assert_eq!(refusal.code, "git_fetch_failed");
+    assert!(detail_has(&refusal, "@acme/crm@1.0.0 → r@github:u/r: this resolve has no git source"), "{refusal:?}");
+    let refusal = crm(r#", "dependencies": {"r": "git://x.test/u/r.git"}"#).refused(Map::new());
+    assert_eq!(refusal.code, "git_spec_unsupported");
+    assert!(detail_has(&refusal, "@acme/crm@1.0.0 → r@git://x.test/u/r.git: "), "{refusal:?}");
 
     let refusal = crm(r#", "dependencies": {"a": "npm:a@npm:b@1"}"#).refused(Map::new());
     assert_eq!(refusal.code, "npm_spec_unsupported");
@@ -512,8 +517,8 @@ fn an_alias_resolves_its_target() {
 #[test]
 fn the_edge_json_has_one_form() {
     let mut edges = BTreeMap::new();
-    edges.insert("react".to_owned(), Edge { range: "^19".to_owned(), name: None, to: EdgeTarget::App });
-    edges.insert("x\"y".to_owned(), Edge { range: "^1".to_owned(), name: None, to: EdgeTarget::Version("1.0.0".to_owned()) });
+    edges.insert("react".to_owned(), Edge { range: "^19".to_owned(), name: None, to: EdgeTarget::App, git: None });
+    edges.insert("x\"y".to_owned(), Edge { range: "^1".to_owned(), name: None, to: EdgeTarget::Version("1.0.0".to_owned()), git: None });
     assert_eq!(edges_json(&edges), r#"{"react":{"range":"^19","to":"app"},"x\"y":{"range":"^1","to":"1.0.0"}}"#);
     assert_eq!(edges_json(&BTreeMap::new()), "{}");
     assert!(parse_edges("{}").expect("empty").is_empty());
@@ -949,4 +954,92 @@ fn aliases_in_a_reused_row_and_in_a_peer() {
     let resolved = case.ok(index());
     assert_eq!(row(&resolved, "a", "1.0.0").peers, r#"{"r":{"range":"npm:react@^19","name":"react","to":"app"}}"#);
     assert!(versions_of(&resolved, "react").is_empty());
+}
+
+const GIT_LIB: &str = "github.com/acme/lib#0123456789abcdef0123456789abcdef01234567";
+
+/// The kept package `crm` with a git edge to `lib 1.0.0`, and the git row of `lib`.
+fn git_lock() -> (LockRow, LockRow) {
+    let edges = format!(r#"{{"lib":{{"range":"github:acme/lib","to":"1.0.0","git":"{GIT_LIB}"}}}}"#);
+    let crm = lock_row(Some("crm"), "@acme/crm", "1.0.0", &edges, "{}");
+    let mut lib = lock_row(None, "lib", "1.0.0", r#"{"tiny":{"range":"^1","to":"1.0.0"}}"#, "{}");
+    lib.git = Some(GitIdentity::parse(GIT_LIB).expect("identity"));
+    lib.resolved = format!("git+https://{GIT_LIB}");
+    (crm, lib)
+}
+
+/// The `(name, version, from git)` of each row.
+fn git_keys(resolved: &Resolved) -> BTreeSet<(String, String, bool)> {
+    resolved.rows.iter().map(|row| (row.name.clone(), row.version.clone(), row.git.is_some())).collect()
+}
+
+/// A range edge is answered by the registry, never by a locked git row of the same name and version.
+#[test]
+fn a_range_edge_never_takes_a_locked_git_row() {
+    let (crm, lib) = git_lock();
+    let tiny = lock_row(None, "tiny", "1.0.0", "{}", "{}");
+    let mut case = Case::new(vec![root("cal", "@acme/cal", "1.0.0", r#", "dependencies": {"lib": "^1"}"#)]);
+    case.locked = vec![crm, lib, tiny];
+    case.kept = vec![PackageName::parse("crm").expect("package")];
+    case.packages.insert(name("@acme/crm"));
+    let resolved = case.ok(map(vec![packument("lib", &[("1.0.0", "")])]));
+    let expected = BTreeSet::from([
+        ("@acme/cal".to_owned(), "1.0.0".to_owned(), false),
+        ("@acme/crm".to_owned(), "1.0.0".to_owned(), false),
+        ("lib".to_owned(), "1.0.0".to_owned(), false),
+        ("lib".to_owned(), "1.0.0".to_owned(), true),
+        ("tiny".to_owned(), "1.0.0".to_owned(), false),
+    ]);
+    assert_eq!(git_keys(&resolved), expected);
+    let cal = row(&resolved, "@acme/cal", "1.0.0");
+    assert_eq!(cal.dependencies, r#"{"lib":{"range":"^1","to":"1.0.0"}}"#);
+}
+
+/// A kept package keeps its locked git row, and each row below it, unchanged; the registry row of the same name and
+/// version, which nothing reaches, leaves the set.
+#[test]
+fn a_kept_package_keeps_its_git_row() {
+    let (crm, lib) = git_lock();
+    let tiny = lock_row(None, "tiny", "1.0.0", "{}", "{}");
+    let registry_lib = lock_row(None, "lib", "1.0.0", "{}", "{}");
+    let mut case = Case::new(Vec::new());
+    case.locked = vec![lib.clone(), registry_lib, crm.clone(), tiny.clone()];
+    case.kept = vec![PackageName::parse("crm").expect("package")];
+    case.packages.insert(name("@acme/crm"));
+    let resolved = case.ok(Map::new());
+    let rows: BTreeSet<String> = resolved.rows.iter().map(|row| format!("{row:?}")).collect();
+    assert_eq!(rows, [crm, lib.clone(), tiny].iter().map(|row| format!("{row:?}")).collect());
+    let git = resolved.rows.iter().find(|row| row.name == "lib").expect("the lib row");
+    assert_eq!(git, &lib);
+}
+
+/// A kept package whose git edge names another version than the row of its identity is not whole: the edge names no
+/// row (`npm_lock_edge` of section 13), so the lock is not reused.
+#[test]
+fn a_git_edge_must_name_the_version_of_its_row() {
+    let (crm, mut lib) = git_lock();
+    lib.version = "2.0.0".to_owned();
+    let mut case = Case::new(Vec::new());
+    case.locked = vec![crm, lib, lock_row(None, "tiny", "1.0.0", "{}", "{}")];
+    case.kept = vec![PackageName::parse("crm").expect("package")];
+    case.packages.insert(name("@acme/crm"));
+    let refusal = case.refused(Map::new());
+    assert_eq!(refusal.code, "npm_metadata");
+    assert!(detail_has(&refusal, "not whole"), "{refusal:?}");
+}
+
+/// Two rows of one name and one git identity (a hand edit) are not sound: neither is kept, so the edge that names one
+/// of them is not whole.
+#[test]
+fn two_rows_of_one_git_identity_are_not_sound() {
+    let (crm, lib) = git_lock();
+    let mut other = lib.clone();
+    other.version = "2.0.0".to_owned();
+    let mut case = Case::new(Vec::new());
+    case.locked = vec![crm, other, lib, lock_row(None, "tiny", "1.0.0", "{}", "{}")];
+    case.kept = vec![PackageName::parse("crm").expect("package")];
+    case.packages.insert(name("@acme/crm"));
+    let refusal = case.refused(Map::new());
+    assert_eq!(refusal.code, "npm_metadata");
+    assert!(detail_has(&refusal, "not whole"), "{refusal:?}");
 }

@@ -214,6 +214,11 @@ export const docsNav: DocSection[] = [
                 description: 'Install packages from an npm registry.',
             },
             {
+                slug: 'packages-from-git',
+                label: 'Packages from git',
+                description: 'Install packages from a git repository, by commit.',
+            },
+            {
                 slug: 'packages-client-code',
                 label: 'Client code',
                 description: 'Add client code and help topics to a package.',

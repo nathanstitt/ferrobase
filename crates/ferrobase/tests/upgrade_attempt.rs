@@ -11,7 +11,8 @@ use std::time::Duration;
 use ferrobase::operator_http::RunBoard;
 use ferrobase::upgrade_settings::ResultJob;
 use ferrobase::upgrades::attempt::{
-    AttemptContext, AttemptEnd, BUSY_RETRY_MS, BoxFuture, Candidate, OpEnd, OpsError, UpgradeOps, attempt, in_major, mark_at_start,
+    AttemptContext, AttemptEnd, BUSY_RETRY_MS, BoxFuture, Candidate, Expected, GitCandidate, OpEnd, OpsError, UpgradeOps, attempt,
+    in_major, mark_at_start,
 };
 use ferrobase_auth::test_support::TestAuth;
 use ferrobase_data::Clock;
@@ -33,6 +34,8 @@ struct Script {
     /// By package name: the answers of its dry upgrade. An empty queue: no new version.
     dry_upgrade: BTreeMap<String, VecDeque<Result<Option<String>, OpsError>>>,
     dry_set: VecDeque<Result<(), OpsError>>,
+    /// The commits that each good dry run of the set picks for the packages from git.
+    dry_set_shas: BTreeMap<String, String>,
     run_set: VecDeque<Result<String, OpsError>>,
     wait_end: VecDeque<Result<OpEnd, OpsError>>,
     dry_downgrade: VecDeque<Result<(), OpsError>>,
@@ -64,11 +67,18 @@ impl FakeOps {
         {
             let mut script = ops.script();
             for (name, from, to) in moves {
-                script.installed.push(Candidate { name: (*name).to_string(), version: (*from).to_string() });
+                script.installed.push(Candidate { name: (*name).to_string(), version: (*from).to_string(), git: None });
                 script.dry_upgrade.entry((*name).to_string()).or_default().push_back(Ok(Some((*to).to_string())));
             }
         }
         ops
+    }
+
+    /// The package `name` at `from` from git, of the kind `git`, with the new version `to`.
+    fn git_package(&self, name: &str, from: &str, git: GitCandidate, to: &str) {
+        let mut script = self.script();
+        script.installed.push(Candidate { name: name.to_string(), version: from.to_string(), git: Some(git) });
+        script.dry_upgrade.entry(name.to_string()).or_default().push_back(Ok(Some(to.to_string())));
     }
 }
 
@@ -98,15 +108,24 @@ impl UpgradeOps for FakeOps {
         ready(script.dry_upgrade.get_mut(name).and_then(VecDeque::pop_front).unwrap_or(Err(error("not_an_upgrade"))))
     }
 
-    fn dry_set(&self, specs: &[String]) -> BoxFuture<Result<(), OpsError>> {
+    fn dry_set(&self, specs: &[String]) -> BoxFuture<Result<BTreeMap<String, String>, OpsError>> {
         let mut script = self.script();
         script.calls.push(format!("dry_set {}", specs.join(" ")));
-        ready(script.dry_set.pop_front().unwrap_or(Ok(())))
+        let shas = script.dry_set_shas.clone();
+        ready(script.dry_set.pop_front().unwrap_or(Ok(())).map(|()| shas))
     }
 
-    fn run_set(&self, specs: &[String], expect: BTreeMap<String, String>) -> BoxFuture<Result<String, OpsError>> {
+    /// The call text: `<name>=<version>`, then `#<installed commit>` and `><planned commit>` of a package from git.
+    fn run_set(&self, specs: &[String], expect: BTreeMap<String, Expected>) -> BoxFuture<Result<String, OpsError>> {
         let mut script = self.script();
-        let expect: Vec<String> = expect.iter().map(|(name, version)| format!("{name}={version}")).collect();
+        let expect: Vec<String> = expect
+            .iter()
+            .map(|(name, expected)| {
+                let sha = expected.sha.as_ref().map_or_else(String::new, |sha| format!("#{sha}"));
+                let to = expected.to_sha.as_ref().map_or_else(String::new, |sha| format!(">{sha}"));
+                format!("{name}={}{sha}{to}", expected.version)
+            })
+            .collect();
         script.calls.push(format!("run_set {} expect {}", specs.join(" "), expect.join(" ")));
         ready(script.run_set.pop_front().unwrap_or(Ok("op-up".to_string())))
     }
@@ -689,6 +708,79 @@ async fn a_job_of_a_package_that_is_not_installed_is_not_enqueued() {
     assert_eq!(warns.len(), 1, "{:?}", captured.events);
     assert_eq!(warns[0].level, tracing::Level::WARN);
     assert!(scene.jobs().is_empty());
+}
+
+const SHA: &str = "1111111111111111111111111111111111111111";
+/// The commit that the dry run of the set picks.
+const NEXT_SHA: &str = "2222222222222222222222222222222222222222";
+
+fn git(semver: bool, moving: bool) -> GitCandidate {
+    GitCandidate { semver, moving, unparsable: false, sha: SHA.to_string() }
+}
+
+/// A stored ref that does not parse is left out with its own reason and a warn line that holds no ref text; no dry run
+/// asks for it.
+#[tokio::test]
+async fn an_unparsable_ref_is_left_out_with_a_warn_line() {
+    let scene = scene().await;
+    let ops = FakeOps::upgrades(ONE);
+    ops.git_package("odd", "1.0.0", GitCandidate { unparsable: true, ..git(false, false) }, "1.1.0");
+    let window = scene.window();
+    let (captured, end) = capture_async(guarded(attempt(&scene.ctx, &ops, window))).await;
+    let outcome = scene.outcome(&end.expect("an attempt"));
+    assert_eq!(state(&outcome), (RunState::Done, None));
+    assert_eq!(result(&outcome)["leftOut"], json!([{"name": "odd", "from": "1.0.0", "reason": "git_ref_unparsable"}]));
+    assert_eq!(ops.count("dry_upgrade odd"), 0, "{:?}", ops.calls());
+    let warns: Vec<_> = captured.events.iter().filter(|event| event.field("event") == Some("auto_upgrade_git_ref_unparsable")).collect();
+    assert_eq!(warns.len(), 1, "{:?}", captured.events);
+    assert_eq!((warns[0].level, warns[0].field("package")), (tracing::Level::WARN, Some("odd")));
+}
+
+/// U3: a package from git on a branch is left out with `git_moving_ref`; one on a tag or a commit has no new version. No
+/// dry run asks for either.
+#[tokio::test]
+async fn a_branch_package_is_left_out() {
+    let scene = scene().await;
+    let ops = FakeOps::upgrades(ONE);
+    ops.git_package("branch", "1.0.0", git(false, true), "1.1.0");
+    ops.git_package("pinned", "1.0.0", git(false, false), "1.1.0");
+    let outcome = scene.run(&ops).await;
+    assert_eq!(state(&outcome), (RunState::Done, None));
+    assert_eq!(result(&outcome)["packages"], moved());
+    assert_eq!(result(&outcome)["leftOut"], json!([{"name": "branch", "from": "1.0.0", "reason": "git_moving_ref"}]));
+    assert_eq!((ops.count("dry_upgrade branch"), ops.count("dry_upgrade pinned")), (0, 0), "{:?}", ops.calls());
+    assert!(ops.calls().contains(&"dry_set crm@=1.1.0".to_string()), "{:?}", ops.calls());
+}
+
+/// R12: an equal version (of git: a new commit of the installed version) is never moved, of npm or of git.
+#[tokio::test]
+async fn an_equal_version_is_never_moved() {
+    let scene = scene().await;
+    let ops = FakeOps::upgrades(&[("crm", "1.0.0", "1.0.0")]);
+    ops.git_package("lib", "2.0.0", git(true, false), "2.0.0");
+    let outcome = scene.run(&ops).await;
+    assert_eq!(state(&outcome), (RunState::Done, None));
+    assert_eq!(result(&outcome), json!({"packages": [], "operation": null, "wayBack": null}));
+    assert_eq!((ops.count("dry_set"), ops.count("run_set")), (0, 0), "{:?}", ops.calls());
+}
+
+/// The way back of a move of a package from git is a downgrade to its installed commit; of npm to its installed version.
+#[tokio::test]
+async fn the_way_back_of_a_git_move_names_its_sha() {
+    let scene = scene().await;
+    let ops = FakeOps::default();
+    ops.git_package("crm", "1.0.0", git(true, false), "1.1.0");
+    ops.script().dry_set_shas.insert("crm".to_string(), NEXT_SHA.to_string());
+    swap_failed(&ops);
+    let outcome = scene.run(&ops).await;
+    assert_eq!(state(&outcome), (RunState::DoneWithErrors, Some("swap_failed")));
+    assert_eq!(result(&outcome)["packages"], moved());
+    assert_eq!(result(&outcome)["wayBack"], json!({"kind": "downgraded", "operation": "op-down"}));
+    let calls = ops.calls();
+    // The run expects the installed commit and the commit of the dry run of the set (M3).
+    assert!(calls.contains(&format!("run_set crm@=1.1.0 expect crm=1.0.0#{SHA}>{NEXT_SHA}")), "{calls:?}");
+    assert!(calls.contains(&format!("dry_downgrade crm@{SHA}")), "{calls:?}");
+    assert!(calls.contains(&format!("run_downgrade crm@{SHA}")), "{calls:?}");
 }
 
 #[test]

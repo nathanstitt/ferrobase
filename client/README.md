@@ -198,6 +198,16 @@ stop()
 
 This client speaks protocol 9. A server of protocol 8 refuses it, and a server of protocol 9 refuses a client of protocol 8.
 
+## Long ordered lists
+
+A live query with `orderBy` and `limit` can have a `limit` above 1000, and an infinite list (`useLiveInfiniteQuery`) can grow to any length. One server window holds at most 1000 rows, so the collection serves a longer list from a chain of windows, each after the end of the one before. It answers each next page and each repair after a live change from the windows that it holds, and adds a window only for the rows that they lack. A new window asks for as many rows as the chain holds, or more when more are needed, up to 1000. So a list of R rows takes about R / 1000 + 6 of the 100 subscriptions of the connection. The main README ("Ordered and limited queries") has the details.
+
+**Known limits.**
+
+- **A page that ends on null, with nulls first** (TanStack DB's default). TanStack DB then reads the whole collection, which fails with `too_many_rows` past 10 000 rows. Order with `{ nulls: 'last' }`, or filter out the null rows.
+- **A large tie.** More than 10 000 rows with one value of the first order field (a null included, with nulls last) fail with `too_many_rows`.
+- **The subscription limit.** One list holds at most about 90,000 loaded rows, and fewer when the connection has other subscriptions. Past that, a load fails with `too_many_subscriptions`.
+
 ## Connect now: `reconnectNow`
 
 After a close or a failed attempt, the connection waits before the next one (`RECONNECT_DELAYS_MS`: 250 ms up to 10 s, each ±20 %). `connection.reconnectNow()` ends that wait and connects now. Call it from a "Try again" button.

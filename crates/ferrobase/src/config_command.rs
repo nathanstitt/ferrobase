@@ -228,7 +228,7 @@ async fn secret_answer(command: &SecretCommand, common: &ConfigCommon, registry:
             Err(error) => return answer_failure("invalid_request", &format!("{error:#}")),
         },
     };
-    let inputs = DirectInputs::new(&common.app, &common.public_url, &common.env_file, &common.config, registry);
+    let inputs = DirectInputs::new(&common.app, &common.public_url, &common.env_file, &common.config, registry.clone());
     // A refusal that the CLI can decide makes nothing: not the data directory, not the lock, not a key file.
     if let Some(refusal) = refuse_before_send(command, &common.data, &inputs.secret_keys) {
         return refusal;
@@ -237,6 +237,10 @@ async fn secret_answer(command: &SecretCommand, common: &ConfigCommon, registry:
         Ok(line) => line,
         Err(error) => return answer_failure("invalid_request", &format!("{error:#}")),
     };
+    if let Err(refusal) = check_git_token(command, common, &registry, &line) {
+        scrub_secrets(&mut line);
+        return refusal;
+    }
     // Before the lock file or the database can be made; a `list` makes nothing.
     if wrote && let Err(answer) = secure_data(&common.data) {
         scrub_secrets(&mut line);
@@ -245,6 +249,30 @@ async fn secret_answer(command: &SecretCommand, common: &ConfigCommon, registry:
     let (answer, _lost) = send(&common.data, &line, &inputs).await;
     scrub_secrets(&mut line);
     answer
+}
+
+/// The refusal of a `set` of a `packages.gitTokens` item whose host a start would refuse (not built in, and no item of
+/// `packages.gitHosts`): the store would take it, and the next start or operation would fail on it. The hosts are those
+/// of the settings that this command reads (env, `.env` file, configuration file, stored settings); a server that
+/// starts later has its own environment, which can differ.
+fn check_git_token(command: &SecretCommand, common: &ConfigCommon, registry: &Registry, line: &Value) -> Result<(), Value> {
+    let SecretCommand::Set { key, .. } = command else { return Ok(()) };
+    let Some(item) = line["args"]["value"].as_str().filter(|_| key == "packages.gitTokens") else { return Ok(()) };
+    let start = AuthStart {
+        flags: common.public_url.iter().map(|url| ("http.publicUrl".to_string(), url.clone())).collect(),
+        env_file: common.env_file.clone(),
+        config: common.config.clone(),
+        ..AuthStart::default()
+    };
+    let layers = serve_settings::layers(&common.data, common.app.as_deref(), None, &start)
+        .map_err(|error| answer_failure("invalid_request", &format!("{error:#}")))?;
+    crate::npm_settings::check_git_token_item(&layers, registry, item).map_err(|error| {
+        let (code, message) = match error.downcast_ref::<crate::StartRefusal>() {
+            Some(refusal) => (refusal.code, refusal.message.clone()),
+            None => ("invalid_config", format!("{error:#}")),
+        };
+        answer_failure(code, &message)
+    })
 }
 
 /// The refusal of a `set` of a key that this binary does not read, and of a `set` or `remove` on a data directory that
@@ -813,7 +841,7 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
             Security::None => "none",
         })),
         "packages.npmRegistry" => plain(json!(crate::npm_settings::DEFAULT_REGISTRY)),
-        "packages.npmScopes" => plain(json!([])),
+        "packages.npmScopes" | "packages.gitHosts" => plain(json!([])),
         "packages.maxUnpackedMb" => plain(json!(crate::npm_settings::DEFAULT_MAX_UNPACKED_MB)),
         "mail.smtp.username" => plain(json!(mail.username)),
         "mail.smtp.timeoutSeconds" => plain(json!(mail.timeout_seconds)),

@@ -436,11 +436,12 @@ async fn a_dry_run_plans_and_leaves_nothing() {
     assert!(integrity.starts_with("sha512-"), "{value}");
     assert_eq!(
         npm["packages"],
-        json!([{"package": "crm", "npm": "@acme/crm", "version": "1.1.0", "integrity": integrity, "range": "^1", "reason": "asked"}]),
+        json!([{"package": "crm", "npm": "@acme/crm", "version": "1.1.0", "integrity": integrity, "range": "^1", "reason": "asked", "git": null}]),
         "{value}"
     );
     assert_eq!(npm["added"], json!([["@acme/crm", "1.1.0"], ["debug", "4.0.0"], ["ms", "2.1.0"], ["nanoid", "5.0.0"]]), "{value}");
     assert_eq!(npm["removed"], json!([]), "{value}");
+    assert_eq!(npm["gitFetches"], json!([]), "an npm plan lists no git fetch (RL9): {value}");
     assert_eq!(value["plan"]["up"], json!([["crm", "0001_init"], ["crm", "0002_note"]]), "{value}");
     assert!(!value.to_string().contains("resolved"), "the plan has no URL of a tarball: {value}");
     assert!(!value.to_string().contains("127.0.0.1"), "{value}");

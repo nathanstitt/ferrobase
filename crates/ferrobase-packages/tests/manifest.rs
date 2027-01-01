@@ -443,6 +443,55 @@ fn peer_sources_name_npm_packages_of_peers() {
     assert!(ok(&base()).peer_sources.is_empty());
 }
 
+/// D6, RL10: a value of `peerSources` is an npm name or a git spec of the command-line forms (a prefix is required).
+#[test]
+fn a_peer_source_may_be_a_git_spec() {
+    for spec in ["git+https://h/a/b#v1", "github:a/b"] {
+        assert_eq!(ok(&with_sources(json!({ "calendar": spec }))).peer_sources.get("calendar").map(String::as_str), Some(spec));
+    }
+    for spec in ["a/b", "git@h:a/b"] {
+        let error = refused(&with_sources(json!({ "calendar": spec })), "manifest_peer_sources");
+        assert_eq!(error.field, "peerSources.calendar", "{spec}");
+    }
+    let peers = json!({"ferrobase": "*", "cal": "^1", "cal2": "^1"});
+    let sources = json!({"cal": "github:a/b", "cal2": "github:a/b"});
+    let error = refused(&with(&[("peerVersions", peers), ("peerSources", sources)]), "manifest_peer_sources");
+    assert_eq!(error.field, "peerSources.cal2");
+    assert!(error.message.contains("have one git spec github:a/b"), "{}", error.message);
+}
+
+/// Two spellings of one host, repo and directory are one git source, at any commit.
+#[test]
+fn two_peer_sources_with_one_git_repo_are_refused() {
+    let two = |first: &str, second: &str| {
+        let peers = json!({"ferrobase": "*", "cal": "^1", "cal2": "^1"});
+        with(&[("peerVersions", peers), ("peerSources", json!({"cal": first, "cal2": second}))])
+    };
+    for (first, second) in [
+        ("github:a/b", "GITHUB:a/b"),
+        ("github:a/b", "git+https://github.com/a/b"),
+        ("github:a/b", "git+https://GitHub.com/A/B.git"),
+        ("github:a/b#v1", "github:a/b#v2"),
+        ("github:a/b#path:p", "git+https://github.com/a/b#v1::path:p"),
+        ("git+https://h/a/b", "git+https://H:443/a/b.git"),
+    ] {
+        let error = refused(&two(first, second), "manifest_peer_sources");
+        assert_eq!(error.field, "peerSources.cal2", "{first} {second}");
+        assert!(error.message.contains(&format!("have one git spec {second}")), "{}", error.message);
+    }
+    // The twins: another repo, directory, forge or port, and a case that the host does not fold.
+    for (first, second) in [
+        ("github:a/b", "github:a/c"),
+        ("github:a/b#path:p", "github:a/b#path:q"),
+        ("github:a/b#path:p", "github:a/b"),
+        ("github:a/b", "gitlab:a/b"),
+        ("git+https://h/a/b", "git+https://h:8443/a/b"),
+        ("git+https://h/a/b", "git+https://h/A/b"),
+    ] {
+        assert_eq!(ok(&two(first, second)).peer_sources.len(), 2, "{first} {second}");
+    }
+}
+
 /// Final review I2: two keys of `peerSources` with one npm name are refused, and the message names both keys. The build
 /// takes the first optional peer that matches and `ferrobase types` the last, so a duplicate would give two answers.
 #[test]
@@ -453,9 +502,12 @@ fn two_peer_sources_with_one_npm_name_are_refused() {
     let value = with(&[("peerVersions", peers.clone()), ("optionalPeers", optional.clone()), ("peerSources", sources)]);
     let error = refused(&value, "manifest_peer_sources");
     assert_eq!(error.field, "peerSources.cal2");
-    for text in ["\"cal\"", "\"cal2\"", "@a/cal"] {
+    // The text of npm before git.
+    for text in ["\"cal\"", "\"cal2\"", "have one npm name @a/cal"] {
         assert!(error.message.contains(text), "{text} is not in {}", error.message);
     }
+    let error = refused(&with_sources(json!({"ferrobase": "@a/x"})), "manifest_peer_sources");
+    assert!(error.message.contains("ferrobase is not a package; it has no npm name"), "{}", error.message);
 
     // The twin: one npm name each.
     let sources = json!({"cal": "@a/cal", "cal2": "@a/cal2"});

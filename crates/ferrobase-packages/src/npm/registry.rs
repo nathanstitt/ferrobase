@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "test-support")]
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_js::{EgressGuard, EgressLookupError, EgressRefused};
@@ -28,7 +29,7 @@ use super::{NpmError, NpmName, clip, parse_scope};
 pub const MAX_PACKUMENT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The most redirects that one request follows.
-const MAX_REDIRECTS: usize = 5;
+pub(crate) const MAX_REDIRECTS: usize = 5;
 /// The packument fetches of one client that run at one time.
 const PACKUMENT_PERMITS: usize = 8;
 /// The tarball fetches of one client that run at one time: a tarball body is held whole (pre-flight F5).
@@ -206,7 +207,7 @@ fn registry_url(text: &str, what: &str) -> Result<Url, NpmError> {
 }
 
 /// True when the host of `url` is a loopback host.
-fn is_loopback(url: &Url) -> bool {
+pub(crate) fn is_loopback(url: &Url) -> bool {
     match url.host() {
         Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
@@ -217,7 +218,7 @@ fn is_loopback(url: &Url) -> bool {
 
 /// The lower-case host (an IPv6 host in brackets) and the explicit port of a `packages.npmTokens` item. `None` when
 /// `item` is not `host[:port]`.
-fn host_item(item: &str) -> Option<(String, Option<u16>)> {
+pub(crate) fn host_item(item: &str) -> Option<(String, Option<u16>)> {
     if item.is_empty() || item.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '?' | '#')) {
         return None;
     }
@@ -231,7 +232,7 @@ fn host_item(item: &str) -> Option<(String, Option<u16>)> {
 }
 
 /// The key of `host_tokens`: `host` for an item with no port, else `host:port`.
-fn host_key(host: &str, port: Option<u16>) -> String {
+pub(crate) fn host_key(host: &str, port: Option<u16>) -> String {
     match port {
         Some(port) => format!("{host}:{port}"),
         None => host.to_string(),
@@ -251,7 +252,7 @@ pub fn host_token_key(item: &str) -> Option<String> {
 }
 
 /// True when `a` and `b` have the same scheme, the same host (in lower case) and the same port.
-fn same_origin(a: &Url, b: &Url) -> bool {
+pub(crate) fn same_origin(a: &Url, b: &Url) -> bool {
     a.scheme() == b.scheme()
         && a.host_str().map(str::to_ascii_lowercase) == b.host_str().map(str::to_ascii_lowercase)
         && a.port_or_known_default() == b.port_or_known_default()
@@ -268,7 +269,7 @@ pub struct FetchError {
 }
 
 impl FetchError {
-    fn new(code: &'static str, message: impl Into<String>) -> FetchError {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> FetchError {
         FetchError { code, message: message.into() }
     }
 }
@@ -310,7 +311,8 @@ pub struct HttpRegistry {
     settings: RegistrySettings,
     guard: EgressGuard,
     packument_permits: Semaphore,
-    tarball_permits: Semaphore,
+    /// Shared with the archive fetches of git ([`HttpRegistry::tarball_permits`]).
+    tarball_permits: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for HttpRegistry {
@@ -331,16 +333,24 @@ impl HttpRegistry {
         #[cfg(feature = "test-support")]
         let (guard, registry_guard) =
             (guard.with_hosts(settings.test_hosts.clone()), registry_guard.with_hosts(settings.test_hosts.clone()));
-        let client = http_client(guard.clone())?;
-        let registry_client = http_client(registry_guard)?;
+        // `usize::MAX` is the default of reqwest: the registry client keeps its idle connections.
+        let client = http_client("npm", guard.clone(), "npm_fetch_failed", usize::MAX)?;
+        let registry_client = http_client("npm", registry_guard, "npm_fetch_failed", usize::MAX)?;
         Ok(HttpRegistry {
             client,
             registry_client,
             settings,
             guard,
             packument_permits: Semaphore::new(PACKUMENT_PERMITS),
-            tarball_permits: Semaphore::new(TARBALL_PERMITS),
+            tarball_permits: Arc::new(Semaphore::new(TARBALL_PERMITS)),
         })
+    }
+
+    /// The permits of the tarball fetches. The archive fetches of git take the same permits, so that at most two whole
+    /// bodies are held at one time.
+    #[must_use]
+    pub fn tarball_permits(&self) -> Arc<Semaphore> {
+        self.tarball_permits.clone()
     }
 
     /// The hop rule of ruling 13 for a request of `name` to `url`, with the guard. Feature `test-support`.
@@ -416,7 +426,7 @@ impl HttpRegistry {
                 value.set_sensitive(true);
                 request = request.header(AUTHORIZATION, value);
             }
-            let response = request.send().await.map_err(|error| transport(&what, &error))?;
+            let response = request.send().await.map_err(|error| transport("npm_fetch_failed", &what, &error))?;
             let status = response.status();
             if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
                 if redirects == MAX_REDIRECTS {
@@ -432,7 +442,7 @@ impl HttpRegistry {
             }
             return match status.as_u16() {
                 200..=299 => {
-                    let body = read_body(response, limit, &what).await?;
+                    let body = read_body(response, limit, &what, "npm_fetch_failed", "npm_too_large").await?;
                     tracing::debug!(name = name.as_str(), kind = kind.label(), bytes = body.len(), "npm_fetch");
                     Ok(body)
                 }
@@ -459,16 +469,18 @@ fn host_of(url: &Url) -> String {
     }
 }
 
-/// A client with `guard` as its resolver.
-fn http_client(guard: EgressGuard) -> Result<reqwest::Client, NpmError> {
+/// The `npm` or `git` client with `guard` as its resolver that keeps at most `max_idle` idle connections of a host;
+/// `code` is the code of its error.
+pub(crate) fn http_client(name: &str, guard: EgressGuard, code: &'static str, max_idle: usize) -> Result<reqwest::Client, NpmError> {
     let builder = reqwest::Client::builder()
         .no_proxy()
+        .pool_max_idle_per_host(max_idle)
         .http1_only()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .dns_resolver(std::sync::Arc::new(guard));
-    let failed = |error: &dyn std::fmt::Display| NpmError::new("npm_fetch_failed", format!("the npm HTTP client did not start: {error}"));
+    let failed = |error: &dyn std::fmt::Display| NpmError::new(code, format!("the {name} HTTP client did not start: {error}"));
     ferrobase_client_tls::ring_tls(builder, &ferrobase_client_tls::Roots::System, ferrobase_client_tls::Alpn::Http1)
         .map_err(|error| failed(&error))?
         .build()
@@ -476,12 +488,12 @@ fn http_client(guard: EgressGuard) -> Result<reqwest::Client, NpmError> {
 }
 
 /// The error of a request that did not get an answer: a reason with no URL. A refusal of the guard in the client's
-/// resolver (an address that turned private after `check_hop`) names the host.
-fn transport(what: &str, error: &reqwest::Error) -> FetchError {
+/// resolver (an address that turned private after `check_hop`) names the host. `code` is the code of the error.
+pub(crate) fn transport(code: &'static str, what: &str, error: &reqwest::Error) -> FetchError {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(cause) = source {
         if let Some(refused) = cause.downcast_ref::<EgressRefused>() {
-            return FetchError::new("npm_fetch_failed", format!("{what}: the address of {} is not public", clip(refused.host())));
+            return FetchError::new(code, format!("{what}: the address of {} is not public", clip(refused.host())));
         }
         source = cause.source();
     }
@@ -492,17 +504,23 @@ fn transport(what: &str, error: &reqwest::Error) -> FetchError {
     } else {
         "the transfer failed"
     };
-    FetchError::new("npm_fetch_failed", format!("{what}: {reason}"))
+    FetchError::new(code, format!("{what}: {reason}"))
 }
 
-/// The body of `response`, read as a stream; more than `limit` bytes is `npm_too_large`.
-async fn read_body(response: reqwest::Response, limit: u64, what: &str) -> Result<Vec<u8>, FetchError> {
+/// The body of `response`, read as a stream: more than `limit` bytes is `too_large`, a failed transfer is `failed`.
+pub(crate) async fn read_body(
+    response: reqwest::Response,
+    limit: u64,
+    what: &str,
+    failed: &'static str,
+    too_large: &'static str,
+) -> Result<Vec<u8>, FetchError> {
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| transport(what, &error))?;
+        let chunk = chunk.map_err(|error| transport(failed, what, &error))?;
         if append_capped(&mut body, &chunk, limit).is_err() {
-            return Err(FetchError::new("npm_too_large", format!("{what}: the body is larger than {limit} bytes")));
+            return Err(FetchError::new(too_large, format!("{what}: the body is larger than {limit} bytes")));
         }
     }
     Ok(body)
@@ -567,7 +585,7 @@ mod tests {
             .with_test_hosts(vec![("private.example.test".to_string(), private)]);
         let registry = HttpRegistry::new(settings).unwrap();
         let error = registry.client.get("https://private.example.test/x.tgz").send().await.unwrap_err();
-        let refusal = transport("the tarball of x", &error);
+        let refusal = transport("npm_fetch_failed", "the tarball of x", &error);
         assert_eq!(refusal.code, "npm_fetch_failed");
         assert!(refusal.message.contains("private.example.test is not public"), "{refusal}");
     }

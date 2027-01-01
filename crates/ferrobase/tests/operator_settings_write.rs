@@ -530,10 +530,13 @@ fn the_refusals_come_in_their_order() {
     let root = root(&app);
     let answer = put(&app, &root, "nope.key", json!(1));
     assert_eq!(answer_code(&answer), (404, "unknown_setting"), "{}", answer.1);
-    for key in ["operator.permissions", "upgrades.resultJob", "packages.npmTokens", "backup.dir"] {
-        for answer in [put(&app, &root, key, json!("x")), delete(&app, &root, key)] {
+    let keys =
+        ["operator.permissions", "upgrades.resultJob", "packages.npmTokens", "packages.gitTokens", "packages.gitHosts", "backup.dir"];
+    for key in keys {
+        for answer in [put(&app, &root, key, json!("x")), put(&app, &root, key, json!(["git.example=gitea"])), delete(&app, &root, key)] {
             assert_eq!(answer_code(&answer), (403, "setting_not_writable"), "{key}: {}", answer.1);
         }
+        assert_eq!(stored(&app, key), None, "{key}");
     }
     for key in [format!("pkg.{}", "a".repeat(300)), "a%2Fb".to_string()] {
         let answer = put(&app, &root, &key, json!(1));

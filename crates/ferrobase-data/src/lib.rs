@@ -122,7 +122,7 @@ pub use order::{
     Direction, Extent, MAX_LIMIT, MAX_ORDER_TERMS, Nulls, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, compare_rows,
     effective_filter, server_code_order, window_range,
 };
-pub use package_lock::LockRow;
+pub use package_lock::{GitIdentity, LockRow};
 pub use packages::{PackageAccess, PackageRow};
 pub use raw_sql::{
     ALLOWED_SQL_FUNCTIONS, DENIED_SQL_FUNCTIONS, MAX_SQL_RESULT_BYTES, MAX_SQL_TEXT_BYTES, SqlRow, SqlScope, SqlValue, TOTAL_SQL_FUNCTIONS,
