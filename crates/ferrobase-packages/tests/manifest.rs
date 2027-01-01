@@ -457,6 +457,7 @@ fn a_peer_source_may_be_a_git_spec() {
     let sources = json!({"cal": "github:a/b", "cal2": "github:a/b"});
     let error = refused(&with(&[("peerVersions", peers), ("peerSources", sources)]), "manifest_peer_sources");
     assert_eq!(error.field, "peerSources.cal2");
+    assert!(error.message.contains("have one git spec github:a/b"), "{}", error.message);
 }
 
 /// Final review I2: two keys of `peerSources` with one npm name are refused, and the message names both keys. The build
@@ -469,7 +470,8 @@ fn two_peer_sources_with_one_npm_name_are_refused() {
     let value = with(&[("peerVersions", peers.clone()), ("optionalPeers", optional.clone()), ("peerSources", sources)]);
     let error = refused(&value, "manifest_peer_sources");
     assert_eq!(error.field, "peerSources.cal2");
-    for text in ["\"cal\"", "\"cal2\"", "@a/cal"] {
+    // The text of npm before git.
+    for text in ["\"cal\"", "\"cal2\"", "have one npm name @a/cal"] {
         assert!(error.message.contains(text), "{text} is not in {}", error.message);
     }
 

@@ -322,7 +322,10 @@ fn refusals() {
     let integrity = Integrity::of_bytes(&tgz);
     case.store().put(&integrity, &tgz, &LIMITS).expect("put the tarball");
     match case.materialize(&[row("linked", "1.0.0", &integrity.to_sri(), "{}", "{}")]) {
-        Err(ModulesError::NotAPackage(label)) => assert_eq!(label, "linked@1.0.0"),
+        Err(error @ ModulesError::NotAPackage(_)) => {
+            // The text of npm before git.
+            assert_eq!(error.to_string(), "npm_not_a_package: the tarball of linked@1.0.0 has no package.json that is a file");
+        }
         other => panic!("expected npm_not_a_package, got {other:?}"),
     }
     assert!(entries(&case).is_empty(), "{:?}", entries(&case));

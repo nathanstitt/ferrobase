@@ -167,7 +167,11 @@ fn host_tokens<'a>(key: &str, items: &'a [Zeroizing<String>]) -> anyhow::Result<
             return Err(crate::invalid_config(format!("the setting {key}: {} has no token", item_name(index, host))));
         }
         if token.contains(char::is_control) {
-            let name = item_name(index, host);
+            // The text of npm before git: `the token of "<host>"`.
+            let name = match ferrobase_packages::npm::host_token_key(host) {
+                Some(_) => format!("\"{}\"", clipped(host)),
+                None => format!("item {}", index + 1),
+            };
             return Err(crate::invalid_config(format!("the setting {key}: the token of {name} holds a control character")));
         }
         // The one key that the secret store uses: `h` and `h:443` are one host.
@@ -251,5 +255,16 @@ mod tests {
         let items = ["localhost:443=a", "localhost=b"].map(|item| zeroize::Zeroizing::new(item.to_owned()));
         assert_eq!(super::host_tokens("packages.gitTokens", &items).map(|found| found.len()).ok(), Some(2));
         assert!(super::host_tokens("packages.npmTokens", &items).is_err(), "one npm host");
+    }
+
+    /// The texts of an npm token item are the texts of npm before git.
+    #[test]
+    fn an_npm_token_item_keeps_its_text() {
+        let text = |item: &str| {
+            let items = [zeroize::Zeroizing::new(item.to_owned())];
+            super::host_tokens("packages.npmTokens", &items).err().map_or_else(String::new, |error| error.to_string())
+        };
+        assert!(text("h.example=a\u{1}b").contains("packages.npmTokens: the token of \"h.example\" holds a control character"));
+        assert!(text("h.example=").contains("packages.npmTokens: the item of \"h.example\" has no token"));
     }
 }
