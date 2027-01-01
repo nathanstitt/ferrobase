@@ -1,8 +1,7 @@
 //! The follow handle of a Rust package on a real binary (plan mail-1b, Task 6, rulings 11 and 12): the routes `follow` of
 //! the test package `fbtest` start a task that calls `cx.follow(after).next()` on `ferrobase-test serve` and keep each
-//! batch. A follow gives the changes of the package's own collections and of `user_groups` and `group_members`, not of
-//! `users`; with no change, `next` waits for a commit. The tests of the read are in
-//! `crates/ferrobase-data/tests/follow.rs`.
+//! batch. A follow gives the changes of the package's own collections and of `user_groups`, `group_members` and `users`;
+//! with no change, `next` waits for a commit. The tests of the read are in `crates/ferrobase-data/tests/follow.rs`.
 //!
 //! Test rules: no sleep, no poll, no time bound but `HANG_GUARD` on a failure path, no random input. A test waits on the
 //! ready line, on the answer of a socket and on the follow route, which answers when the task reached the counts that the
@@ -108,8 +107,8 @@ fn changes(seen: &Value) -> Vec<(String, String)> {
 }
 
 /// F5 `a_package_follows_group_writes`: fbtest follows from the newest number; an admin adds bob to a group through sync,
-/// the operator changes the role of bob, and the admin writes an item. The batches have the `group_members` row and the item,
-/// and no change of `users`.
+/// the operator changes the role of bob, and the admin writes an item. The batches have the `group_members` row, the
+/// `users` row of bob (G203) and the item.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_package_follows_group_writes() {
     let (app, data) = (fbtest_app(), ferrobase_testlog::private_tempdir());
@@ -134,7 +133,7 @@ async fn a_package_follows_group_writes() {
     let changes = changes(&seen);
     assert!(changes.contains(&("group_members".to_string(), test_id("m-bob"))), "the membership: {changes:?}");
     assert!(changes.contains(&("fbtest/items".to_string(), test_id("item-1"))), "the item: {changes:?}");
-    assert!(changes.iter().all(|(collection, _)| collection != "users"), "no change of users: {changes:?}");
+    assert!(changes.contains(&("users".to_string(), test_id("bob"))), "the role change of bob: {changes:?}");
     assert!(!changes.iter().any(|(_, id)| *id == test_id("team-a")), "the group was written before the follow: {changes:?}");
 }
 

@@ -136,13 +136,25 @@ fn open_audited() -> Fx {
     open_with(schema)
 }
 
+/// [`open`] with `writes.maxChangeBytes` = `cap`.
+fn open_capped(cap: u64) -> Fx {
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE).unwrap();
+    schema.merge(Schema::from_compiled(&name("notes"), NOTES).unwrap()).unwrap();
+    open_with_cap(schema, cap)
+}
+
 fn open_with(schema: Schema) -> Fx {
+    open_with_cap(schema, Options::default().max_change_bytes)
+}
+
+fn open_with_cap(schema: Schema, cap: u64) -> Fx {
     let dir = ferrobase_testlog::private_tempdir();
     let commits: Arc<Mutex<Vec<Arc<Commit>>>> = Arc::default();
     let seen = commits.clone();
     let options = Options {
         on_commit: Box::new(move |commit| seen.lock().unwrap().push(commit)),
         durability: ferrobase_data::Durability::Off,
+        max_change_bytes: cap,
         ..Options::default()
     };
     let db = open_at(dir.path(), schema, options);
@@ -698,6 +710,66 @@ fn a_failure_rolls_everything_back() {
         assert!(!error.to_string().contains("secret"), "{error}");
         assert!(!ran);
         assert_eq!(fx.snapshot(), before);
+    }
+}
+
+/// The update of the title of `n1` to 8,192 bytes: over a cap of 4,096 changed bytes.
+fn big_title() -> Op {
+    let set = row(&[("title", text(&"x".repeat(8_192)))]);
+    Op::Update { collection: notes("notes"), id: id("n1").into(), set }
+}
+
+/// Ruling 26 (G226): a step whose write goes over `writes.maxChangeBytes` fails the delete with `write_too_large`, not
+/// `offboard_failed`: when the step gives the error back, and when it ignores it.
+#[test]
+fn a_step_over_the_change_cap_gives_write_too_large() {
+    let fx = open_capped(4_096);
+    let before = fx.snapshot();
+    let gives_back = step("a", |tx, _| {
+        tx.write(vec![big_title()]).map_err(OffboardError::from)?;
+        Ok(OffboardCounts::new())
+    });
+    let ignores = step("a", |tx, _| {
+        let _ = tx.write(vec![big_title()]);
+        Ok(counts(&[("moved", 1)]))
+    });
+    for (variant, plan) in [("gives back", rust_plan(vec![gives_back])), ("ignores", rust_plan(vec![ignores]))] {
+        let (result, ran) = full_write(&fx, plan);
+        let error = result.unwrap_err();
+        assert!(matches!(error, WriteError::TooLarge { .. }), "{variant}: {error:?}");
+        assert_eq!(error.code(), "write_too_large", "{variant}");
+        assert!(!ran, "{variant}");
+        assert_eq!(fx.snapshot(), before, "{variant}");
+    }
+}
+
+/// Ruling 26 (G226): a JS offboard hook whose write goes over `writes.maxChangeBytes` fails the delete with
+/// `write_too_large`: when the hook ignores the failed write, and when it throws after it.
+#[test]
+fn a_js_step_over_the_change_cap_gives_write_too_large() {
+    let fx = open_capped(4_096);
+    let before = fx.snapshot();
+    let write = |tx: &mut dyn TxServer, session: &mut dyn HookSession| {
+        let request = TxRequest::Write { authority: Authority::Full, ops: vec![big_title()], records: false };
+        tx.serve(request, session)
+    };
+    let ignores = script(move |_, tx, session, _| {
+        let reply = write(tx, session);
+        assert!(matches!(reply, TxReply::Failed(_)), "{reply:?}");
+        Ok(HookReply::Done)
+    });
+    let throws = script(move |_, tx, session, _| {
+        write(tx, session);
+        Err(HookError::Threw { message: "the write failed".into(), stack: String::new() })
+    });
+    for (variant, main) in [("ignores", ignores), ("throws", throws)] {
+        let (plan, _) = js_plan(Vec::new(), main, None);
+        let (result, ran) = full_write(&fx, plan);
+        let error = result.unwrap_err();
+        assert!(matches!(error, WriteError::TooLarge { .. }), "{variant}: {error:?}");
+        assert_eq!(error.code(), "write_too_large", "{variant}");
+        assert!(!ran, "{variant}");
+        assert_eq!(fx.snapshot(), before, "{variant}");
     }
 }
 

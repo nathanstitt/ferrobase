@@ -9,6 +9,7 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 
 use ::bytes::Bytes;
 use serde_json::{Value, json};
@@ -24,6 +25,12 @@ pub const MAX_INPUT_BYTES: u64 = 256 * 1024 * 1024;
 /// hold a larger model, so a larger one is `convert_failed` before any copy into JS. A Rust package is not under this
 /// limit.
 pub const MAX_JS_MODEL_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The time that a conversion of server code keeps free before the wall end of its call (ruling 27 of lane mail-gaps,
+/// G222): the conversion waits for a place of the service at most the rest of the call less this margin (and at most
+/// `convert.waitMs`), so its `server_busy` comes before the wall limit ends the call, and the call can still catch it.
+/// A rest at or below the margin gives a wait of zero: one try, then `server_busy`.
+pub const CONVERT_BUSY_MARGIN: Duration = Duration::from_secs(1);
 
 /// The fixed message of a `read` answer whose model is over `MAX_JS_MODEL_BYTES`.
 const MODEL_TOO_LARGE: &str = "the model is over the limit of 8388608 bytes for server code";
@@ -142,8 +149,9 @@ pub type ConvertFuture = Pin<Box<dyn Future<Output = Result<ConvertReply, (&'sta
 
 /// The convert service of server code; the binary gives it (`AppConvertService`).
 pub trait AppConvert: Send + Sync {
-    /// Runs one conversion.
-    fn convert(&self, call: ConvertCall) -> ConvertFuture;
+    /// Runs one conversion. It waits for a place of the service at most `wait` (and at most `convert.waitMs`), then it
+    /// is `server_busy`.
+    fn convert(&self, call: ConvertCall, wait: Duration) -> ConvertFuture;
 }
 
 /// A request that passed the checks that need no service: the work that answers it, with the text and the buffer of the
@@ -391,9 +399,11 @@ pub(crate) fn prepare(kind: SideKind, text: &str, bytes: Option<Bytes>, context:
             "a call has too many conversions, mails or fetches in flight: wait for one to end before the next conversion",
         )
     })?;
+    // Ruling 27 of lane mail-gaps (G222): the wait comes from the wall end of the call, read now, never from the request.
+    let wait = context.call_end.rest().saturating_sub(CONVERT_BUSY_MARGIN);
     Ok(Box::pin(async move {
         let _held = permit;
-        match convert.convert(call).await {
+        match convert.convert(call, wait).await {
             Ok(reply) => match store {
                 Some((files, store)) => {
                     let output = Bytes::from(reply.bytes.unwrap_or_default());

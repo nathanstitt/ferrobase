@@ -765,7 +765,8 @@ pub trait RustPackage: Send + Sync + 'static {
     ///
     /// [`OffboardError::Refused`] refuses the delete (`offboard_refused` with the code and the message);
     /// [`OffboardError::Failed`] fails it (`offboard_failed`; the cause goes to the log only). Each refused read or write
-    /// of `cx` also fails the delete. Nothing of the delete commits.
+    /// of `cx` also fails the delete; a write over `writes.maxChangeBytes` fails it with `write_too_large` (413). Nothing
+    /// of the delete commits.
     fn offboard(&self, _cx: &mut OffboardContext<'_, '_>) -> Result<OffboardCounts, OffboardError> {
         Ok(OffboardCounts::new())
     }
@@ -1036,8 +1037,8 @@ impl PackageContext {
         self
     }
 
-    /// The changes of the package's collections and of `user_groups` and `group_members` after `after` (ruling 11); not of
-    /// `users`. `None` when the binary gave no database.
+    /// The changes of the package's collections and of `user_groups`, `group_members` and `users` after `after` (ruling
+    /// 11; G203). `None` when the binary gave no database.
     #[must_use]
     pub fn follow(&self, after: u64) -> Option<Follow> {
         self.follow.as_ref().map(|database| Follow::new(database.clone(), &self.package, after))

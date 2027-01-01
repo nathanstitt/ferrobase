@@ -169,17 +169,20 @@ fn addresses(batch: &ChangeBatch) -> Vec<String> {
     batch.changes.iter().map(|change| change.collection.to_string()).collect()
 }
 
-/// M6: the follow of `fb` has its own collection and the core groups; not `users`, and not `fbx/items`, whose package name
-/// starts with `fb`.
+/// M6: the follow of `fb` has its own collection, the core groups and `users`; not `fbx/items`, whose package name starts
+/// with `fb`.
 #[tokio::test]
-async fn the_follow_has_its_own_collections_and_the_groups() {
+async fn the_follow_has_its_own_collections_and_the_groups_and_users() {
     let fx = open();
     let mut follow = fx.follow();
     let names: Vec<String> = follow.collections().iter().map(ToString::to_string).collect();
-    assert_eq!(names, ["group_members", "user_groups", "fb/items"]);
-    fx.write(vec![item("fbx/items", "x-1"), item("fb/items", "i-1")]);
+    assert_eq!(names, ["group_members", "user_groups", "users", "fb/items"]);
+    let user: Row = [("id".to_string(), text(&test_id("u-1"))), ("name".to_string(), text("u"))].into_iter().collect();
+    let user = Op::Insert { collection: CollectionName::parse("users").unwrap(), row: user };
+    fx.write(vec![item("fbx/items", "x-1"), user, item("fb/items", "i-1")]);
     let batch = next(&mut follow).await.unwrap();
-    assert_eq!(addresses(&batch), ["fb/items"]);
+    let changed: BTreeSet<String> = addresses(&batch).into_iter().collect();
+    assert_eq!(changed, BTreeSet::from(["fb/items".to_string(), "users".to_string()]));
 }
 
 /// I2: an operation that adds a collection of the package gives `CollectionsChanged` at the next `next`, also when a
@@ -197,7 +200,7 @@ async fn an_added_collection_changes_the_set() {
     fx.write(vec![item("fb/items", "i-1")]);
     assert_eq!(next(&mut follow).await, Err(FollowError::CollectionsChanged));
     let names: Vec<String> = fx.follow().collections().iter().map(ToString::to_string).collect();
-    assert_eq!(names, ["group_members", "user_groups", "fb/items", "fb/notes"]);
+    assert_eq!(names, ["group_members", "user_groups", "users", "fb/items", "fb/notes"]);
 }
 
 /// I2: an operation that removes a followed collection gives `CollectionsChanged`, not a storage error.

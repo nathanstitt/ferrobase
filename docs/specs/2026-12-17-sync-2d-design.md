@@ -760,7 +760,7 @@ A small core service in the crate `ferrobase-convert`. It converts files with om
 - The worker sets its own limits first, before it reads a byte: address space `convert.memoryMb` (1,024), CPU time `convert.cpuMs` (60,000), file size (the output limit). The limits come from the worker, so the server needs no `pre_exec` and no `unsafe` code.
 - The worker has no network. It uses only the byte APIs of omnidoc (`open_bytes`, `open_bytes_as`), never `open_url`. On Linux it installs a seccomp filter that refuses `socket` and `connect`.
 - Input and output go through the pipes, in frames with a length. The service kills the worker after `convert.timeoutMs` (120,000) of wall time. omnidoc has no cancellation, so a kill is the only stop.
-- At most `convert.workers` (2) workers run at once. A call waits for a place, at most `convert.waitMs` (30,000); then `server_busy`.
+- At most `convert.workers` (2) workers run at once. A call waits for a place, at most `convert.waitMs` (10,000 (lane mail-gaps, G222)); then `server_busy`. A conversion of server code also stops its wait 1 s before the wall limit of its call.
 - A crash, a kill or a limit gives `convert_failed`. A format that omnidoc cannot read or write gives `unsupported_format`.
 - This is the model of the mail package for hostile MIME. No such process exists on `main` yet, so 2d-4 builds the worker command, and the mail package uses it too.
 
@@ -837,7 +837,7 @@ Keys follow the configuration registry of 1e-1. Each is a deployment value with 
 | `yjs.appendDelayMs` | 30 000 | Default pause before an after-append job |
 | `yjs.textDelayMs` | 10 000 | Pause before text extraction |
 | `convert.workers` | 2 | Converter processes at once |
-| `convert.waitMs` | 30 000 | Longest wait for a converter place |
+| `convert.waitMs` | 10,000 (lane mail-gaps, G222) | Longest wait for a converter place |
 | `convert.memoryMb` | 1 024 | Address space of one converter process |
 | `convert.cpuMs` | 60 000 | CPU time of one converter process |
 | `convert.timeoutMs` | 120 000 | Wall time before the service kills a converter process |

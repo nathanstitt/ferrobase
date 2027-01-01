@@ -96,7 +96,10 @@ pub(crate) async fn read_row(inst: &Arc<MailInstance>, caller: &BearerCaller, id
         Ok(Ok(Some(row))) => Ok(row),
         Ok(Ok(None)) => Err(Box::new(not_found())),
         Ok(Err(fault)) => Err(Box::new(read_fault(&fault, id))),
-        Err(_) => Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "server_busy")),
+        Err(_) => {
+            tracing::warn!(event = "mail_message_read_failed", code = "mail_task_failed", id = id, "the message read did not end");
+            Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "server_busy"))
+        }
     }
 }
 

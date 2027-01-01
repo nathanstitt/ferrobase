@@ -42,6 +42,7 @@ const THREADS: &str = "mailproto/threads";
 const FOLDERS: &str = "mailproto/folders";
 const STATES: &str = "mailproto/states";
 const THREAD_STATES: &str = "mailproto/thread_states";
+const PROFILES: &str = "mailproto/profiles";
 
 const LIMITS: ParseLimits = ParseLimits { max_parts: 256, max_text_bytes: 1 << 20, max_message_bytes: 26_214_400 };
 const LIMIT: u64 = 26_214_400;
@@ -95,6 +96,7 @@ async fn batches_through(receiver: &mut broadcast::Receiver<Arc<ChangeBatch>>, s
 enum Table {
     States,
     Domains,
+    Users,
 }
 
 struct Fx {
@@ -165,6 +167,7 @@ impl Fx {
             let sql = match table {
                 Table::States => "SELECT _seq FROM mailproto_states WHERE id = ?1",
                 Table::Domains => "SELECT _seq FROM mailproto_domains WHERE id = ?1",
+                Table::Users => "SELECT _seq FROM users WHERE id = ?1",
             };
             conn.query_row(sql, [id], |row| row.get::<_, i64>(0))
         });
@@ -504,6 +507,35 @@ async fn a_new_mailbox_reconciles() {
     started.stop().await;
 }
 
+/// FW2 (G203): a new user gives a reconcile run from the follow, which makes the profile and the personal mailbox of the
+/// user. The twin: a state row alone, before the user, gives no run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_user_reconciles() {
+    let fx = fixture().await;
+    let started = fx.start().await;
+    let requests = started.inst.reconcile_gate().requests();
+    // The start reconcile writes inputs of the reconciler (addresses): the follow reads them before this first marker, so
+    // their run is counted before the twin.
+    let marker = fx.deliver("m0", "plan", T0).await;
+    started.wait_cursor(FollowTask::Reconcile, fx.seq_of(Table::States, &marker.bob_state)).await;
+    let before = *requests.borrow();
+    let marker = fx.deliver("m1", "plan", T0 + 1).await;
+    started.wait_cursor(FollowTask::Reconcile, fx.seq_of(Table::States, &marker.bob_state)).await;
+    assert_eq!(*requests.borrow(), before, "the twin: a state row gives no reconcile run");
+
+    let cat = fx.h.make_user_with("cat", "member", Some("cat@corp.test"), None);
+    // A delivery after the user: a state row (no input of the reconciler) that the task reads after it.
+    let marker = fx.deliver("m2", "plan", T0 + 2).await;
+    let marker_seq = fx.seq_of(Table::States, &marker.bob_state);
+    assert!(fx.seq_of(Table::Users, &cat) < marker_seq, "the user write comes before the marker");
+    started.wait_cursor(FollowTask::Reconcile, marker_seq).await;
+    assert!(*requests.borrow() > before, "the insert of cat gave a reconcile run");
+    assert_eq!(fx.rows(PROFILES, eq("user", &cat)).len(), 1, "the profile of cat");
+    let personal = fx.rows(MAILBOXES, Expr::And(vec![eq("kind", "personal"), eq("owner", &cat)]));
+    assert_eq!(personal.len(), 1, "the personal mailbox of cat: {personal:?}");
+    started.stop().await;
+}
+
 /// F7 (fix item A; ruling 57): a write to `states` by `with_writer` between two runs has no `_seq`; it raises the
 /// horizon, so the next start does a full pass and the summary is right.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -680,7 +712,7 @@ async fn a_failed_start_reconcile_writes_no_cursor() {
 }
 
 /// The names of the collections whose changes a task reads, and the fields of a row that a batch holds.
-const SLIM_COLLECTIONS: [&str; 7] = [STATES, "group_members", DOMAINS, DOMAIN_GROUPS, ADDRESSES, "user_groups", MAILBOXES];
+const SLIM_COLLECTIONS: [&str; 8] = [STATES, "group_members", DOMAINS, DOMAIN_GROUPS, ADDRESSES, "user_groups", MAILBOXES, "users"];
 const SLIM_FIELDS: [&str; 3] = ["thread", "mailbox", "_version"];
 
 /// F10 (fix round 2, item 2; security): a message with a large text body is delivered. The batches of `changes()` hold

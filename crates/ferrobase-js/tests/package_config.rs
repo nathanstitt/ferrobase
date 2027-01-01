@@ -218,10 +218,12 @@ impl Stack {
             stream_call: Duration::from_secs(10),
             wait: Duration::ZERO,
         };
-        match tokio::time::timeout(HANG_GUARD, self.pool.route(request, limits)).await {
-            Ok(response) => response,
-            Err(_) => panic!("the route {path} did not answer in {HANG_GUARD:?}"),
-        }
+        let Ok(response) = tokio::time::timeout(HANG_GUARD, self.pool.route(request, limits)).await else {
+            panic!("the route {path} did not answer in {HANG_GUARD:?}")
+        };
+        // The answer comes at the head, before the call frees its place: the next call waits no time for one.
+        support::free_places(&self.pool).await;
+        response
     }
 
     async fn job(&self, package: &str, job: &str) -> Value {

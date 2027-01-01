@@ -267,6 +267,17 @@ async fn unknown_is_550_5_1_1() {
     assert_eq!(stored, ["ann+tag@a.test", "x@b2.test"], "only the accepted recipients are in the envelope");
 }
 
+/// G226 (ruling 22 of the mail-gaps plan): a closed address is `550 5.1.1`; twin: the same address open is `250`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rcpt_to_a_closed_address_is_550_5_1_1() {
+    let fx = fixture(&[]).await;
+    let mut client = fx.in_transaction("").await;
+    assert_eq!(codes(&rcpt(&mut client, "bob@a.test").await), (250, "2.1.5"), "twin: the open address");
+    let closed = row(&[("closed", Value::Bool(true))]);
+    fx.h.system().update(ADDRESSES, &test_id("a-bob"), closed, None).expect("the close");
+    assert_eq!(rcpt(&mut client, "bob@a.test").await, (550, "5.1.1 No such user".to_string()), "the closed address");
+}
+
 /// R3 (C21): with `maxRecipients = 2` the third `RCPT` is `452 4.5.3`, also for a recipient that is valid; the first two
 /// pass. The envelope holds two recipients.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

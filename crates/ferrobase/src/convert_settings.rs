@@ -59,8 +59,8 @@ pub struct ConvertGiven {
     /// The most conversions that run at the same time, each in its own process (1 to 64, default 2).
     #[arg(long = "convert-workers", value_name = "N", value_parser = clap::value_parser!(u64).range(1..=64))]
     pub workers: Option<u64>,
-    /// How long a conversion waits for a free worker, in ms (0 to 600000, default 30000). Then it fails with
-    /// `server_busy`.
+    /// How long a conversion waits for a free worker, in ms (0 to 600000, default 10000). Then it fails with
+    /// `server_busy`. A conversion of server code also stops its wait 1 s before the wall limit of its call.
     #[arg(long = "convert-wait-ms", value_name = "MS", value_parser = clap::value_parser!(u64).range(0..=600_000))]
     pub wait_ms: Option<u64>,
     /// The address space of one worker, in MiB (64 to 65536, default 1024).

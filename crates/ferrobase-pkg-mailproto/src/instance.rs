@@ -108,6 +108,9 @@ pub struct MailInstance {
     smtp_envelopes: watch::Sender<Vec<crate::smtp::Envelope>>,
     /// The places of the ends of data whose bytes are in memory (ruling 7, `MAX_PARALLEL_DATA`).
     pub(crate) data_places: Arc<tokio::sync::Semaphore>,
+    /// The places of the imports whose bytes are in memory (lane mail-gaps, ruling 12,
+    /// [`crate::http::import::IMPORT_CONCURRENCY`]).
+    pub(crate) imports: Arc<tokio::sync::Semaphore>,
     /// The number of ends of data that wait for a place (feature `test-support`).
     #[cfg(feature = "test-support")]
     data_waiting: watch::Sender<usize>,
@@ -345,6 +348,7 @@ impl MailInstance {
             #[cfg(feature = "test-support")]
             smtp_envelopes: watch::Sender::new(Vec::new()),
             data_places: Arc::new(tokio::sync::Semaphore::new(crate::smtp::session::MAX_PARALLEL_DATA)),
+            imports: Arc::new(tokio::sync::Semaphore::new(crate::http::import::IMPORT_CONCURRENCY)),
             #[cfg(feature = "test-support")]
             data_waiting: watch::Sender::new(0),
             #[cfg(feature = "test-support")]
@@ -369,6 +373,18 @@ impl MailInstance {
             after_commit: AfterCommitRunner::default(),
             push_batch: PushBatch::default(),
         })
+    }
+
+    /// Takes each place of the imports (feature `test-support`): an import gets 503 `server_busy` until the permits go.
+    ///
+    /// # Panics
+    /// When a place is not free: this is a test helper.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn hold_imports_for_tests(&self) -> Vec<tokio::sync::OwnedSemaphorePermit> {
+        (0..crate::http::import::IMPORT_CONCURRENCY)
+            .map(|_| Arc::clone(&self.imports).try_acquire_owned().expect("a free place of an import"))
+            .collect()
     }
 
     /// Tells the probe that the filter chain starts a step after the built-in filter (feature `test-support`; else

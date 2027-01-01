@@ -1,10 +1,11 @@
 //! The convert service: it starts one worker process for each conversion and gives its answer to the caller. The
 //! service holds a fixed number of places (`convert.workers`); a call that gets no place within `convert.waitMs` is
-//! `server_busy`. A second pool (`convert.backgroundWorkers`) runs the background calls of the Rust packages (ruling 24
-//! of plan mail-2): such a call never waits, and one org runs one of them at a time (its `BackgroundGate`). The worker
-//! gets an empty environment, a private temp directory, its limits on the command line, and
-//! a wall time: at `convert.timeoutMs` the service kills it. Each failure of the worker is `convert_failed`, with a log
-//! line that has the cause and the exit status (ruling 12).
+//! `server_busy`. A `*_within` call gives a shorter wait (server code gives the rest of its call less a margin,
+//! ruling 27 of lane mail-gaps); a wait of zero is one try. A second pool (`convert.backgroundWorkers`) runs the
+//! background calls of the Rust packages (ruling 24 of plan mail-2): such a call never waits, and one org runs one of
+//! them at a time (its `BackgroundGate`). The worker gets an empty environment, a private temp directory, its limits on
+//! the command line, and a wall time: at `convert.timeoutMs` the service kills it. Each failure of the worker is
+//! `convert_failed`, with a log line that has the cause and the exit status (ruling 12).
 use crate::frame::{FrameError, MAX_HEADER_BYTES, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, read_frame_async, write_frame_async};
 use crate::model_depth::{MAX_MODEL_DEPTH, depth_within};
 use crate::request::{Answer, Degradation, ModelFormat, Op, Request, WorkerError};
@@ -42,7 +43,7 @@ impl Default for ConvertSettings {
     fn default() -> ConvertSettings {
         ConvertSettings {
             workers: 2,
-            wait: Duration::from_secs(30),
+            wait: Duration::from_secs(10),
             memory_mb: 1024,
             cpu_ms: 60_000,
             timeout: Duration::from_secs(120),
@@ -347,8 +348,16 @@ impl Convert {
     /// # Errors
     /// See [`ConvertError`].
     pub async fn file(&self, bytes: Vec<u8>, from: &str, to: &str) -> Result<Converted, ConvertError> {
+        self.file_within(bytes, from, to, self.settings.wait).await
+    }
+
+    /// As [`Convert::file`], with the wait at most `wait`.
+    ///
+    /// # Errors
+    /// See [`ConvertError`].
+    pub async fn file_within(&self, bytes: Vec<u8>, from: &str, to: &str, wait: Duration) -> Result<Converted, ConvertError> {
         let op = Op::File { from: from.to_string(), to: to.to_string() };
-        let reply = self.call(op, vec![bytes]).await?;
+        let reply = self.call(op, vec![bytes], wait).await?;
         Ok(Converted { bytes: reply.data, warnings: reply.warnings })
     }
 
@@ -357,7 +366,15 @@ impl Convert {
     /// # Errors
     /// See [`ConvertError`].
     pub async fn read(&self, bytes: Vec<u8>, format: ModelFormat) -> Result<ConvertedModel, ConvertError> {
-        let reply = self.call(Op::Read { format }, vec![bytes]).await?;
+        self.read_within(bytes, format, self.settings.wait).await
+    }
+
+    /// As [`Convert::read`], with the wait at most `wait`.
+    ///
+    /// # Errors
+    /// See [`ConvertError`].
+    pub async fn read_within(&self, bytes: Vec<u8>, format: ModelFormat, wait: Duration) -> Result<ConvertedModel, ConvertError> {
+        let reply = self.call(Op::Read { format }, vec![bytes], wait).await?;
         let text = answer_model(reply.data).map_err(|cause| failed_after_answer(&cause))?;
         Ok(ConvertedModel { text, warnings: reply.warnings })
     }
@@ -370,7 +387,7 @@ impl Convert {
     /// See [`ConvertError`].
     pub async fn write(&self, model: &serde_json::Value, format: ModelFormat, source: Option<Vec<u8>>) -> Result<Converted, ConvertError> {
         let model = model_text(model, input_room(source.as_ref(), MAX_INPUT_BYTES)?)?;
-        self.write_bytes(model, format, source).await
+        self.write_bytes(model, format, source, self.settings.wait).await
     }
 
     /// [`Convert::write`] of the JSON text `model`, with no tree of the model in memory. The text is one JSON value
@@ -380,15 +397,35 @@ impl Convert {
     /// # Errors
     /// See [`ConvertError`].
     pub async fn write_text(&self, model: String, format: ModelFormat, source: Option<Vec<u8>>) -> Result<Converted, ConvertError> {
-        let model = checked_model_text(model, input_room(source.as_ref(), MAX_INPUT_BYTES)?)?;
-        self.write_bytes(model, format, source).await
+        self.write_text_within(model, format, source, self.settings.wait).await
     }
 
-    async fn write_bytes(&self, model: Vec<u8>, format: ModelFormat, source: Option<Vec<u8>>) -> Result<Converted, ConvertError> {
+    /// As [`Convert::write_text`], with the wait at most `wait`.
+    ///
+    /// # Errors
+    /// See [`ConvertError`].
+    pub async fn write_text_within(
+        &self,
+        model: String,
+        format: ModelFormat,
+        source: Option<Vec<u8>>,
+        wait: Duration,
+    ) -> Result<Converted, ConvertError> {
+        let model = checked_model_text(model, input_room(source.as_ref(), MAX_INPUT_BYTES)?)?;
+        self.write_bytes(model, format, source, wait).await
+    }
+
+    async fn write_bytes(
+        &self,
+        model: Vec<u8>,
+        format: ModelFormat,
+        source: Option<Vec<u8>>,
+        wait: Duration,
+    ) -> Result<Converted, ConvertError> {
         let op = Op::Write { format, has_source: source.is_some() };
         let mut data = vec![model];
         data.extend(source);
-        let reply = self.call(op, data).await?;
+        let reply = self.call(op, data, wait).await?;
         Ok(Converted { bytes: reply.data, warnings: reply.warnings })
     }
 
@@ -397,7 +434,15 @@ impl Convert {
     /// # Errors
     /// See [`ConvertError`].
     pub async fn text(&self, bytes: Vec<u8>, format: &str) -> Result<ConvertedText, ConvertError> {
-        let reply = self.call(Op::Text { format: format.to_string() }, vec![bytes]).await?;
+        self.text_within(bytes, format, self.settings.wait).await
+    }
+
+    /// As [`Convert::text`], with the wait at most `wait`.
+    ///
+    /// # Errors
+    /// See [`ConvertError`].
+    pub async fn text_within(&self, bytes: Vec<u8>, format: &str, wait: Duration) -> Result<ConvertedText, ConvertError> {
+        let reply = self.call(Op::Text { format: format.to_string() }, vec![bytes], wait).await?;
         let text = String::from_utf8(reply.data).map_err(|_| failed_after_answer(&Cause::BadData))?;
         Ok(ConvertedText { text, warnings: reply.warnings })
     }
@@ -428,17 +473,24 @@ impl Convert {
         self.freed.subscribe()
     }
 
-    async fn call(&self, op: Op, data: Vec<Vec<u8>>) -> Result<Reply, ConvertError> {
-        self.run(op, data).await.map_err(ConvertError::from)
+    async fn call(&self, op: Op, data: Vec<Vec<u8>>, wait: Duration) -> Result<Reply, ConvertError> {
+        self.run(op, data, wait).await.map_err(ConvertError::from)
     }
 
-    /// The path of each foreground call: the size check, a place of the foreground pool within `convert.waitMs`, then
-    /// the worker with the wall time `convert.timeoutMs`.
-    async fn run(&self, op: Op, data: Vec<Vec<u8>>) -> Result<Reply, Cause> {
+    /// The path of each foreground call: the size check, a place of the foreground pool within `wait` (at most
+    /// `convert.waitMs`), then the worker with the wall time `convert.timeoutMs`.
+    async fn run(&self, op: Op, data: Vec<Vec<u8>>, wait: Duration) -> Result<Reply, Cause> {
         check_input(&data, MAX_INPUT_BYTES)?;
-        // The semaphore is never closed; a closed one has no place either.
-        let Ok(Ok(place)) = tokio::time::timeout(self.settings.wait, Arc::clone(&self.places).acquire_owned()).await else {
-            return Err(Cause::Busy);
+        let wait = wait.min(self.settings.wait);
+        // One try first, with no `.await` before it: a wait of zero is `Busy` on the first poll, with no timer.
+        let place = match Arc::clone(&self.places).try_acquire_owned() {
+            Ok(place) => place,
+            Err(_) if wait.is_zero() => return Err(Cause::Busy),
+            // The semaphore is never closed; a closed one has no place either.
+            Err(_) => match tokio::time::timeout(wait, Arc::clone(&self.places).acquire_owned()).await {
+                Ok(Ok(place)) => place,
+                _ => return Err(Cause::Busy),
+            },
         };
         self.run_job(op, data, self.settings.timeout, place).await
     }
@@ -929,7 +981,7 @@ impl Convert {
     /// # Errors
     /// The [`Cause`] of the failure.
     pub async fn run_test_op(&self, op: Op) -> Result<Converted, Cause> {
-        let reply = self.run(op, Vec::new()).await?;
+        let reply = self.run(op, Vec::new(), self.settings.wait).await?;
         Ok(Converted { bytes: reply.data, warnings: reply.warnings })
     }
 
@@ -938,7 +990,7 @@ impl Convert {
     /// # Errors
     /// The [`Cause`] of the failure.
     pub async fn run_test_op_with(&self, op: Op, data: Vec<u8>) -> Result<Converted, Cause> {
-        let reply = self.run(op, vec![data]).await?;
+        let reply = self.run(op, vec![data], self.settings.wait).await?;
         Ok(Converted { bytes: reply.data, warnings: reply.warnings })
     }
 
@@ -980,7 +1032,8 @@ mod tests {
     fn the_defaults_are_those_of_spec_19() {
         let settings = ConvertSettings::default();
         assert_eq!(settings.workers, 2);
-        assert_eq!(settings.wait, Duration::from_secs(30));
+        // Ruling 28 of lane mail-gaps (G222): 10 s, below the default wall limit of a call of server code.
+        assert_eq!(settings.wait, Duration::from_secs(10));
         assert_eq!(settings.memory_mb, 1024);
         assert_eq!(settings.cpu_ms, 60_000);
         assert_eq!(settings.timeout, Duration::from_secs(120));
@@ -1210,6 +1263,30 @@ mod tests {
         assert!(matches!(over, Err(ConvertError::Failed)), "result: {:?}", over.map(|_| ()));
         // The twin: a model at the limit is sent.
         assert_eq!(model_text(&nested(MAX_MODEL_DEPTH), u64::MAX).ok(), Some(text(MAX_MODEL_DEPTH)));
+    }
+
+    /// The failure bound of a test that waits for an event; never reached on a good run.
+    const HANG_GUARD: Duration = Duration::from_secs(60);
+
+    // G222 (ruling 27 of lane mail-gaps): a wait of zero is one try for a place. With the one place held, the call is
+    // `Busy` on its first poll, although `convert.waitMs` is 600 s. The twin: with the place free, the same call reaches
+    // the worker (which does not exist here, so the answer is a failure, not `Busy`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_zero_wait_is_busy_at_once() {
+        use std::future::Future as _;
+        use std::task::{Context, Poll, Waker};
+        let command = WorkerCommand { program: PathBuf::from("/nonexistent/ferrobase-convert-worker"), args: Vec::new() };
+        let convert = Convert::new(ConvertSettings { workers: 1, wait: Duration::from_secs(600), ..ConvertSettings::default() }, command);
+        let place = Arc::clone(&convert.places).try_acquire_owned().expect("the one place is free");
+        let mut held = std::pin::pin!(convert.text_within(vec![1], "html", Duration::ZERO));
+        let first = held.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+        assert!(matches!(first, Poll::Ready(Err(ConvertError::Busy))), "first poll: {:?}", first.map(|result| result.map(|_| ())));
+
+        drop(place);
+        let Ok(free) = tokio::time::timeout(HANG_GUARD, convert.text_within(vec![1], "html", Duration::ZERO)).await else {
+            panic!("the call with a free place did not end in {HANG_GUARD:?}");
+        };
+        assert!(!matches!(free, Err(ConvertError::Busy)), "twin: {:?}", free.map(|_| ()));
     }
 
     // The service parses an answer on a thread of the runtime of the server, whose stack is smaller than that of the

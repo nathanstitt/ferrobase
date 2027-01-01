@@ -208,6 +208,11 @@ pub const TRIM_INTERVAL: Duration = Duration::from_secs(3600);
 /// user-sql-read). A day with no write needs no new statistics.
 pub const OPTIMIZE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 
+/// The writer checks the statistics after the write that brings the changed rows since its last check to this number
+/// (write batches, transactions, raw writes, system writes and offboard writes; not `with_writer` closures). Without
+/// it, a table that a large import fills on its first day keeps the plans of a small table until the daily run.
+pub const OPTIMIZE_GROWTH_ROWS: usize = 1_000;
+
 /// The time of the writer: for the `at` of tombstones and write keys, for the trim, and for the job runner (plan 2, E1).
 pub trait Clock: Send + Sync {
     /// The current time in milliseconds since the Unix epoch. It can go back; the trim stays correct.
@@ -646,7 +651,8 @@ pub struct OptimizeReport {
     pub stat_rows_before: u64,
     /// The rows of `sqlite_stat1` after the run.
     pub stat_rows_after: u64,
-    /// The tables that the run analyzed: the `ANALYZE` statements of its debug pass.
+    /// The tables whose rows of `sqlite_stat1` or `sqlite_stat4` the run added, changed or removed. A table that the debug pass lists but
+    /// whose statistics stay the same (an empty table gets no statistics) is not counted.
     pub tables_analyzed: usize,
     /// The time of the run.
     pub duration: Duration,
@@ -1263,7 +1269,8 @@ pub enum WriteError {
     ReadOnly,
     /// An offboard step of a user delete ([`Database::offboard_write`]) refused or failed: the delete rolled back. Its code
     /// is `offboard_refused` with the package's code and message, else `offboard_failed`. The text never holds the cause
-    /// of a failure: the log has it.
+    /// of a failure: the log has it. A step whose write went over `writes.maxChangeBytes` is not this error but
+    /// [`WriteError::TooLarge`] (ruling 26, G226).
     #[error("{}", offboard_text(package, refusal.as_ref()))]
     Offboard {
         /// The package of the step.
@@ -5978,54 +5985,145 @@ fn stat_rows(conn: &Connection) -> rusqlite::Result<u64> {
     Ok(u64::try_from(rows).unwrap_or(0))
 }
 
+/// A row of statistics: table, index, statistics. A row of `sqlite_stat4` has its columns in the third field after the
+/// word `sample`, which no `stat` text of `sqlite_stat1` starts with (it starts with a number).
+type StatRow = (String, Option<String>, Option<String>);
+
+/// The content of `sqlite_stat1` and of `sqlite_stat4` (the bundled SQLite builds with `SQLITE_ENABLE_STAT4`, so
+/// `ANALYZE` can change the samples of an index only); empty for a table that does not exist.
+fn statistics(conn: &Connection) -> rusqlite::Result<Vec<StatRow>> {
+    let mut rows = Vec::new();
+    if stat_rows(conn)? == 0 {
+        return Ok(rows);
+    }
+    let mut stat1 = conn.prepare("SELECT tbl, idx, stat FROM sqlite_stat1 ORDER BY tbl, idx, stat")?;
+    for row in stat1.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))? {
+        rows.push(row?);
+    }
+    let stat4: i64 =
+        conn.query_row("SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'sqlite_stat4'", [], |row| row.get(0))?;
+    if stat4 > 0 {
+        let mut samples = conn.prepare(
+            "SELECT tbl, idx, 'sample ' || neq || ' ' || nlt || ' ' || ndlt || ' ' || hex(sample) FROM sqlite_stat4 ORDER BY 1, 2, 3",
+        )?;
+        for row in samples.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))? {
+            rows.push(row?);
+        }
+    }
+    Ok(rows)
+}
+
+/// The tables that have a row in one of the two contents of the statistics and not in the other.
+fn changed_tables(before: &[StatRow], after: &[StatRow]) -> usize {
+    let before: BTreeSet<&StatRow> = before.iter().collect();
+    let after: BTreeSet<&StatRow> = after.iter().collect();
+    before.symmetric_difference(&after).map(|(table, _, _)| table).collect::<BTreeSet<_>>().len()
+}
+
 /// `PRAGMA optimize` on the writer (design 9 of plan user-sql-read), outside a write batch: it writes only
 /// `sqlite_stat1`, which the change capture does not see (no preupdate hook and no trigger runs on it), so it makes no
 /// change row, no sequence number and no commit. `analysis_limit` bounds the rows that `ANALYZE` reads per index.
 ///
 /// The mask `0x10002` checks every table, not only those that this connection's planner marked: the writer seldom plans
 /// the reads, so the default mask would re-analyze almost nothing after the first run. A debug pass (`0x10003`) first
-/// lists the `ANALYZE` statements that the run would make; when it lists one, the run follows and `generation` goes up, so
-/// that no pooled reader plans with the statistics of before (`Database::take_reader`).
+/// lists the `ANALYZE` statements that the run would make; when it lists one, the run follows. When the run changed
+/// `sqlite_stat1` or `sqlite_stat4`, `generation` goes up, so that no pooled reader plans with the statistics of before
+/// (`Database::take_reader`).
 ///
 /// It runs in the auth scope: it is the writer's own work, not server code, and the guard refuses a pragma that sets a
 /// value and an `ANALYZE` of a private table. No statement is cached, so nothing that the scope let pass is found again
 /// outside it.
-fn optimize(conn: &Connection, scope: &ScopeFlag, generation: &AtomicU64) -> rusqlite::Result<OptimizeReport> {
+fn optimize(conn: &Connection, scope: &ScopeFlag, generation: &AtomicU64, reason: OptimizeReason) -> rusqlite::Result<OptimizeReport> {
     let started = Instant::now();
     let stat_rows_before = stat_rows(conn)?;
-    let planned = {
+    let growth = matches!(reason, OptimizeReason::Growth);
+    let tables_analyzed = {
         let _scope = scope.enter();
         conn.execute_batch("PRAGMA analysis_limit = 1000")?;
-        let planned: Vec<String> = {
+        let planned = {
             let mut debug = conn.prepare("PRAGMA optimize = 0x10003")?;
-            let rows = debug.query_map([], |row| row.get::<_, String>(0))?;
-            rows.collect::<rusqlite::Result<_>>()?
+            let mut rows = debug.query([])?;
+            rows.next()?.is_some()
         };
-        if !planned.is_empty() {
+        if planned {
+            // SQLite writes no statistics for an empty table, so each pass lists it again. The run compares the
+            // statistics, so that such a table does not close the pooled readers each time and is not counted.
+            let before = statistics(conn)?;
             conn.execute_batch("PRAGMA optimize = 0x10002")?;
-            generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let changed = changed_tables(&before, &statistics(conn)?);
+            if changed > 0 {
+                generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            changed
+        } else {
+            0
         }
-        planned
     };
+    let changed = tables_analyzed > 0;
     let stat_rows_after = stat_rows(conn)?;
     let duration = started.elapsed();
-    let tables_analyzed = planned.len();
-    tracing::info!(
-        event = "sql_optimize",
-        duration_ms = millis(duration),
-        tables_analyzed,
-        stat_rows_before,
-        stat_rows_after,
-        "sql_optimize"
-    );
+    macro_rules! log_optimize {
+        ($level:ident) => {
+            tracing::$level!(
+                event = "sql_optimize",
+                reason = reason.as_str(),
+                duration_ms = millis(duration),
+                tables_analyzed,
+                stat_rows_before,
+                stat_rows_after,
+                "sql_optimize"
+            )
+        };
+    }
+    // A growth check comes with each 1,000 changed rows and mostly finds nothing to do.
+    if growth && !changed {
+        log_optimize!(debug);
+    } else {
+        log_optimize!(info);
+    }
     Ok(OptimizeReport { stat_rows_before, stat_rows_after, tables_analyzed, duration })
+}
+
+/// Why the writer runs `optimize`: the field `reason` of its log event.
+#[derive(Clone, Copy)]
+enum OptimizeReason {
+    /// A call of `Database::optimize_now`: the server makes it after its migrations, but an owner can make it at any
+    /// time, so the reason does not say `start`.
+    Now,
+    Daily,
+    Growth,
+}
+
+impl OptimizeReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Now => "now",
+            Self::Daily => "daily",
+            Self::Growth => "growth",
+        }
+    }
+}
+
+/// Runs `optimize` after a commit once the changed rows since the last check reach [`OPTIMIZE_GROWTH_ROWS`]. After the
+/// commit, so that the statistics cover the rows of the write, and before its answer, so that the caller's next read
+/// plans with them. The count is of changed rows that the capture has already: a `count(*)` would read whole tables, and
+/// the 10x rule of SQLite decides which table it analyzes again.
+fn optimize_when_grown(conn: &Connection, (scope, generation): (&ScopeFlag, &AtomicU64), changed: &mut usize) {
+    if *changed < OPTIMIZE_GROWTH_ROWS {
+        return;
+    }
+    *changed = 0;
+    if let Err(error) = optimize(conn, scope, generation, OptimizeReason::Growth) {
+        // The write is committed and its answer still goes out: old statistics give plans that are still correct.
+        tracing::error!(error = %error, reason = OptimizeReason::Growth.as_str(), "the optimize failed");
+    }
 }
 
 /// Runs `optimize` at most once in [`OPTIMIZE_INTERVAL`], before a write. A clock that went back runs it at once.
 fn optimize_when_due(conn: &Connection, (scope, generation): (&ScopeFlag, &AtomicU64), last_optimize: &mut i64, now: i64) {
     if now < *last_optimize || now - *last_optimize >= millis(OPTIMIZE_INTERVAL) {
         *last_optimize = now;
-        if let Err(error) = optimize(conn, scope, generation) {
+        if let Err(error) = optimize(conn, scope, generation, OptimizeReason::Daily) {
             // The write still runs: old statistics give the plans of yesterday, which are still correct.
             tracing::error!(error = %error, "the optimize failed");
         }
@@ -6244,6 +6342,8 @@ fn writer_loop(
     // migrations (the server's start) runs no second one at its first write, and a database that no one optimizes runs
     // its first one a day after the open.
     let mut last_optimize: i64 = clock.now_ms();
+    // The changed rows since the last growth check (`optimize_when_grown`).
+    let mut changed_since_check: usize = 0;
     let capture = Capture::capped(max_change_bytes);
     capture.install(&conn);
     let triggers = TriggerMap::default();
@@ -6410,6 +6510,7 @@ fn writer_loop(
                     }
                     Ok((Applied::Committed(seq), records)) => {
                         let commit_of = (&origin, HookAuthority::of(&authority));
+                        changed_since_check = changed_since_check.saturating_add(capture.recorded());
                         publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), seq, commit_of);
                         published = seq;
                         wal.after_commit();
@@ -6430,6 +6531,7 @@ fn writer_loop(
                 };
                 // After the commit and its listeners: the changes of `users` that the batch's triggers wrote (ruling R-f).
                 changes_after(&conn, auth, changes_from, &*on_user_changes);
+                optimize_when_grown(&conn, (&scope, &stats), &mut changed_since_check);
                 // The session ends with its batch, before the answer goes out.
                 drop(session);
                 let _ = reply.send(answer);
@@ -6690,10 +6792,12 @@ fn writer_loop(
                     died = true;
                     break;
                 }
-                match end {
+                // The answer goes out after the growth check, as for a batch.
+                let answer = match end {
                     Ended::Committed { seq, reply, appended } => {
                         // Published before the answer, as for a batch: the owner sees the commit after `on_commit` ran.
                         // The session lives until then, as for a batch.
+                        changed_since_check = changed_since_check.saturating_add(capture.recorded());
                         publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), seq, (&origin, authority));
                         published = seq;
                         wal.after_commit();
@@ -6704,20 +6808,25 @@ fn writer_loop(
                             tracing::error!(panic = %panic_message(payload), "the on_yjs_append callback panicked");
                         }
                         drop(session);
-                        let _ = reply.send(TxReply::Committed(seq));
+                        Some((reply, seq))
                     }
                     Ended::Unchanged { seq, reply } => {
                         capture.clear();
                         drop(session);
                         // The number of the last commit, as for a batch with no net change (`published`).
-                        let _ = reply.send(TxReply::Committed(seq.min(published)));
+                        Some((reply, seq.min(published)))
                     }
                     Ended::RolledBack => {
                         capture.clear();
                         drop(session);
+                        None
                     }
-                }
+                };
                 changes_after(&conn, auth, changes_from, &*on_user_changes);
+                optimize_when_grown(&conn, (&scope, &stats), &mut changed_since_check);
+                if let Some((reply, seq)) = answer {
+                    let _ = reply.send(TxReply::Committed(seq));
+                }
             }
             WriterCommand::Sql(command) => {
                 let _entered = command.span.enter();
@@ -6758,6 +6867,7 @@ fn writer_loop(
                     Ok((Some(seq), rows)) => {
                         // Raw SQL needs full authority (spec section 6.5).
                         let commit_of = (&command.origin, HookAuthority::Full);
+                        changed_since_check = changed_since_check.saturating_add(capture.recorded());
                         publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), seq, commit_of);
                         published = seq;
                         wal.after_commit();
@@ -6773,6 +6883,7 @@ fn writer_loop(
                     }
                 };
                 changes_after(&conn, auth, changes_from, &*on_user_changes);
+                optimize_when_grown(&conn, (&scope, &stats), &mut changed_since_check);
                 let _ = command.reply.send(answer);
             }
             WriterCommand::Run { job, span, done } => {
@@ -6884,7 +6995,7 @@ fn writer_loop(
             WriterCommand::Optimize { span, reply } => {
                 let _entered = span.enter();
                 last_optimize = clock.now_ms();
-                let _ = reply.send(optimize(&conn, &scope, &stats).map_err(WriterError::Storage));
+                let _ = reply.send(optimize(&conn, &scope, &stats, OptimizeReason::Now).map_err(WriterError::Storage));
             }
             WriterCommand::System { in_scope, quiet_unchanged, kind, caller, first, ops, also, seat, cause, span, reply } => {
                 // The origin of the commit event: its `after` hooks see the caller as their `user`.
@@ -6925,6 +7036,7 @@ fn writer_loop(
                     Ok(Ok((seq, committed))) => {
                         if committed {
                             let commit_of = (&commit_origin, HookAuthority::Full);
+                            changed_since_check = changed_since_check.saturating_add(capture.recorded());
                             publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), seq, commit_of);
                             published = seq;
                             wal.after_commit();
@@ -6947,6 +7059,7 @@ fn writer_loop(
                     }
                 };
                 changes_after(&conn, auth, changes_from, &*on_user_changes);
+                optimize_when_grown(&conn, (&scope, &stats), &mut changed_since_check);
                 let _ = reply.send(answer);
             }
             WriterCommand::Offboard { actor, caller, first, plan, ops, also, span, reply } => {
@@ -6995,6 +7108,7 @@ fn writer_loop(
                         // is the caller of the origin, so the hooks get `user` = that caller. The CLI, a seed,
                         // `auth.admin.remove` and a self-delete give no caller, so the hooks get `user` = null.
                         let commit_of = (&commit_origin, HookAuthority::Full);
+                        changed_since_check = changed_since_check.saturating_add(capture.recorded());
                         publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), seq, commit_of);
                         published = seq;
                         wal.after_commit();
@@ -7020,6 +7134,7 @@ fn writer_loop(
                     }
                 };
                 changes_after(&conn, auth, changes_from, &*on_user_changes);
+                optimize_when_grown(&conn, (&scope, &stats), &mut changed_since_check);
                 let _ = reply.send(answer);
             }
             WriterCommand::Guard { guard: given, done } => {
@@ -13119,5 +13234,23 @@ mod tests {
         let before = whole.clone();
         all.strip(&mut whole);
         assert_eq!(whole, before);
+    }
+
+    /// The statistics that the growth check compares include the samples of `sqlite_stat4` (the bundled SQLite builds
+    /// with `SQLITE_ENABLE_STAT4`): a change of the samples only is a changed table, so the pooled readers close.
+    #[test]
+    fn a_change_of_the_stat4_samples_only_is_a_changed_table() {
+        let conn = crate::connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t (a INTEGER); CREATE INDEX t_a ON t (a);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) INSERT INTO t SELECT i % 7 FROM n;
+             ANALYZE;",
+        )
+        .unwrap();
+        let samples: i64 = conn.query_row("SELECT count(*) FROM sqlite_stat4", [], |row| row.get(0)).unwrap();
+        assert!(samples > 0, "the bundled SQLite writes samples");
+        let before = statistics(&conn).unwrap();
+        conn.execute_batch("DELETE FROM sqlite_stat4 WHERE rowid = (SELECT min(rowid) FROM sqlite_stat4)").unwrap();
+        assert_eq!(changed_tables(&before, &statistics(&conn).unwrap()), 1, "the samples of `t` changed");
     }
 }

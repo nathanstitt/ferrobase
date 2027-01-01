@@ -2,8 +2,8 @@
 //! gives each batch to the tasks that use it, and each of those tasks keeps its durable cursor in `_mailproto_cursors`.
 //!
 //! - The thread task computes again the summary of each thread of a changed `states` row (spec 15.4).
-//! - The reconcile task runs the reconciler after a change of `domains`, `domain_groups`, `addresses`, `user_groups` or
-//!   `group_members` (ruling 29), and after a new `mailboxes` row (its special folders, task S6).
+//! - The reconcile task runs the reconciler after a change of `domains`, `domain_groups`, `addresses`, `user_groups`,
+//!   `group_members` or `users` (ruling 29; G203), and after a new `mailboxes` row (its special folders, task S6).
 //!
 //! A task writes its summaries first and its cursor after, so a stop or a crash between the two does the batch again:
 //! each step is a recompute. A follow below the horizon, a change of the followed collections and a lagged receiver all
@@ -31,7 +31,7 @@ use tokio::sync::{broadcast, watch};
 use crate::ids::ClockIds;
 use crate::instance::MailInstance;
 use crate::reconcile::{ReconcileReason, reconcile};
-use crate::rows::{DOMAIN_GROUPS, DOMAINS, GROUP_MEMBERS, MAILBOXES, STATES, every_row, find_all, int, text};
+use crate::rows::{DOMAIN_GROUPS, DOMAINS, GROUP_MEMBERS, MAILBOXES, STATES, USERS, every_row, find_all, int, text};
 use crate::threads::{thread_states_for, thread_states_of_mailbox};
 
 /// The most events that wait for the slowest task of the follow, and the most batches that wait for a receiver of
@@ -49,8 +49,9 @@ const DATABASE_ROW: &str = "database";
 /// The core collection of the groups.
 const USER_GROUPS: &str = "user_groups";
 
-/// The collections whose change runs the reconciler (ruling 29).
-const RECONCILE_INPUTS: [&str; 5] = [DOMAINS, DOMAIN_GROUPS, crate::rows::ADDRESSES, USER_GROUPS, GROUP_MEMBERS];
+/// The collections whose change runs the reconciler (ruling 29). With `users`, a new user gets a profile, a mailbox and
+/// addresses at once (G203).
+const RECONCILE_INPUTS: [&str; 6] = [DOMAINS, DOMAIN_GROUPS, crate::rows::ADDRESSES, USER_GROUPS, GROUP_MEMBERS, USERS];
 
 /// The collections whose new row runs the reconciler (task S6): a new mailbox gets its special folders. A change of a
 /// row that exists does not: the counters of a mailbox change at each delivery. A new row that changed again before the
@@ -59,7 +60,7 @@ const RECONCILE_NEW_ROWS: [&str; 1] = [MAILBOXES];
 
 /// The collections whose changes a task reads: the batches of the tasks and of [`MailInstance::changes`] hold only
 /// these.
-const SLIM_COLLECTIONS: [&str; 7] = [STATES, GROUP_MEMBERS, DOMAINS, DOMAIN_GROUPS, crate::rows::ADDRESSES, USER_GROUPS, MAILBOXES];
+const SLIM_COLLECTIONS: [&str; 8] = [STATES, GROUP_MEMBERS, DOMAINS, DOMAIN_GROUPS, crate::rows::ADDRESSES, USER_GROUPS, MAILBOXES, USERS];
 
 /// The fields of a row that a task or a receiver of [`MailInstance::changes`] reads: the rows of a batch hold only these
 /// (no body, no address text). `_version` 1 marks a new row.

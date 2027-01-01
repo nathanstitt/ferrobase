@@ -316,7 +316,7 @@ fn snippet_of(text: &str) -> String {
 }
 
 /// The text cut to at most `max` characters.
-fn cut_chars(text: &str, max: usize) -> String {
+pub(crate) fn cut_chars(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((end, _)) => text.get(..end).unwrap_or_default().to_string(),
         None => text.to_string(),

@@ -20,6 +20,7 @@ import {
     or,
     real,
     relation,
+    session,
     text,
     user,
 } from '@ferrobase/client/schema'
@@ -43,6 +44,10 @@ import {
 //   set of folders. A `reader` member reads them and writes none of them (spec 9.1). A draft is shared in the same way:
 //   each member reads it and each writer changes its state row (`messages.sent_by` keeps who wrote it). The draft marker
 //   of a state row is a null `thread`, which only the server writes.
+// - A manager reads each shared mailbox and its `members` rows, not its mail.
+// - A thread row has what a list row needs: the subject of the newest message and the names of the senders; a draft is
+//   in no thread.
+// - A closed address takes no mail and sends none; it stays, so each message keeps its `delivered_to`.
 // - The cost of each rule in `exists` (at most 8; a join step counts 2) is in the comment of the rule. `member` costs 3
 //   and `writer` costs 6. `states.update` and `folders.update` are at 8 of 8.
 
@@ -130,7 +135,18 @@ const domains = collection({
         read: aMailUser,
         create: manager,
         update: manager,
-        delete: manager,
+        // A domain delete is refused while a message names an address of the domain: its cascade would delete that
+        // address and so rewrite `delivered_to` of each such message (G226). To stop such a domain, a manager sets
+        // `inbound` and `outbound` to false and closes its addresses. [2]
+        delete: (row) =>
+            and(
+                manager(),
+                not(
+                    exists(addresses, (a) => eq(a.domain, row.id), {
+                        through: [messages, (m, a) => eq(m.delivered_to, a.id)],
+                    })
+                )
+            ),
     },
     fieldRules: {
         // The server checks the DNS of a domain; a client cannot mark a domain as checked.
@@ -169,8 +185,8 @@ const mailboxes = collection({
     },
     indexes: [{ fields: ['owner'] }],
     rules: {
-        // [3]
-        read: (row) => member(row.id),
+        // A member, or a manager for a shared mailbox (a personal mailbox stays member-only). [3]
+        read: (row) => or(member(row.id), and(manager(), eq(row.kind, 'shared'))),
         create: (row) => and(manager(), eq(row.kind, 'shared')),
         update: manager,
         delete: (row) => and(manager(), eq(row.kind, 'shared')),
@@ -192,8 +208,12 @@ const members = collection({
     },
     indexes: [{ fields: ['mailbox', 'user', 'group_id'], unique: true }, { fields: ['group_id'] }, { fields: ['user'] }],
     rules: {
-        // [3]
-        read: (row) => member(row.mailbox),
+        // A member, or a manager for a shared mailbox. [4]
+        read: (row) =>
+            or(
+                member(row.mailbox),
+                and(manager(), exists(mailboxes, (b) => and(eq(b.id, row.mailbox), eq(b.kind, 'shared'))))
+            ),
         create: (row) => and(or(manager(), owner(row.mailbox)), exactlyOne(row.user, row.group_id)),
         // The last-owner guard (ruling 10). An update runs on the stored row and on the new row, and in an update an
         // `exists` on this collection leaves out the row itself: so another owner row of the mailbox must exist, before
@@ -226,16 +246,34 @@ const addresses = collection({
         mailbox: relation('mailboxes', { onDelete: 'cascade' }),
         group_id: relation('user_groups', { onDelete: 'cascade' }),
         source: enumOf(['manual', 'rule'], { required: true, default: 'manual' }),
+        // A closed address takes no mail and sends none, and it keeps its name (G226). It is how an address is
+        // removed: a delete would rewrite `delivered_to` of each message that names it. A manager or a shared owner
+        // reopens it.
+        closed: bool({ required: true, default: false }),
     },
-    indexes: [{ fields: ['local_part', 'domain'], unique: true }, { fields: ['mailbox'] }, { fields: ['group_id'] }],
+    // `domain` makes the `exists` of `domains.delete` and the domain cascade an index read.
+    indexes: [
+        { fields: ['local_part', 'domain'], unique: true },
+        { fields: ['mailbox'] },
+        { fields: ['group_id'] },
+        { fields: ['domain'] },
+    ],
     rules: {
         read: aMailUser,
         // An owner who is not a manager cannot take the catch-all, a role name or the email name of a user: those
         // addresses get the mail of the domain or of another user.
         create: (row) => and(managerOrSharedOwnerWrites(row), exactlyOne(row.mailbox, row.group_id)),
-        // The rows of coverage (`rule`) are the reconciler's (ruling 11): no client changes or deletes one.
+        // The rows of coverage (`rule`) are the reconciler's (ruling 11): no client changes or deletes one. "Remove
+        // address" is this update with `closed = true`; `closed = false` reopens the row.
         update: (row) => and(eq(row.source, 'manual'), managerOrSharedOwnerWrites(row), exactlyOne(row.mailbox, row.group_id)),
-        delete: (row) => and(eq(row.source, 'manual'), or(manager(), sharedOwner(row.mailbox))),
+        // A delete of an address that a message names is refused: it would rewrite `delivered_to` of each such message
+        // (G226). Such an address is closed instead; an address that no message names (a typo) deletes. [5]
+        delete: (row) =>
+            and(
+                eq(row.source, 'manual'),
+                or(manager(), sharedOwner(row.mailbox)),
+                not(exists(messages, (m) => eq(m.delivered_to, row.id)))
+            ),
     },
     fieldRules: {
         // Only the reconciler writes `rule` (ruling 11).
@@ -269,11 +307,12 @@ const profiles = collection({
     },
 })
 
-/** The user writes for themself, the address belongs to `mailbox`, and the user is a writer of it (not a guest). [7] */
+/** The user writes for themself, the address belongs to `mailbox` and is not closed, and the user is a writer of it (not
+ * a guest). [7] */
 function ownIdentity(row: { user: Operand; address: Operand; mailbox: Operand }) {
     return and(
         eq(row.user, user.id),
-        exists(addresses, (a) => and(eq(a.id, row.address), eq(a.mailbox, row.mailbox))),
+        exists(addresses, (a) => and(eq(a.id, row.address), eq(a.mailbox, row.mailbox), eq(a.closed, false))),
         writer(row.mailbox)
     )
 }
@@ -343,6 +382,14 @@ const threads = collection({
         message_count: int({ required: true, default: 0 }),
         has_attachments: bool({ required: true, default: false }),
         participants: text(),
+        // The subject of the newest message (the one that sets `snippet`), decoded, in its own case and with its
+        // prefixes: at most 1,000 characters. `subject` stays the grouping key. Only the server writes it, at each copy
+        // and delete (lane mail-gaps, rulings 17 and 18).
+        latest_subject: text(),
+        // The senders of the thread: an array of at most 10 `{address, name}` objects, one for each sender address, in
+        // the order of `participants`. `name` is the first name that the thread has for the address (at most 100
+        // characters), or "" when it has none. Only the server writes it, at each copy and delete (ruling 17).
+        senders: json(),
     },
     indexes: [{ fields: ['mailbox', 'latest_at'] }],
     rules: {
@@ -396,6 +443,8 @@ const messages = collection({
         { fields: ['thread', 'date'] },
         { fields: ['mailbox', 'received_at'] },
         { fields: ['raw'] },
+        // The `exists` of the address and domain delete rules, and the set-null cascade of an address delete.
+        { fields: ['delivered_to'] },
     ],
     search: { fields: ['subject', 'from_address', 'from_name', 'to_text', 'body_text', 'attachment_text'], analyzer: 'words' },
     rules: {
@@ -442,6 +491,11 @@ const states = collection({
                 exists(folders, (f) => and(eq(f.id, row.folder), eq(f.mailbox, row.mailbox))),
                 or(isNull(row.thread), not(exists(folders, (f) => and(eq(f.id, row.folder), eq(f.special, 'drafts')))))
             ),
+        // Server code only (lane mail-gaps, ruling 10): the state is shared, so a state delete is a message delete, and
+        // only `delete_message` (the routes of G206, IMAP EXPUNGE) also deletes the message row and frees its counted
+        // bytes. A client sync delete (session kind `user`, `api_token`, `impersonation`) stays refused. `deleted` must be
+        // true, as for an IMAP EXPUNGE, so server code never deletes a state that the user did not mark. [6]
+        delete: (row) => and(eq(session.kind, 'server'), writer(row.mailbox), eq(row.deleted, true)),
     },
     fieldRules: {
         // A draft stays in Drafts until it is sent.

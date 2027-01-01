@@ -306,6 +306,37 @@ async fn an_upper_case_row_never_matches() {
     assert_eq!(send_as(&fx.system(), &fx.bob, "Postmaster@example.test"), Ok(allowed), "twin: the lower-case row");
 }
 
+/// G226 (ruling 22 of the mail-gaps plan): a closed address takes no mail and sends none. With the catch-all of
+/// `example.test` in place, a closed `sales@` and its sub-address are unknown (no fall-through to the catch-all), and
+/// fay may not send as it; a closed `postmaster@` row goes to the admins. The twins: the same rows open.
+#[tokio::test]
+async fn a_closed_address_takes_no_mail() {
+    let fx = fixture().await;
+    let (sales, postmaster) = (test_id("a-sales"), test_id("a-postmaster"));
+    fx.address(&sales, "sales", &fx.example, Some(&fx.sales), None);
+    fx.address(&postmaster, "postmaster", &fx.example, Some(&fx.support), None);
+    let set_closed = |id: &str, closed: bool| {
+        fx.system().update(ADDRESSES, id, row(&[("closed", Value::Bool(closed))]), None).expect("the close");
+    };
+    let open_sales = fx.mailbox_of(&fx.sales, &sales);
+    assert_eq!(fx.resolve("sales@example.test"), Ok(open_sales.clone()), "twin: the open row");
+    assert_eq!(fx.resolve("sales+x@example.test"), Ok(open_sales), "twin: a sub-address of the open row");
+    assert_eq!(fx.resolve("postmaster@example.test"), Ok(fx.mailbox_of(&fx.support, &postmaster)), "twin: the open role row");
+    let allowed = SendAs::Allowed { mailbox: fx.sales.clone(), address_id: sales.clone() };
+    assert_eq!(send_as(&fx.system(), &fx.fay, "sales@example.test"), Ok(allowed), "twin: fay sends as the open row");
+
+    set_closed(&sales, true);
+    set_closed(&postmaster, true);
+    assert_eq!(fx.resolve("sales@example.test"), Err(RouteError::Unknown), "a closed row");
+    assert_eq!(fx.resolve("sales+x@example.test"), Err(RouteError::Unknown), "a sub-address of a closed row");
+    assert_eq!(fx.resolve("zed@example.test"), Ok(fx.mailbox_of(&fx.support, &fx.a_catch_all)), "the catch-all still works");
+    assert_eq!(fx.resolve("postmaster@example.test"), Ok(Recipient::Admins), "a closed role row goes to the admins");
+    assert_eq!(send_as(&fx.system(), &fx.fay, "sales@example.test"), Ok(SendAs::Denied), "fay sends as no closed row");
+
+    set_closed(&fx.a_catch_all, true);
+    assert_eq!(fx.resolve("zed@example.test"), Err(RouteError::Unknown), "a closed catch-all");
+}
+
 /// T3: a group address gives the personal mailbox of each member that has one (dan has none); a group with no member that
 /// can receive is unknown.
 #[tokio::test]

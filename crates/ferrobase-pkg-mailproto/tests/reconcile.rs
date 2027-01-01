@@ -18,10 +18,11 @@ use ferrobase_data::{Authority, CollectionName, Expr, Op, Row, Scalar, Value, te
 use ferrobase_packages::package_data::PackageData;
 use ferrobase_pkg_mailproto::MailInstance;
 use ferrobase_pkg_mailproto::MailSettings;
+use ferrobase_pkg_mailproto::follower::FollowTask;
 use ferrobase_pkg_mailproto::ids::ClockIds;
 use ferrobase_pkg_mailproto::model::{Direction, SpecialFolder, Verdict};
 use ferrobase_pkg_mailproto::reconcile::{MAX_NAME_SUFFIX, NoFreeName, ReconcileCount, ReconcileReason, email_name, reconcile};
-use ferrobase_pkg_mailproto::route::{Recipient, resolve};
+use ferrobase_pkg_mailproto::route::{Recipient, RouteError, resolve};
 use ferrobase_pkg_mailproto::store::blob::{RawSource, put_raw};
 use ferrobase_pkg_mailproto::store::deliver::{CopyMeta, CopyOutcome, CopyTarget, QuotaMode, StateTarget, Store, store_copy};
 use ferrobase_pkg_mailproto::store::parse::{ParseLimits, parse_message};
@@ -137,13 +138,29 @@ impl Fx {
             .collect()
     }
 
-    /// The `rule` addresses as (local part, domain id, mailbox id).
+    /// The open `rule` addresses as (local part, domain id, mailbox id).
     fn rule_addresses(&self) -> BTreeSet<(String, String, String)> {
-        self.addresses()
-            .into_iter()
-            .filter(|(_, _, _, source)| source == "rule")
-            .map(|(local, domain, mailbox, _)| (local, domain, mailbox))
+        self.rows(ADDRESSES, eq("source", "rule"))
+            .iter()
+            .filter(|row| row.get("closed") != Some(&Value::Bool(true)))
+            .map(|row| (text_of(row, "local_part").to_string(), text_of(row, "domain").to_string(), text_of(row, "mailbox").to_string()))
             .collect()
+    }
+
+    /// The closed addresses (G226) as (local part, domain id, mailbox id).
+    fn closed_addresses(&self) -> BTreeSet<(String, String, String)> {
+        self.rows(ADDRESSES, every_row())
+            .iter()
+            .filter(|row| row.get("closed") == Some(&Value::Bool(true)))
+            .map(|row| (text_of(row, "local_part").to_string(), text_of(row, "domain").to_string(), text_of(row, "mailbox").to_string()))
+            .collect()
+    }
+
+    /// The address row (local part `local`, domain `domain`).
+    fn address_row(&self, local: &str, domain: &str) -> Row {
+        let rows = self.rows(ADDRESSES, Expr::And(vec![eq("local_part", local), eq("domain", domain)]));
+        assert_eq!(rows.len(), 1, "one row of {local}: {rows:?}");
+        rows.into_iter().next().unwrap_or_default()
     }
 
     /// The special of each special folder of `mailbox`.
@@ -240,8 +257,8 @@ async fn a_new_shared_mailbox_gets_its_folders() {
 }
 
 /// C2: the coverage gives `ann.lee@a.test`, `bob@a.test`, `bob2@a.test` and `bob@b.test` (`rule`), nothing on `c.test`
-/// and nothing for the guest. A stale `rule` row is removed; a `manual` row is never removed (the twin of the removal).
-/// Bob out of `team` loses `bob@b.test` at the next run.
+/// and nothing for the guest. A stale `rule` row is closed (G226: the row stays); a `manual` row is never closed (the
+/// twin of the close). Bob out of `team` loses `bob@b.test` at the next run: the row is closed.
 #[tokio::test]
 async fn coverage() {
     let fx = fixture().await;
@@ -276,7 +293,9 @@ async fn coverage() {
     assert_eq!((count.added, count.removed, count.moved), (0, 2, 0), "{count:?}");
     let mut after = expected.clone();
     after.remove(&("bob".to_string(), fx.b.clone(), bob_box.clone()));
-    assert_eq!(fx.rule_addresses(), after, "bob@b.test and the stale row are removed");
+    assert_eq!(fx.rule_addresses(), after, "bob@b.test and the stale row are no longer open");
+    let closed = BTreeSet::from([("bob".to_string(), fx.b.clone(), bob_box.clone()), ("old".to_string(), fx.c.clone(), ann_box.clone())]);
+    assert_eq!(fx.closed_addresses(), closed, "bob@b.test and the stale row are closed, not deleted");
     let manual: BTreeSet<String> =
         fx.addresses().into_iter().filter(|(_, _, _, source)| source == "manual").map(|(local, _, _, _)| local).collect();
     assert_eq!(manual, BTreeSet::from(["info".to_string(), "sales".to_string()]), "a manual row is never removed");
@@ -437,13 +456,14 @@ fn email_name_of(fx: &Fx, user: &str) -> Option<String> {
 }
 
 /// C5c (core spec 6a, "a package that lists members reads `deleted`"): a deleted user is not a user of mail. After the
-/// delete of bob, one run removes the `rule` addresses of his personal mailbox and clears the email name of his profile,
-/// so the name is free at once: a new user `rob` with bob's old address, made before that run, gets the email name `bob`
-/// and `bob@a.test` in the same run. The profile, the personal mailbox and its owner row of bob stay (package rows
-/// that name the user stay), and no run makes them again. A user deleted before the first run (`zed`) gets no profile
-/// and no mailbox, and no run logs `mail_profile_failed`. The twin: before the delete, bob has his name and addresses.
+/// delete of bob, his addresses are closed (G226, ruling 24: the offboard step or the run closes them, none is deleted)
+/// and one run clears the email name of his profile. The closed rows still hold the name `bob`, so a new user `rob` with
+/// bob's old address, made before that run, gets a numbered email name, and `bob@a.test` takes no mail. The profile, the
+/// personal mailbox and its owner row of bob stay (package rows that name the user stay), and no run makes them again. A
+/// user deleted before the first run (`zed`) gets no profile and no mailbox, and no run logs `mail_profile_failed`. The
+/// twin: before the delete, bob has his name and addresses.
 #[tokio::test]
-async fn a_deleted_user_gets_no_mail_and_frees_the_name() {
+async fn a_deleted_user_gets_no_mail_and_keeps_the_name_taken() {
     let fx = fixture().await;
     let zed = fx.h.make_user_with("zed", "member", Some("zed@corp.test"), None);
     fx.h.delete_user(&zed).await;
@@ -459,23 +479,27 @@ async fn a_deleted_user_gets_no_mail_and_frees_the_name() {
     assert_eq!(of_bob(&fx), twin, "the twin: bob is a user of mail");
     assert_eq!(email_name_of(&fx, &fx.bob).as_deref(), Some("bob"), "the twin");
 
-    // The new user comes before the next run, so that one run frees the name and gives it (the addresses of bob are not
-    // taken, although the coverage step removes them only after the profile step).
+    // The new user comes before the next run: the closed addresses of bob hold the name in that run too.
     fx.h.delete_user(&fx.bob).await;
     let rob = fx.h.make_user_with("rob", "member", Some("bob@corp.test"), None);
     let (log, count) = ferrobase_testlog::capture_async(fx.run(ReconcileReason::Hourly)).await;
     assert!(log.events.iter().all(|event| event.field("event") != Some("mail_profile_failed")), "{:?}", log.events);
     assert_eq!((count.profiles, count.mailboxes), (1, 1), "only rob gets a profile: {count:?}");
-    assert_eq!(of_bob(&fx), BTreeSet::new(), "no rule address of the deleted user");
-    assert_eq!(email_name_of(&fx, &fx.bob), None, "the email name of the deleted user is free");
+    assert_eq!(of_bob(&fx), BTreeSet::new(), "no open rule address of the deleted user");
+    let closed: BTreeSet<(String, String)> =
+        fx.closed_addresses().into_iter().filter(|(_, _, mailbox)| *mailbox == bob_box).map(|(local, domain, _)| (local, domain)).collect();
+    assert_eq!(closed, twin, "the addresses of the deleted user are closed, not deleted");
+    assert_eq!(email_name_of(&fx, &fx.bob), None, "the email name of the deleted user is cleared");
     assert_eq!(fx.personal(&fx.bob), bob_box, "the personal mailbox of the deleted user stays");
     let owners = fx.rows(MEMBERS, Expr::And(vec![eq("mailbox", &bob_box), eq("user", &fx.bob), eq("role", "owner")]));
     assert_eq!(owners.len(), 1, "the owner row stays");
-    assert_eq!(email_name_of(&fx, &rob).as_deref(), Some("bob"), "the freed name goes to the new user");
+    // `bob2` is the name of the user bob2 of the fixture.
+    assert_eq!(email_name_of(&fx, &rob).as_deref(), Some("bob3"), "the closed rows hold the name: the new user gets bob3");
     let rob_box = fx.personal(&rob);
-    match resolve(&fx.system(), &fx.settings, "bob@a.test") {
-        Ok(Recipient::Mailbox { mailbox, .. }) => assert_eq!(mailbox, rob_box, "bob@a.test reaches rob"),
-        other => panic!("bob@a.test: {other:?}"),
+    assert_eq!(resolve(&fx.system(), &fx.settings, "bob@a.test"), Err(RouteError::Unknown), "bob@a.test takes no mail");
+    match resolve(&fx.system(), &fx.settings, "bob3@a.test") {
+        Ok(Recipient::Mailbox { mailbox, .. }) => assert_eq!(mailbox, rob_box, "bob3@a.test reaches rob"),
+        other => panic!("bob3@a.test: {other:?}"),
     }
     let again = fx.run(ReconcileReason::Hourly).await;
     assert_eq!((again.profiles, again.mailboxes, again.added, again.removed, again.moved), (0, 0, 0, 0, 0), "{again:?}");
@@ -747,7 +771,7 @@ fn set_email_name(fx: &Fx, user: &str, name: &str) {
 
 /// Fix round 3, item 1: a held `rule` row stays only on a domain whose coverage still has the user, else it is a stale
 /// grant. Bob is held (`*`) with `bob@a` (everyone) and `bob@b` (the group `team`); he leaves the team, so `bob@b`
-/// goes. The twin: `bob@a`, which the coverage still gives him, stays.
+/// is closed (G226). The twin: `bob@a`, which the coverage still gives him, stays open.
 #[tokio::test]
 async fn a_held_row_goes_with_its_coverage() {
     let fx = fixture().await;
@@ -759,6 +783,7 @@ async fn a_held_row_goes_with_its_coverage() {
     assert_eq!((count.added, count.moved, count.removed), (0, 0, 1), "{count:?}");
     let rules = fx.rule_addresses();
     assert!(!rules.contains(&("bob".to_string(), fx.b.clone(), bob_box.clone())), "the stale grant goes: {rules:?}");
+    assert!(fx.closed_addresses().contains(&("bob".to_string(), fx.b.clone(), bob_box.clone())), "the stale grant is closed");
     assert!(rules.contains(&("bob".to_string(), fx.a.clone(), bob_box)), "the twin: {rules:?}");
 }
 
@@ -800,6 +825,132 @@ async fn a_profile_with_no_email_name_gets_one() {
     assert_eq!(fx.rule_addresses(), rules);
 }
 
+/// Writes a received message `test_id(name)` of `mailbox` delivered to the address `address`, and gives its id and its
+/// (`delivered_to`, `_version`).
+async fn message_to(fx: &Fx, name: &str, mailbox: &str, address: &str) -> (String, (String, i64)) {
+    let (id, thread) = (test_id(name), test_id(&format!("t-{name}")));
+    fx.insert(THREADS, &[("id", text(&thread)), ("mailbox", text(mailbox))]);
+    let files = fx.h.cx().files().expect("the files service");
+    let blob = put_raw(&files, None, RawSource::Bytes(Bytes::from_static(b"Subject: x\r\n\r\nbody\r\n")), LIMIT).await.expect("the blob");
+    let fields = [
+        ("id", text(&id)),
+        ("mailbox", text(mailbox)),
+        ("thread", text(&thread)),
+        ("raw", text(&blob.id)),
+        ("direction", text("in")),
+        ("received_at", Value::Int(T0)),
+        ("size", Value::Int(20)),
+        ("delivered_to", text(address)),
+    ];
+    fx.insert(MESSAGES, &fields);
+    let state = message_state(fx, &id);
+    (id, state)
+}
+
+/// The (`delivered_to`, `_version`) of the message `id`.
+fn message_state(fx: &Fx, id: &str) -> (String, i64) {
+    let message = fx.system().get(MESSAGES, id).expect("the read").expect("the message");
+    (text_of(&message, "delivered_to").to_string(), int_of(&message, "_version"))
+}
+
+/// Sets the coverage of the domain `domain`.
+fn set_coverage(fx: &Fx, domain: &str, coverage: &str) {
+    fx.system().update(DOMAINS, domain, row(&[("coverage", text(coverage))]), None).expect("the coverage");
+}
+
+/// G226 (rulings 20 and 24 of the mail-gaps plan): a coverage change from `everyone` to `manual` closes the `rule` rows
+/// of `a.test` in place: bob's row keeps its id, and a message that names it keeps its `delivered_to` and its
+/// `_version`. Back to `everyone`, the same row opens again, with no second row.
+#[tokio::test]
+async fn a_coverage_change_closes_the_rule_address() {
+    let fx = fixture().await;
+    fx.run(ReconcileReason::Start).await;
+    let bob_box = fx.personal(&fx.bob);
+    let before = fx.address_row("bob", &fx.a);
+    let id = text_of(&before, "id").to_string();
+    assert_eq!(before.get("closed"), Some(&Value::Bool(false)), "the twin: the row is open");
+    let (message, named) = message_to(&fx, "m-bob", &bob_box, &id).await;
+
+    set_coverage(&fx, &fx.a, "manual");
+    let count = fx.run(ReconcileReason::Changes).await;
+    assert_eq!((count.added, count.removed, count.moved), (0, 3, 0), "the three rows of a.test close: {count:?}");
+    let closed = fx.address_row("bob", &fx.a);
+    assert_eq!((text_of(&closed, "id"), closed.get("closed")), (id.as_str(), Some(&Value::Bool(true))), "the same row, closed");
+    assert_eq!(text_of(&closed, "source"), "rule", "the row stays a rule row");
+    assert_eq!(message_state(&fx, &message), named, "the message does not change");
+
+    set_coverage(&fx, &fx.a, "everyone");
+    let count = fx.run(ReconcileReason::Changes).await;
+    assert_eq!((count.added, count.removed, count.moved), (3, 0, 0), "the three rows open again: {count:?}");
+    let open = fx.address_row("bob", &fx.a);
+    assert_eq!((text_of(&open, "id"), open.get("closed")), (id.as_str(), Some(&Value::Bool(false))), "the same row, open");
+    assert_eq!(message_state(&fx, &message), named, "the message does not change");
+}
+
+/// G226 (ruling 24): a member who becomes a guest loses the `rule` addresses (closed), and gets the same rows back (same
+/// ids, open) as a member again.
+#[tokio::test]
+async fn a_guest_gets_the_same_address_back() {
+    let fx = fixture().await;
+    fx.run(ReconcileReason::Start).await;
+    let ids = |fx: &Fx| -> Vec<(String, Option<Value>)> {
+        [&fx.a, &fx.b]
+            .iter()
+            .map(|domain| {
+                let found = fx.address_row("bob", domain);
+                (text_of(&found, "id").to_string(), found.get("closed").cloned())
+            })
+            .collect()
+    };
+    let open = ids(&fx);
+    assert!(open.iter().all(|(_, closed)| *closed == Some(Value::Bool(false))), "the twin: open rows {open:?}");
+
+    fx.h.set_role(&fx.bob, "guest");
+    fx.run(ReconcileReason::Changes).await;
+    let as_guest = ids(&fx);
+    let closed: Vec<_> = open.iter().map(|(id, _)| (id.clone(), Some(Value::Bool(true)))).collect();
+    assert_eq!(as_guest, closed, "a guest's rows are closed, with the same ids");
+
+    fx.h.set_role(&fx.bob, "member");
+    let count = fx.run(ReconcileReason::Changes).await;
+    assert_eq!(ids(&fx), open, "a member again: the same rows, open");
+    assert_eq!((count.added, count.removed), (2, 0), "{count:?}");
+}
+
+/// G226 (ruling 24): a closed row is given to nobody else. The closed address `lea@a.test` of a deleted user holds its
+/// name: a new user with the email `lea@corp.test` gets another email name and no `lea` address, and the closed row does
+/// not change. The twin: a manager sets the email name of ann to `lea`; ann gets no `lea` address, and the closed row
+/// does not change.
+#[tokio::test]
+async fn a_closed_address_is_given_to_nobody_else() {
+    let fx = fixture().await;
+    let lea = fx.h.make_user_with("lea", "member", Some("lea@corp.test"), None);
+    fx.run(ReconcileReason::Start).await;
+    let lea_box = fx.personal(&lea);
+    fx.h.delete_user(&lea).await;
+    fx.run(ReconcileReason::Hourly).await;
+    let closed = fx.address_row("lea", &fx.a);
+    assert_eq!((text_of(&closed, "mailbox"), closed.get("closed")), (lea_box.as_str(), Some(&Value::Bool(true))), "lea@ is closed");
+    assert_eq!(text_of(&closed, "source"), "manual", "the offboard step closes it as manual, so no run reopens it");
+    let version = int_of(&closed, "_version");
+
+    let leo = fx.h.make_user_with("leo", "member", Some("lea@corp.test"), None);
+    fx.run(ReconcileReason::Changes).await;
+    let name = email_name_of(&fx, &leo);
+    assert!(name.is_some() && name.as_deref() != Some("lea"), "the new user gets another name: {name:?}");
+    let lea_rows = fx.rows(ADDRESSES, eq("local_part", "lea"));
+    assert_eq!(lea_rows.len(), 1, "no second lea row: {lea_rows:?}");
+    assert_eq!(int_of(&fx.address_row("lea", &fx.a), "_version"), version, "the closed row does not change");
+
+    set_email_name(&fx, &fx.ann, "lea");
+    let (log, _) = ferrobase_testlog::capture_async(fx.run(ReconcileReason::Changes)).await;
+    let after = fx.address_row("lea", &fx.a);
+    assert_eq!((int_of(&after, "_version"), after.get("closed")), (version, Some(&Value::Bool(true))), "the closed row does not change");
+    assert_eq!(fx.rows(ADDRESSES, eq("local_part", "lea")).len(), 1, "ann gets no lea row");
+    let taken = log.events.iter().filter(|event| event.field("event") == Some("mail_address_taken")).count();
+    assert!(taken >= 1, "the run logs mail_address_taken: {:?}", log.events);
+}
+
 /// Fix 4: a stop during a run ends the run before its next step: the held run makes no profile, the tasks of the
 /// instance end while the run is held, and a call after the stop makes no row either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -818,10 +969,11 @@ async fn a_stop_ends_a_run() {
     assert!(fx.rows(PROFILES, every_row()).is_empty(), "the stopped run made no profile");
 }
 
-/// Fix 5 (fix round 2, item 4): the start task runs the reconciler: users made before the start get their profiles. A
-/// user made after the start (`users` is not followed) gets no profile until the hourly task runs the reconciler, when
-/// the database clock passes one hour (the test wakes the task, which reads the clock). The twin: before the hour, the
-/// new user has no profile.
+/// Fix 5 (fix round 2, item 4): the start task runs the reconciler: users made before the start get their profiles. The
+/// hourly task runs the reconciler when the database clock passes one hour (the test wakes the task, which reads the
+/// clock). A new user is a change of `users`, which the follow reconciles at once (G203, follow FW2). So the test holds
+/// the reconcile task of the follow at the batch of the new user, and only the hourly run can make its profile. The twin:
+/// before the hour, with the follow held, the new user has no profile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_start_and_the_hour_run_the_reconciler() {
     let fx = fixture().await;
@@ -844,14 +996,30 @@ async fn the_start_and_the_hour_run_the_reconciler() {
         .expect("the follow")
         .expect("the watch");
 
+    // The reconcile task of the follow waits at the batch of fay until the hourly run ended.
+    let (held_tx, mut held) = tokio::sync::mpsc::unbounded_channel();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let fay_id = test_id("fay");
+    fx.inst.set_batch_hook(Arc::new(move |task, batch| {
+        if task == FollowTask::Reconcile && batch.changes.iter().any(|change| change.id == fay_id) {
+            let _ = held_tx.send(());
+            // A failure path only: the test sends the release.
+            let released = release_rx.lock().unwrap_or_else(PoisonError::into_inner).recv_timeout(HANG_GUARD);
+            assert!(released.is_ok(), "the release of the reconcile task");
+        }
+    }));
+
     let fay = fx.h.make_user_with("fay", "member", Some("fay@corp.test"), None);
+    tokio::time::timeout(HANG_GUARD, held.recv()).await.expect("the reconcile task is held at fay").expect("the hook");
     let mut hourly = fx.inst.hourly_runs();
     assert_eq!(*hourly.borrow(), 0, "no hourly run before the hour");
-    assert!(fx.rows(PROFILES, eq("user", &fay)).is_empty(), "the twin: before the hour, fay has no profile");
+    assert!(fx.rows(PROFILES, eq("user", &fay)).is_empty(), "the twin: before the hour, with the follow held, fay has no profile");
     fx.h.clock().set(T0 + 3_600_000);
     fx.inst.wake_hourly();
     tokio::time::timeout(HANG_GUARD, hourly.wait_for(|runs| *runs >= 1)).await.expect("the hourly run").expect("the watch");
     assert_eq!(fx.rows(PROFILES, eq("user", &fay)).len(), 1, "the hourly run made the profile of fay");
+    release.send(()).expect("the release");
     fx.inst.stop();
     for task in tasks {
         tokio::time::timeout(HANG_GUARD, task).await.expect("the task ends at the stop").expect("no panic");

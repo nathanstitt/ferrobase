@@ -1,10 +1,11 @@
 //! The reconciler (spec 11.3 and 20.4; plan rulings 10, 11, 28 and 29): it makes the profile and the personal mailbox of
-//! each user who is not a guest, it makes and removes the `rule` addresses of the coverage of each domain, it keeps the
-//! old address of a user whose `email_name` changed as a `manual` address, and it logs each shared mailbox with no owner.
+//! each user who is not a guest, it makes, closes and reopens the `rule` addresses of the coverage of each domain, it
+//! keeps the old address of a user whose `email_name` changed as a `manual` address, and it logs each shared mailbox with
+//! no owner.
 //! It makes the six special folders of each mailbox, personal and shared. It deletes no draft: a draft is shared by the
 //! members of its mailbox, so a draft whose author left the mailbox, or has no author, stays. Each run does these steps:
-//! the start, the hourly run, a follow batch and the route. At the route `POST /api/mailproto/reconcile` it also
-//! computes the counters of each mailbox again.
+//! the start, the hourly run, a follow batch (also after a change of `users`) and the route. At the route
+//! `POST /api/mailproto/reconcile` it also computes the counters of each mailbox again.
 //!
 //! At most one run is in progress for an instance at one time. A request that comes during a run waits for one more run,
 //! which starts after the run in progress ends; each request that comes during that same run waits for that run too, so
@@ -12,22 +13,28 @@
 //! one more run also computes the counters again, whatever the reason of the request that started it. A stop of the
 //! instance ends a run before its next step.
 //!
+//! The reconciler never deletes an address (G226, rulings 20 and 24 of the mail-gaps plan): to remove a `rule` address it
+//! sets `closed = true` on the row, because a delete would rewrite `delivered_to` of each message that names it. A closed
+//! row takes no mail, and it holds its name: the coverage never moves, renames or closes it again, and never gives its
+//! name to another mailbox (`mail_address_taken`). When the coverage wants the name of a closed `rule` row for the same
+//! mailbox again, the row opens (same id).
+//!
 //! A user who becomes a guest keeps the profile and the personal mailbox, because a change of role must not destroy mail;
-//! only the `rule` addresses of the user are removed. An `email_name` that a manager set to a reserved name or to a form
+//! only the `rule` addresses of the user are closed. An `email_name` that a manager set to a reserved name or to a form
 //! that [`email_name`] never gives gets no address: the reconciler logs the id of the profile and keeps the old `rule`
 //! addresses of the user on each domain whose coverage still has the user. When the coverage gives the same address to
 //! another user, the row moves to the mailbox of that user.
 //!
 //! A deleted user (core spec 6a) is no user of mail, as a guest is not: the reconciler makes no profile and no personal
-//! mailbox for the user, removes the `rule` addresses of the user, and does not count the user's owner row as an owner.
-//! It also clears the `email_name` of the user's profile and does not count the user's `rule` addresses as taken, so a
-//! new user can get the name at once. The profile, the personal mailbox, its owner row and the mail stay: the rows of a
-//! package that name the user stay. The offboard step of the delete (`offboard.rs`) already removed the user's
-//! identities and `rule` addresses, and moved or removed the `manual` addresses.
+//! mailbox for the user, closes the `rule` addresses of the user, and does not count the user's owner row as an owner.
+//! It also clears the `email_name` of the user's profile, but the user's closed addresses still hold their names, so a
+//! new user with the same name gets a numbered name. The profile, the personal mailbox, its owner row and the mail stay:
+//! the rows of a package that name the user stay. The offboard step of the delete (`offboard.rs`) already removed the
+//! user's identities, and closed or moved the addresses.
 //!
 //! Each write is a `system()` write. The rows that the reconciler writes are derived from rows that were already
 //! validated: the users (the core collection), the profiles, the domains, their groups and the core group members. A
-//! `manual` row is never removed or changed (spec 11.3), except that the reconciler itself turns an old `rule` row into a
+//! `manual` row is never closed or changed (spec 11.3), except that the reconciler itself turns an old `rule` row into a
 //! `manual` row when the `email_name` of its user changed.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,7 +66,7 @@ pub enum ReconcileReason {
     Start,
     /// The hourly run (the database clock).
     Hourly,
-    /// A follow batch of mail or group rows (Task 8b).
+    /// A follow batch of mail, group or user rows (Task 8b; G203).
     Changes,
     /// The route `POST /api/mailproto/reconcile` of a manager.
     Route,
@@ -77,9 +84,9 @@ pub struct ReconcileCount {
     pub profiles: usize,
     /// The personal mailboxes that the run made.
     pub mailboxes: usize,
-    /// The `rule` addresses that the run added.
+    /// The `rule` addresses that the run added or reopened.
     pub added: usize,
-    /// The `rule` addresses that the run removed.
+    /// The `rule` addresses that the run closed (G226: never deleted).
     pub removed: usize,
     /// The `rule` addresses of an old `email_name` that the run kept as `manual` addresses.
     pub moved: usize,
@@ -415,6 +422,8 @@ struct Address {
     id: String,
     mailbox: Option<String>,
     rule: bool,
+    /// The row is closed (G226): it takes no mail, and it keeps its name.
+    closed: bool,
     version: Option<i64>,
 }
 
@@ -468,6 +477,7 @@ impl World {
                     id: text(row, "id")?.to_string(),
                     mailbox: text(row, "mailbox").map(str::to_string),
                     rule: text(row, "source") == Some("rule"),
+                    closed: row.get("closed") == Some(&Value::Bool(true)),
                     version: int(row, "_version"),
                 };
                 Some((key, address))
@@ -476,18 +486,10 @@ impl World {
         Ok(World { users, profiles, personal, addresses })
     }
 
-    /// The personal mailboxes of the deleted users.
-    fn deleted_mailboxes(&self) -> BTreeSet<&str> {
-        self.users.iter().filter(|user| user.deleted).filter_map(|user| self.personal.get(&user.id)).map(String::as_str).collect()
-    }
-
-    /// The addresses that hold their local part: each address but a `rule` address of the personal mailbox of a deleted
-    /// user, which the coverage step of this run removes before it adds an address.
+    /// The addresses that hold their local part: each address, open or closed. A closed row keeps its name (G226, ruling
+    /// 24), so the coverage never gives the address of a person who left to another person.
     fn holding(&self) -> impl Iterator<Item = (&(String, String), &Address)> {
-        let freed = self.deleted_mailboxes();
-        self.addresses
-            .iter()
-            .filter(move |(_, address)| !(address.rule && address.mailbox.as_deref().is_some_and(|mailbox| freed.contains(mailbox))))
+        self.addresses.iter()
     }
 
     /// The names that a new profile cannot take: the email name of each profile and the local part of each address that
@@ -497,8 +499,9 @@ impl World {
         names.chain(self.holding().map(|((local, _), _)| local.clone())).collect()
     }
 
-    /// Clears the email name of the profile of each deleted user (core spec 6a), so a new user can take it at once. The
-    /// profile stays. A failure is logged with the id of the profile, and the name stays taken until a run clears it.
+    /// Clears the email name of the profile of each deleted user (core spec 6a). The profile stays. The local part stays
+    /// taken while an address row (closed) holds it. A failure is logged with the id of the profile, and the name stays
+    /// taken until a run clears it.
     fn free_names(&mut self, data: &PackageData) {
         for user in self.users.iter().filter(|user| user.deleted) {
             let Some(profile) = self.profiles.get_mut(&user.id) else { continue };
@@ -613,12 +616,12 @@ impl World {
 
     /// The `rule` addresses of the coverage of each domain (spec 11.3): see the module text. Each write is its own, so a
     /// failure of one address (a row that a client changed meanwhile) is logged with its id, and the run goes on; the
-    /// next run tries it again.
+    /// next run tries it again. A closed row is never moved, renamed or closed again; it is reopened only for its own
+    /// mailbox (G226, ruling 24).
     fn coverage(&mut self, data: &PackageData, ids: &dyn RowIds, count: &mut ReconcileCount) -> Result<(), DataError> {
         let (wanted, held) = self.wanted(data)?;
-        let mut deleted = BTreeSet::new();
         let mut given = BTreeSet::new();
-        for (key, address) in self.addresses.iter().filter(|(_, address)| address.rule) {
+        for (key, address) in self.addresses.iter().filter(|(_, address)| address.rule && !address.closed) {
             let mailbox = address.mailbox.as_deref();
             if mailbox.is_some() && wanted.get(key).map(String::as_str) == mailbox {
                 continue;
@@ -651,11 +654,11 @@ impl World {
                 }
                 continue;
             }
-            match data.delete(ADDRESSES, &address.id, address.version) {
-                Ok(()) => {
-                    count.removed += 1;
-                    deleted.insert(key.clone());
-                }
+            // The row is closed, never deleted: a delete would rewrite `delivered_to` of each message that names it
+            // (G226, ruling 20). It keeps `source = 'rule'`, so a later run can reopen it for the same mailbox.
+            let set = row_of(vec![("closed", Value::Bool(true))]);
+            match data.update(ADDRESSES, &address.id, set, address.version) {
+                Ok(_) => count.removed += 1,
                 Err(error) => address_failed(&error, &address.id),
             }
         }
@@ -664,9 +667,20 @@ impl World {
             if given.contains(&key) {
                 continue;
             }
-            if let Some(held) = self.addresses.get(&key).filter(|_| !deleted.contains(&key)) {
-                if held.mailbox.as_ref() != Some(mailbox) {
-                    // Another row (a manual address, a group) holds the name: the user gets no address on that domain.
+            if let Some(held) = self.addresses.get(&key) {
+                let own = held.mailbox.as_ref() == Some(mailbox);
+                if held.closed && held.rule && own {
+                    // The user who had the address wants it again (a guest who is a member again, a domain back in the
+                    // coverage): the same row opens.
+                    let set = row_of(vec![("closed", Value::Bool(false))]);
+                    match data.update(ADDRESSES, &held.id, set, held.version) {
+                        Ok(_) => count.added += 1,
+                        Err(error) => address_failed(&error, &held.id),
+                    }
+                } else if held.closed || !own {
+                    // Another row (a manual address, a group, a closed row of another mailbox or a closed manual row)
+                    // holds the name: the user gets no address on that domain. A row that this run closed is still
+                    // marked open here; it was closed because the coverage wants the name for another mailbox.
                     tracing::warn!(
                         event = "mail_address_taken",
                         code = "mail_address_taken",
@@ -695,7 +709,7 @@ impl World {
     /// user of mail (not a guest, not deleted) who has a profile with an email name and a personal mailbox. Also the held
     /// pairs (personal mailbox, domain id) whose `rule` rows stay as they are: for each user of mail whose profile has no
     /// email name or one that [`is_email_name`] refuses (logged with the id of the profile, never the name), each domain
-    /// whose coverage still has the user. A guest or a deleted user is in neither, so its `rule` rows go.
+    /// whose coverage still has the user. A guest or a deleted user is in neither, so its `rule` rows are closed.
     fn wanted(&self, data: &PackageData) -> Result<Wanted, DataError> {
         let domains: Vec<(String, String)> = find_all(data, DOMAINS, every_row())?
             .iter()

@@ -870,8 +870,9 @@ declare module 'ferrobase:server' {
          * reason and the message. A `reject` that a `before` hook of a write of `ctx.db` throws, and that this hook does not
          * catch, refuses the delete the same way, with the reason of that hook. Each other throw, a timeout
          * (`--transaction-hook-limit-ms`, `--hook-wall-limit-ms`), the memory limit, and a return value that is not
-         * nothing or a record of counts fail the delete with `offboard_failed` (500); the cause goes to the log only.
-         * Either way nothing of the delete commits.
+         * nothing or a record of counts fail the delete with `offboard_failed` (500); the cause goes to the log only. A
+         * write of `ctx.db` over `writes.maxChangeBytes` fails the delete with `write_too_large` (413), also when the hook
+         * catches its error. Either way nothing of the delete commits.
          *
          * The writes of `ctx.db` run their guards and `before` hooks; the delete runs no `beforeCommit` and no `after`
          * hook. `ctx.db` cannot change the guarded `users` columns or read the private auth tables. `fetch`, `mail`, the
@@ -1709,7 +1710,8 @@ declare module 'ferrobase:server' {
      * function does not have, and a model that is not JSON (a getter, a function, a cycle, a value that is not finite) or
      * that is nested deeper than 512 levels, are `invalid_request`. More than 8 calls in flight in one call (conversions,
      * fetches and mails together) is `limit_exceeded`. A format or a pair of formats that the converter does not support
-     * is `unsupported_format`; no free worker within `convert.waitMs` is `server_busy`; each other failure (a damaged
+     * is `unsupported_format`; no free worker within `convert.waitMs` (10 s by default), or by 1 s before the wall limit
+     * of the call, is `server_busy`, which the call can catch; each other failure (a damaged
      * file, a limit, an input over 256 MiB) is `convert_failed`.
      *
      * The limits for server code: the input, the source and the output file are each at most 256 MiB; a larger output
@@ -1935,8 +1937,8 @@ declare module 'ferrobase:server' {
      * a user of a sign-in session; a call with no user, an API token and an impersonation session get `not_allowed`. In a
      * guard, a hook, an offboard hook, a seat rule, a transaction, a job, `after`, cron and a seed, each throws
      * `unavailable_here`. The answer is that of R44. The errors are those of R44 and R57: `not_allowed`,
-     * `transfer_target_invalid`, `offboard_refused` (with `reason`), `offboard_failed`, `last_owner`, `last_superuser`,
-     * `invalid_request`, `server_busy`.
+     * `transfer_target_invalid`, `offboard_refused` (with `reason`), `offboard_failed`, `write_too_large`, `last_owner`,
+     * `last_superuser`, `invalid_request`, `server_busy`.
      */
     export const auth: {
         readonly admin: {

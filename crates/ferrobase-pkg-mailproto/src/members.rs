@@ -141,10 +141,19 @@ fn role_in(data: &PackageData, user: &str, mailbox: &str) -> Result<Option<Membe
     Ok(user_mailboxes(data, user)?.into_iter().find(|(held, _)| held == mailbox).map(|(_, role)| role))
 }
 
+/// Whether `user` is a writer of `mailbox` (the `writer` term of the schema): an `owner` or a `member`, direct or through
+/// a group. A reader, a guest, a deleted user and a user with no row are not.
+///
+/// # Errors
+/// The read errors of `data`.
+pub(crate) fn is_writer(data: &PackageData, user: &str, mailbox: &str) -> Result<bool, DataError> {
+    Ok(matches!(role_in(data, user, mailbox)?, Some(MemberRole::Owner | MemberRole::Member)))
+}
+
 /// Whether `user` may send as `address` (spec 16, ruling 22): an address row of a mailbox where the user is an `owner` or
 /// a `member`. The whole address is made lower case and is looked up with an exact compare, so a stored local part with
-/// an upper-case letter never matches. A group address, the catch-all (`*`), a guest and a deleted user are always
-/// `Denied`; a sub-address is not the base address.
+/// an upper-case letter never matches. A group address, the catch-all (`*`), a closed address (G226), a guest and a
+/// deleted user are always `Denied`; a sub-address is not the base address.
 ///
 /// # Errors
 /// The read errors of `data`.
@@ -166,6 +175,10 @@ pub fn send_as(data: &PackageData, user: &str, address: &str) -> Result<SendAs, 
     else {
         return Ok(SendAs::Denied);
     };
+    // A closed address sends no mail (G226, ruling 22), also for an identity that was made before the close.
+    if crate::route::is_closed(&row) {
+        return Ok(SendAs::Denied);
+    }
     // A group cannot send (spec 11.2): only an address of a mailbox can be sent as.
     let (Some(address_id), Some(mailbox)) = (text(&row, "id"), text(&row, "mailbox")) else { return Ok(SendAs::Denied) };
     Ok(match role_in(data, user, mailbox)? {

@@ -4,9 +4,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use ::bytes::Bytes;
-use ferrobase_data::Clock;
+use ferrobase_data::{Clock, HookTimer};
 use futures_util::StreamExt;
 use futures_util::future::{AbortHandle, Aborted, abortable};
 use futures_util::stream::FuturesUnordered;
@@ -573,6 +574,33 @@ impl StreamTable {
 /// and never reads it.
 pub(crate) type Taken = Option<tokio::sync::OwnedSemaphorePermit>;
 
+/// The wall end of the attempt of a call, on the clock of the pool's timer (ruling 27 of lane mail-gaps, G222). The
+/// attempt writes it: at its start, and again at the rearm of an `after` run and a job, before the JS runs. A side
+/// request reads it from here, never from the text of the request.
+#[derive(Clone)]
+pub(crate) struct CallEnd {
+    timer: Arc<dyn HookTimer>,
+    end: Arc<Mutex<Instant>>,
+}
+
+impl CallEnd {
+    /// The end `end` on the clock of `timer`.
+    pub(crate) fn new(timer: Arc<dyn HookTimer>, end: Instant) -> CallEnd {
+        CallEnd { timer, end: Arc::new(Mutex::new(end)) }
+    }
+
+    /// The call now ends at `end`.
+    pub(crate) fn set(&self, end: Instant) {
+        *self.end.lock().unwrap_or_else(PoisonError::into_inner) = end;
+    }
+
+    /// The time from now to the end; zero when the end has passed.
+    pub(crate) fn rest(&self) -> Duration {
+        let end = *self.end.lock().unwrap_or_else(PoisonError::into_inner);
+        end.saturating_duration_since(self.timer.now())
+    }
+}
+
 /// What a side request may use: the clock of the database (the clock itself, not the database or the pool: an attempt
 /// does not keep an `Arc` of the pool, whose drop joins the threads), the files service, the streams and the fetch count
 /// of the call.
@@ -595,6 +623,8 @@ pub(crate) struct SideContext {
     pub(crate) thumbs: Option<Arc<dyn crate::AppThumbs>>,
     /// The convert service that `convert.*` use; `None` when none is attached to the pool.
     pub(crate) convert: Option<Arc<dyn crate::convert::AppConvert>>,
+    /// The wall end of this attempt of the call: a conversion waits for a place at most until a margin before it.
+    pub(crate) call_end: CallEnd,
     /// The grant `fetch` of the package of the call (plan 4f, ruling 6).
     pub(crate) fetch: Arc<fetch::FetchGrant>,
     /// The connection of a listener call (plan 3c-2, ruling 16): `Some` only in the attempt of a listener call. The
@@ -1054,6 +1084,7 @@ mod tests {
             mail: None,
             push: None,
             convert: None,
+            call_end: CallEnd::new(Arc::new(ferrobase_data::SystemTimer), crate::call::never_after(Instant::now())),
             fetch: Arc::new(fetch::FetchGrant { package: None, grants: ferrobase_data::Grants::app_code() }),
             listener: None,
             route: None,

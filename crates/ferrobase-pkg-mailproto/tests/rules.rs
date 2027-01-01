@@ -334,6 +334,53 @@ async fn members_read_and_others_do_not() {
     assert!(fx.user(&fx.dan).get(ADDRESSES, &fx.address_support).expect("a read").is_some(), "a member reads an address by id");
 }
 
+/// R-M1: a manager with no `members` row (`mia`) reads the shared mailbox `support` and the `members` rows of each
+/// shared mailbox, and nothing of the mail: no thread, message, delivery, folder, state or `thread_states` row. The
+/// twin: `dan`, who is not a manager, reads none of them.
+#[tokio::test]
+async fn a_manager_reads_shared_mailboxes_and_their_members() {
+    let fx = fixture().await;
+    let mia_id = fx.h.make_user("mia", "admin");
+    let (mia, dan) = (fx.user(&mia_id), fx.user(&fx.dan));
+    assert_eq!(reads_support(&fx, &mia), [true, false, false, false], "mia reads the mailbox only");
+    assert_eq!(reads_shared(&fx, &mia), [false; 4], "mia reads no mail");
+    assert_eq!(found_ids(&mia, MAILBOXES), BTreeSet::from([fx.support.clone(), fx.sales.clone()]), "mia finds both shared mailboxes");
+    let expected: BTreeSet<String> = ["m-ann", "m-team", "m-cat", "m-eve", "ms-ann", "ms-bob"].into_iter().map(test_id).collect();
+    assert_eq!(found_ids(&mia, MEMBERS), expected, "the member rows of support and sales");
+    for collection in [FOLDERS, THREADS, MESSAGES, STATES, THREAD_STATES, DELIVERIES] {
+        assert_eq!(found_ids(&mia, collection), BTreeSet::new(), "mia finds no row of {collection}");
+    }
+
+    assert_eq!(reads_support(&fx, &dan), [false; 4], "dan is not a member");
+    assert_eq!(reads_shared(&fx, &dan), [false; 4], "dan reads no mail");
+    for collection in [MAILBOXES, MEMBERS, FOLDERS, THREADS, MESSAGES, STATES, THREAD_STATES, DELIVERIES] {
+        assert_eq!(found_ids(&dan, collection), BTreeSet::new(), "dan finds no row of {collection}");
+    }
+}
+
+/// R-M2: a manager (`mia`) reads no personal mailbox of another user and no `members` row of it. The twin: its user
+/// (`fay`) reads both.
+#[tokio::test]
+async fn a_manager_reads_no_personal_mailbox() {
+    let fx = fixture().await;
+    let mia_id = fx.h.make_user("mia", "admin");
+    let fay_id = fx.h.make_user("fay", "member");
+    let system = fx.system();
+    let (personal, own) = (test_id("fay-box"), test_id("mp-fay"));
+    let mailbox = row(&[("id", text(&personal)), ("kind", text("personal")), ("name", text("fay")), ("owner", text(&fay_id))]);
+    system.insert(MAILBOXES, mailbox).expect("fay's personal mailbox");
+    let member = row(&[("id", text(&own)), ("mailbox", text(&personal)), ("user", text(&fay_id)), ("role", text("owner"))]);
+    system.insert(MEMBERS, member).expect("fay owns it");
+    let (mia, fay) = (fx.user(&mia_id), fx.user(&fay_id));
+
+    assert_eq!(mia.get(MAILBOXES, &personal).expect("a read"), None, "mia reads no personal mailbox");
+    assert!(!found_ids(&mia, MEMBERS).contains(&own), "mia finds no member row of it");
+    assert!(mia.get(MEMBERS, &own).expect("a read").is_none(), "mia reads no member row of it by id");
+
+    assert!(fay.get(MAILBOXES, &personal).expect("a read").is_some(), "fay reads her mailbox");
+    assert_eq!(found_ids(&fay, MEMBERS), BTreeSet::from([own.clone()]), "fay reads her member row");
+}
+
 /// R2: when the `group_members` row of `bob` is deleted, `bob` reads nothing of `support` (the join collection is a
 /// dependency of the rule). Before the delete he reads it.
 #[tokio::test]
@@ -1338,7 +1385,8 @@ async fn each_rule_is_at_most_8_exists() {
     assert!(over.is_empty(), "rules over {}: {over:?}", ferrobase_data::MAX_EXISTS);
     let expected: BTreeMap<String, usize> = [
         ("addresses.create", 5),
-        ("addresses.delete", 4),
+        // G226 (ruling 21): one `exists` over the messages that name the address.
+        ("addresses.delete", 5),
         ("addresses.read", 0),
         ("addresses.update", 5),
         ("deliveries.read", 3),
@@ -1347,7 +1395,8 @@ async fn each_rule_is_at_most_8_exists() {
         ("domain_groups.read", 0),
         ("domain_groups.update", 0),
         ("domains.create", 0),
-        ("domains.delete", 0),
+        // G226 (ruling 23): an `exists` over the addresses with a join step on the messages.
+        ("domains.delete", 2),
         ("domains.read", 0),
         ("domains.update", 0),
         ("folders.create", 6),
@@ -1364,11 +1413,12 @@ async fn each_rule_is_at_most_8_exists() {
         ("mailboxes.update", 0),
         ("members.create", 3),
         ("members.delete", 3),
-        ("members.read", 3),
+        ("members.read", 4),
         ("members.update", 7),
         ("messages.read", 3),
         ("profiles.read", 0),
         ("profiles.update", 1),
+        ("states.delete", 6),
         ("states.read", 3),
         ("states.update", 8),
         ("thread_states.read", 3),
@@ -1409,4 +1459,127 @@ async fn a_reader_author_reads_the_draft_and_changes_nothing() {
     refused(bob.update(STATES, &fx.draft_state, row(&[("flagged", Value::Bool(false))]), None), "a reader unflags the draft");
     refused(bob.update(STATES, &fx.state, row(&[("flagged", Value::Bool(true))]), None), "a reader flags the shared row");
     assert_eq!(stored(&fx, STATES, &fx.draft_state, "flagged"), Some(Value::Bool(true)));
+}
+
+/// G221-7 (ruling 16, a guard): the subject and the senders of a thread have the read rule of the thread row. A manager
+/// with no `members` row (`mia`), a guest with a `members` row (`eve`) and a user with no `members` row (`dan`) read
+/// neither field, by id or by a filter on the field. The twin: `cat`, a reader of `support`, reads both.
+#[tokio::test]
+async fn a_manager_reads_no_thread_subject_or_sender() {
+    let fx = fixture().await;
+    let senders = serde_json::json!([{"address": "ann@example.test", "name": "Ann"}]);
+    let set = row(&[("latest_subject", text("Secret plan")), ("senders", Value::Json(senders.clone()))]);
+    fx.system().update(THREADS, &fx.thread, set, None).expect("the server writes the list fields");
+    let by_subject = ferrobase_data::Expr::Eq(
+        Box::new(ferrobase_data::Expr::Field("latest_subject".into())),
+        Box::new(ferrobase_data::Expr::Value(Scalar::Text("Secret plan".into()))),
+    );
+    let mia_id = fx.h.make_user("mia", "admin");
+    // The positive control: mia is a manager (she reads the shared mailbox `support` with no `members` row), so the
+    // refusals below test the thread rule and not a harness that gave her no manager role.
+    let mia = fx.user(&mia_id);
+    assert!(mia.get(MAILBOXES, &fx.support).expect("a read").is_some(), "mia, a manager, reads the shared mailbox");
+    for (name, id) in [("mia", &mia_id), ("eve", &fx.eve), ("dan", &fx.dan)] {
+        let data = fx.user(id);
+        assert!(data.get(THREADS, &fx.thread).expect("a read").is_none(), "{name} reads no thread row");
+        let found = data.find(THREADS, Some(&by_subject), &[], None).expect("a find");
+        assert!(found.is_empty(), "{name} finds no thread by its subject: {found:?}");
+    }
+
+    let cat = fx.user(&fx.cat);
+    let thread = cat.get(THREADS, &fx.thread).expect("a read").expect("cat reads the thread");
+    assert_eq!(thread.get("latest_subject"), Some(&text("Secret plan")));
+    assert_eq!(serde_json::to_value(thread.get("senders")).expect("the JSON of the senders"), senders);
+    let found = cat.find(THREADS, Some(&by_subject), &[], None).expect("a find");
+    assert_eq!(found.len(), 1, "cat finds the thread by its subject");
+}
+
+/// Writes, with `system()`, the address `local`@ of the domain `domain` on `mailbox` with `source` and `closed`, and gives
+/// its id.
+fn insert_address(fx: &Fx, local: &str, domain: &str, mailbox: &str, source: &str, closed: bool) -> String {
+    let id = test_id(&format!("a-{local}"));
+    let fields = row(&[
+        ("id", text(&id)),
+        ("local_part", text(local)),
+        ("domain", text(domain)),
+        ("mailbox", text(mailbox)),
+        ("source", text(source)),
+        ("closed", Value::Bool(closed)),
+    ]);
+    fx.system().insert(ADDRESSES, fields).expect("the address");
+    id
+}
+
+/// Makes `fay` (a member, not a manager) an owner of `support`, and gives her id.
+fn fay_owns_support(fx: &Fx) -> String {
+    let fay = fx.h.make_user("fay", "member");
+    let owner = row(&[("id", text(&test_id("m-fay"))), ("mailbox", text(&fx.support)), ("user", text(&fay)), ("role", text("owner"))]);
+    fx.system().insert(MEMBERS, owner).expect("fay is an owner of support");
+    fay
+}
+
+/// G226 (rulings 21 and 22 of the mail-gaps plan): "remove address" of a client is the update `{closed: true}`, which
+/// changes no message; a delete of an address that a message names is refused, and a delete of an address that no
+/// message names passes. A manager (`ann`) and a shared owner (`fay`) close and reopen a `manual` address; a reader
+/// (`cat`) does not, and nobody closes a `rule` address.
+#[tokio::test]
+async fn a_client_closes_an_address_and_deletes_only_an_unnamed_one() {
+    let fx = fixture().await;
+    let named = insert_address(&fx, "named", &fx.domain, &fx.support, "manual", false);
+    let unnamed = insert_address(&fx, "unnamed", &fx.domain, &fx.support, "manual", false);
+    let by_rule = insert_address(&fx, "byrule", &fx.domain, &fx.support, "rule", false);
+    fx.system().update(MESSAGES, &fx.message, row(&[("delivered_to", text(&named))]), None).expect("the message names the address");
+    let version = stored(&fx, MESSAGES, &fx.message, "_version");
+    let fay_id = fay_owns_support(&fx);
+    let (ann, fay, cat) = (fx.user(&fx.ann), fx.user(&fay_id), fx.user(&fx.cat));
+    let close = |closed: bool| row(&[("closed", Value::Bool(closed))]);
+    passed(ann.update(ADDRESSES, &named, close(true), None), "ann closes the named address");
+    assert_eq!(stored(&fx, ADDRESSES, &named, "closed"), Some(Value::Bool(true)));
+    assert_eq!(stored(&fx, MESSAGES, &fx.message, "_version"), version, "the close changes no message");
+    assert_eq!(stored(&fx, MESSAGES, &fx.message, "delivered_to"), Some(text(&named)));
+    refused(ann.delete(ADDRESSES, &named, None), "ann deletes an address that a message names");
+    passed(ann.delete(ADDRESSES, &unnamed, None), "ann deletes an address that no message names");
+    passed(ann.update(ADDRESSES, &named, close(false), None), "ann reopens the address");
+    assert_eq!(stored(&fx, ADDRESSES, &named, "closed"), Some(Value::Bool(false)));
+    passed(fay.update(ADDRESSES, &fx.address_support, close(true), None), "fay, a shared owner, closes an address of support");
+    refused(cat.update(ADDRESSES, &named, close(true), None), "cat, a reader, closes an address");
+    refused(ann.update(ADDRESSES, &by_rule, close(true), None), "ann closes a rule address");
+    assert_eq!(stored(&fx, MESSAGES, &fx.message, "_version"), version, "no message changed");
+}
+
+/// G226 (ruling 23): a domain delete is refused while a message names an address of the domain; a domain whose
+/// addresses no message names deletes, with its addresses.
+#[tokio::test]
+async fn a_domain_that_mail_names_is_not_deleted() {
+    let fx = fixture().await;
+    let system = fx.system();
+    let (d2, d3) = (test_id("dom-2"), test_id("dom-3"));
+    for (id, name) in [(&d2, "two.test"), (&d3, "three.test")] {
+        system.insert(DOMAINS, row(&[("id", text(id)), ("name", text(name)), ("status", text("active"))])).expect("a domain");
+    }
+    let a2 = insert_address(&fx, "two", &d2, &fx.support, "manual", false);
+    insert_address(&fx, "three", &d3, &fx.support, "manual", false);
+    system.update(MESSAGES, &fx.message, row(&[("delivered_to", text(&a2))]), None).expect("the message names a2");
+    let ann = fx.user(&fx.ann);
+    refused(ann.delete(DOMAINS, &d2, None), "ann deletes a domain that mail names");
+    assert!(system.get(ADDRESSES, &a2).expect("a read").is_some(), "a2 stays");
+    passed(ann.delete(DOMAINS, &d3, None), "ann deletes a domain that no mail names");
+    let by_domain = ferrobase_data::Expr::Eq(
+        Box::new(ferrobase_data::Expr::Field("domain".into())),
+        Box::new(ferrobase_data::Expr::Value(Scalar::Text(d3.clone()))),
+    );
+    assert!(system.find(ADDRESSES, Some(&by_domain), &[], None).expect("a find").is_empty(), "the addresses of d3 go");
+}
+
+/// G226 (ruling 22): no user makes an identity on a closed address. The twin: bob makes one on an open address.
+#[tokio::test]
+async fn no_new_identity_on_a_closed_address() {
+    let fx = fixture().await;
+    let closed = insert_address(&fx, "gone", &fx.domain, &fx.support, "manual", true);
+    let identity = |id: &str, address: &str| {
+        row(&[("id", text(id)), ("user", text(&fx.bob)), ("address", text(address)), ("mailbox", text(&fx.support))])
+    };
+    let bob = fx.user(&fx.bob);
+    refused(bob.insert(IDENTITIES, identity(&test_id("id-gone"), &closed)), "bob makes an identity on a closed address");
+    passed(bob.insert(IDENTITIES, identity(&test_id("id-open"), &fx.address_support)), "bob makes one on an open address");
 }

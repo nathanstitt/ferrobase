@@ -203,17 +203,53 @@ pub const DECL: PackageDecl = PackageDecl {
     has_seed: true,
     client: None,
     wrapped_tables: &[],
-    // The history of each message: who read, flagged, moved, labelled or expunged it. After an expunge the members of
-    // the mailbox read its rows (the parent). The read rule of `mailboxes` (a member) is the read rule of `states` (a
-    // member; a draft is shared by the members of its mailbox), so the history of a deleted row reaches no new reader
-    // (design of the audit log, section 5.2, accepted).
-    audit: &[AuditDecl {
-        collection: "states",
-        fields: &["seen", "flagged", "answered", "deleted", "draft", "keywords", "folder"],
-        redact: &[],
-        parent: Some("mailbox"),
-        readers: AuditReaders::Rule,
-    }],
+    // The history of each message: who read, flagged, moved, labelled or expunged it. After an expunge the readers of the
+    // folder (the parent) read its rows. The readers of `folders` are the members of the mailbox, as for `states` (a
+    // draft is shared by them), so the history of an expunged message stays member-only, also when managers read the
+    // mailbox row (design of the audit log, section 5.2).
+    audit: &[
+        AuditDecl {
+            collection: "states",
+            fields: &["seen", "flagged", "answered", "deleted", "draft", "keywords", "folder"],
+            redact: &[],
+            parent: Some("folder"),
+            readers: AuditReaders::Rule,
+        },
+        // The changes of the setup of mail. Each manager reads them (`Managers`), with the readers of the row.
+        // Not `used_bytes` and `message_count`: each delivery changes them, which would flood the log.
+        AuditDecl {
+            collection: "mailboxes",
+            fields: &["kind", "name", "display_name", "owner", "quota_bytes"],
+            redact: &[],
+            parent: None,
+            readers: AuditReaders::Managers,
+        },
+        // Each field of the row: who got or lost which role.
+        AuditDecl {
+            collection: "members",
+            fields: &["mailbox", "user", "group_id", "role"],
+            redact: &[],
+            parent: Some("mailbox"),
+            readers: AuditReaders::Managers,
+        },
+        // Each field of the row, also the `rule` rows that the reconciler writes (by `system`).
+        AuditDecl {
+            collection: "addresses",
+            // `closed` (G226): the log records who closed or reopened an address, and when.
+            fields: &["local_part", "domain", "mailbox", "group_id", "source", "closed"],
+            redact: &[],
+            parent: Some("domain"),
+            readers: AuditReaders::Managers,
+        },
+        // Not `checks` and `checked_at`: each DNS check changes them.
+        AuditDecl {
+            collection: "domains",
+            fields: &["name", "status", "coverage", "inbound", "outbound"],
+            redact: &[],
+            parent: None,
+            readers: AuditReaders::Managers,
+        },
+    ],
 };
 
 /// The mail package (spec 6.1, plan ruling 50).
