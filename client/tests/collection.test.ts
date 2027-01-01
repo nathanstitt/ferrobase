@@ -115,7 +115,7 @@ describe('ferrobaseCollection', () => {
         await waitFor(() => bobsView.toArray.length === 0, 'bob to see the delete')
     })
 
-    it('a load that starts while the collection writes, on a closed connection, fails with offline and reports nothing else', async () => {
+    it('on a closed connection, a load that the live windows hold loads, a load that needs a new window fails with offline, and nothing else is reported', async () => {
         const errors: FerrobaseError[] = []
         const real = connectAs(server, testId('alice'), { onProtocolError: (error) => errors.push(error) })
         connections.push(real)
@@ -138,9 +138,13 @@ describe('ferrobaseCollection', () => {
         }
         await all.cleanup()
         expect(late.length).toBeGreaterThan(0)
+        // The repairs of `first` need no server: its live window still holds its 2 rows.
         const outcomes = await Promise.all(late)
-        expect(outcomes.map((outcome) => (outcome instanceof FerrobaseError ? outcome.code : outcome))).toEqual(late.map(() => 'offline'))
+        expect(outcomes).toEqual(late.map(() => 'loaded'))
         expect(notes.size).toBe(2)
+        // A load of more rows than the window holds needs a new window: on the closed connection it fails with offline.
+        const more = notes._sync.loadSubset({ orderBy: [term('title', 'asc', 'first', 'lexical')], limit: 3, offset: 0 })
+        await expect(more).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'offline')
         expect(errors.map((error) => [error.code, error.message])).toEqual([])
     })
 
@@ -1385,11 +1389,11 @@ describe('translateLoad', () => {
         expect(refusal(() => translateLoad({ orderBy: [nested] }))?.code).toBe('unsupported_order')
     })
 
-    it('an offset with no cursor gives a limit of offset + limit; a sum above 1000 is unsupported_order', () => {
+    it('an offset with no cursor gives a limit of offset + limit, also above 1000 (a chain of windows serves it)', () => {
         expect(translateLoad({ orderBy: [term('title')], offset: 10, limit: 5 })).toMatchObject({ limit: 15 })
         expect(translateLoad({ orderBy: [term('title')], offset: 0, limit: 1000 })).toMatchObject({ limit: 1000 })
-        expect(refusal(() => translateLoad({ orderBy: [term('title')], offset: 996, limit: 5 }))?.code).toBe('unsupported_order')
-        expect(refusal(() => translateLoad({ orderBy: [term('title')], limit: 1001 }))?.code).toBe('unsupported_order')
+        expect(translateLoad({ orderBy: [term('title')], offset: 996, limit: 5 })).toMatchObject({ limit: 1001 })
+        expect(translateLoad({ orderBy: [term('title')], limit: 1001 })).toMatchObject({ limit: 1001 })
     })
 
     it('a cursor load adds whereFrom (never whereCurrent) to where and keeps its own limit; its offset is ignored', () => {
@@ -1533,10 +1537,14 @@ describe('ordered loads on a fake socket', () => {
     const window5 = (): LoadSubsetOptions => ({ orderBy: [term('title', 'asc', 'first', 'lexical')], limit: 5, offset: 0 })
     const tie = (value: string, where?: IR.BasicExpression): LoadSubsetOptions => ({ where: where ? fn('and', where, fn('eq', ref('title'), val(value))) : fn('eq', ref('title'), val(value)) })
 
-    async function liveWindow(a: ReturnType<typeof adapter>, load: LoadSubsetOptions, until: string | null, rows = [titleRow('n1', 'a')]) {
+    // A window with an end holds at least its limit of rows (the server sends `until` only then): rows with the end value
+    // fill it to its limit, else the adapter would ask for the missing rows with a further window of its chain.
+    async function liveWindow(a: ReturnType<typeof adapter>, load: LoadSubsetOptions, until: string | null, given = [titleRow('n1', 'a')]) {
         const loaded = a.load(load)
         const sub = a.subs().at(-1)
         if (!sub) throw new Error('no sub')
+        const fill = until === null ? [] : Array.from({ length: Math.max(0, (sub.limit ?? 0) - given.length) }, (_, index) => titleRow(`fill${index}`, until))
+        const rows = [...given, ...fill]
         a.socket.receive(until === null ? { t: 'snapshot', sub: sub.id, rows, seq: 0 } : { t: 'snapshot', sub: sub.id, rows, seq: 0, until: { value: until } })
         await loaded
         return sub
@@ -1566,7 +1574,7 @@ describe('ordered loads on a fake socket', () => {
     it('a tie load at or before the cursor value of a cursor window sends its own sub; one after it and at or before the end does not', async () => {
         const a = adapter()
         const cursor = { whereFrom: fn('gt', ref('title'), val('g')), whereCurrent: fn('eq', ref('title'), val('g')) }
-        const sub = await liveWindow(a, { orderBy: [term('title', 'asc', 'first', 'lexical')], limit: 5, offset: 5, cursor }, 'l')
+        const sub = await liveWindow(a, { orderBy: [term('title', 'asc', 'first', 'lexical')], limit: 5, offset: 5, cursor }, 'l', [titleRow('n1', 'h')])
         expect(sub.where).toEqual({ title: { _gt: 'g' } })
         expect(sub.limit).toBe(5)
         await a.load(tie('l'))
@@ -1604,7 +1612,8 @@ describe('ordered loads on a fake socket', () => {
         const a = adapter({ holdCommits: true })
         const windowLoad = a.load(window5())
         const sub = a.subs()[0]
-        a.socket.receive({ t: 'snapshot', sub: sub?.id, rows: [titleRow('n1', 'a')], seq: 0, until: { value: 'e' } })
+        const rows = ['a', 'b', 'c', 'd', 'e'].map((title) => titleRow(`n-${title}`, title))
+        a.socket.receive({ t: 'snapshot', sub: sub?.id, rows, seq: 0, until: { value: 'e' } })
         let tieDone = false
         const tieLoad = a.load(tie('e')).then(() => {
             tieDone = true
@@ -1634,7 +1643,7 @@ describe('ordered loads on a fake socket', () => {
         expect(a.unsubs()).toEqual([sub.id])
     })
 
-    it('equal loads share one sub; a refetch load makes its own sub, and its unload ends only that one', async () => {
+    it('equal loads share one window; a refetch load that the live window holds enough rows for takes a reference and sends no sub', async () => {
         const a = adapter()
         const first = window5()
         const second = window5()
@@ -1642,17 +1651,118 @@ describe('ordered loads on a fake socket', () => {
         await a.load(second)
         expect(a.subs()).toHaveLength(1)
         const repair: LoadSubsetOptions = { ...window5(), refetch: true }
-        const repairSub = await liveWindow(a, repair, 'f')
-        expect(repairSub.id).not.toBe(sub.id)
-        expect(repairSub.limit).toBe(5)
-        // A later equal load shares the first sub, not the refetch's.
-        await a.load(window5())
-        expect(a.subs()).toHaveLength(2)
-        a.unload(repair)
-        expect(a.unsubs()).toEqual([repairSub.id])
+        await a.load(repair)
+        expect(a.subs()).toHaveLength(1)
         a.unload(first)
         a.unload(second)
-        expect(a.unsubs()).toEqual([repairSub.id])
+        expect(a.unsubs()).toEqual([])
+        a.unload(repair)
+        expect(a.unsubs()).toEqual([sub.id])
+    })
+
+    // A chain of two windows (`a`..`e` with the end `e`, then `f`..`j` with the end `j`), from a load of 10 rows.
+    async function twoWindows(a: ReturnType<typeof adapter>) {
+        const load: LoadSubsetOptions = { orderBy: [term('title', 'asc', 'first', 'lexical')], limit: 10, offset: 0 }
+        const loaded = a.load(load)
+        const first = a.subs()[0]
+        a.socket.receive({ t: 'snapshot', sub: first?.id, rows: ['a', 'b', 'c', 'd', 'e'].map((title) => titleRow(`n-${title}`, title)), seq: 1, until: { value: 'e' } })
+        await waitFor(() => a.subs().length === 2, 'the second window of the chain')
+        const second = a.subs()[1]
+        expect(second?.where).toEqual({ title: { _gt: 'e' } })
+        expect(second?.limit).toBe(5)
+        return { load, loaded, first, second }
+    }
+
+    it('a load above 100,000 rows fails with unsupported_order and sends no sub', async () => {
+        const a = adapter()
+        const load: LoadSubsetOptions = { orderBy: [term('title', 'asc', 'first', 'lexical')], limit: 100_001, offset: 0 }
+        await expect(a.load(load)).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'unsupported_order')
+        expect(a.subs()).toEqual([])
+    })
+
+    it('a refused window of a chain rejects its load and ends the windows that the load opened', async () => {
+        const a = adapter()
+        const { load, loaded, first, second } = await twoWindows(a)
+        a.socket.receive({ t: 'error', code: 'too_many_subscriptions', message: 'a connection holds at most 100 subscriptions', id: second?.id })
+        await expect(loaded).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'too_many_subscriptions')
+        await waitFor(() => a.unsubs().includes(first?.id ?? ''), 'the first window to end')
+        // Core's later unload of the failed load does nothing.
+        expect(() => a.unload(load)).not.toThrow()
+        expect(a.unsubs()).toEqual([first?.id])
+    })
+
+    it('an unload while the load waits for a new window ends that window and the ones it took; the load settles', async () => {
+        const a = adapter()
+        const { load, loaded, first, second } = await twoWindows(a)
+        a.unload(load)
+        await loaded
+        expect([...a.unsubs()].sort()).toEqual([first?.id, second?.id].sort())
+    })
+
+    it('a load that waits for a new window keeps the windows it counted: an unload of another load meanwhile ends none', async () => {
+        const a = adapter()
+        const small: LoadSubsetOptions = { orderBy: [term('title', 'asc', 'first', 'lexical')], limit: 5, offset: 0 }
+        const first = await liveWindow(a, small, 'e', ['a', 'b', 'c', 'd', 'e'].map((title) => titleRow(`n-${title}`, title)))
+        const big: LoadSubsetOptions = { ...small, limit: 10 }
+        const loaded = a.load(big)
+        const second = a.subs()[1]
+        expect(second?.where).toEqual({ title: { _gt: 'e' } })
+        a.unload(small)
+        a.socket.receive({ t: 'snapshot', sub: second?.id, rows: ['f', 'g', 'h', 'i', 'j'].map((title) => titleRow(`n-${title}`, title)), seq: 1, until: { value: 'j' } })
+        await loaded
+        expect(a.unsubs()).toEqual([])
+        expect(a.subs().map((frame) => frame.id)).toEqual([first.id, second?.id])
+    })
+
+    it('after a pass that throws, the windows of a chain subscribe again with their ends, not their limits', async () => {
+        const a = adapter()
+        const { loaded, second } = await twoWindows(a)
+        a.socket.receive({ t: 'snapshot', sub: second?.id, rows: ['f', 'g', 'h', 'i', 'j'].map((title) => titleRow(`n-${title}`, title)), seq: 1, until: { value: 'j' } })
+        await loaded
+        const before = a.subs().length
+        // A row with no `_version` makes the pass throw: the collection subscribes each subset again.
+        const { _version: _, ...noVersion } = titleRow('n-c2', 'c2')
+        a.socket.receive({ t: 'change', sub: a.subs()[0]?.id, seq: 2, event: 'insert', row: noVersion })
+        a.socket.receive({ t: 'commit', seq: 2 })
+        await waitFor(() => a.subs().length === before + 2, 'the two windows to subscribe again')
+        const again = a.subs().slice(before)
+        expect(again.map((frame) => [frame.where, frame.limit, frame.until])).toEqual([
+            [null, undefined, { value: 'e' }],
+            [{ title: { _gt: 'e' } }, undefined, { value: 'j' }],
+        ])
+    })
+
+    it('a load of more rows than the windows hold adds a window after the end of the last one; a load above 1000 rows is a chain of windows of at most 1000', async () => {
+        const a = adapter()
+        const rows = (from: number, count: number, prefix: string) => Array.from({ length: count }, (_, index) => titleRow(`${prefix}${index}`, `t${String(from + index).padStart(5, '0')}`))
+        const big: LoadSubsetOptions = { orderBy: [term('title', 'asc', 'first', 'lexical')], limit: 1500, offset: 0 }
+        const loaded = a.load(big)
+        const firstSub = a.subs()[0]
+        expect(firstSub?.limit).toBe(1000)
+        expect(firstSub?.where).toBeNull()
+        a.socket.receive({ t: 'snapshot', sub: firstSub?.id, rows: rows(0, 1000, 'a'), seq: 0, until: { value: 't00999' } })
+        await waitFor(() => a.subs().length === 2, 'the second window of the chain')
+        const secondSub = a.subs()[1]
+        expect(secondSub?.limit).toBe(500)
+        expect(secondSub?.where).toEqual({ title: { _gt: 't00999' } })
+        a.socket.receive({ t: 'snapshot', sub: secondSub?.id, rows: rows(1000, 500, 'b'), seq: 0, until: { value: 't01499' } })
+        await loaded
+        expect(a.subs()).toHaveLength(2)
+        // A page after the end: a cursor load whose rows the chain lacks. It reads ahead by the rows the chain holds, at most 1000.
+        const page: LoadSubsetOptions = { orderBy: [term('title', 'asc', 'first', 'lexical')], limit: 50, offset: 1500, cursor: { whereFrom: fn('gt', ref('title'), val('t01499')), whereCurrent: fn('eq', ref('title'), val('t01499')) } }
+        const paged = a.load(page)
+        const thirdSub = a.subs()[2]
+        expect(thirdSub?.limit).toBe(1000)
+        expect(thirdSub?.where).toEqual({ title: { _gt: 't01499' } })
+        a.socket.receive({ t: 'snapshot', sub: thirdSub?.id, rows: rows(1500, 20, 'c'), seq: 0 })
+        // Fewer rows than the limit: the window is open, so the chain holds every later row.
+        await paged
+        const tail: LoadSubsetOptions = { ...page, cursor: { whereFrom: fn('gt', ref('title'), val('t01510')), whereCurrent: fn('eq', ref('title'), val('t01510')) } }
+        await a.load(tail)
+        expect(a.subs()).toHaveLength(3)
+        // An unordered load of the same where (core's full-source read) is covered by the chain that reaches the end.
+        await a.load({})
+        expect(a.subs()).toHaveLength(3)
     })
 
     it('a load whose order cannot be sent rejects with unsupported_order and sends nothing; its unload does nothing', async () => {
@@ -1681,7 +1791,7 @@ describe('ordered loads on a fake socket', () => {
         const second = a.load(window5())
         expect(a.subs()).toHaveLength(2)
         const fresh = a.subs()[1]
-        a.socket.receive({ t: 'snapshot', sub: fresh?.id, rows: [titleRow('n1', 'a')], seq: 0, until: { value: 'e' } })
+        a.socket.receive({ t: 'snapshot', sub: fresh?.id, rows: ['a', 'b', 'c', 'd', 'e'].map((title) => titleRow(`m-${title}`, title)), seq: 0, until: { value: 'e' } })
         await second
         // The end of the failed subset does not end the new one.
         a.unload(first)
@@ -1737,20 +1847,22 @@ describe('ordered loads on a fake socket', () => {
         expect([titlesOf(first), titlesOf(second)]).toEqual(['a b c d e', 'a b c d e'])
         expect(subs()).toHaveLength(1)
 
-        // A delete inside the window: both queries start a repair (fact E). The repairs get no answer yet,
-        // so the old window stays live, with 4 rows.
+        // A delete inside the window: both queries start a repair (fact E). The live window holds 4 rows, so the first
+        // repair adds one window after its end, which reads ahead by the rows the chain holds (4); the second repair
+        // waits for it and then needs no sub. The extension gets no answer yet.
         socket.receive({ t: 'change', sub: shared?.id, seq: 2, event: 'delete', id: testId('n-c') })
         socket.receive({ t: 'commit', seq: 2 })
-        await waitFor(() => subs().length === 3, 'the two repair subs')
+        await waitFor(() => subs().length === 2, 'the sub of the repair')
+        const extension = subs()[1]
+        expect(extension?.where).toEqual({ title: { _gt: 'e' } })
+        expect(extension?.limit).toBe(4)
         const third = window5()
         void third.preload()
-        // The third query joins the old window (its 4 rows), and core asks for the missing row after its end.
-        await waitFor(() => subs().length === 4, 'the cursor sub of the third query')
-        const cursor = subs()[3]
-        expect(cursor?.where).toEqual({ title: { _gt: 'e' } })
-        expect(cursor?.limit).toBe(1)
-        socket.receive({ t: 'snapshot', sub: cursor?.id, rows: [titleRow('n-f', 'f')], seq: 2, until: { value: 'f' } })
-        await waitFor(() => titlesOf(third) === 'a b d e f', `the third query to show "a b d e f" (it shows "${titlesOf(third)}")`)
+        socket.receive({ t: 'snapshot', sub: extension?.id, rows: ['f', 'g', 'h', 'i'].map((title) => titleRow(`n-${title}`, title)), seq: 2, until: { value: 'i' } })
+        for (const live of [first, second, third]) {
+            await waitFor(() => titlesOf(live) === 'a b d e f', `each query to show "a b d e f" (it shows "${titlesOf(live)}")`)
+        }
+        expect(subs()).toHaveLength(2)
     })
 
     describe('after a reconnect', () => {
@@ -1877,7 +1989,7 @@ describe('ordered loads on a fake socket', () => {
             const windowLoad: LoadSubsetOptions = { orderBy: [term('title', 'asc', 'first', 'lexical')], limit: 5, offset: 0 }
             const loaded = a.load(windowLoad)
             const sub = a.subsOn(0)[0]
-            a.socket(0).receive({ t: 'snapshot', sub: sub?.id, rows: [owned('a', 'alice'), owned('e', 'alice')], seq: 3, until: { value: 'e' } })
+            a.socket(0).receive({ t: 'snapshot', sub: sub?.id, rows: ['a', 'b', 'c', 'd', 'e'].map((name) => owned(name, 'alice')), seq: 3, until: { value: 'e' } })
             await loaded
             const tieLoad: LoadSubsetOptions = { where: fn('eq', ref('title'), val('e')) }
             await a.load(tieLoad)

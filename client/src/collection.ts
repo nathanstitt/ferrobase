@@ -75,15 +75,20 @@
 //
 // 6. How does an ordered and limited load become a window? (spec section 6, "The adapter"; the real
 //    loads are recorded in tests/facts.test.ts, facts B to E.)
-//    `translateLoad` gives the `sub`: the order terms as they are (only bare fields; text in
+//    `translateLoad` gives the demand: the order terms as they are (only bare fields; text in
 //    `lexical` order, the collection default that these options set), and the limit. A load with no
-//    cursor sends `offset + limit`. A cursor load (`query/live/ordered-source-loader.ts`, `loadPage`)
+//    cursor asks for `offset + limit` rows. An ordered load with a limit is served from a chain of windows
+//    (`chainLoad`, lane g194): each window is one `sub` of at most 1000 rows after the end of the one before,
+//    and a load (a first load, a cursor page, or a repair) takes references on the windows that hold its
+//    rows, and adds a window only when they hold too few. A cursor load (`query/live/ordered-source-loader.ts`, `loadPage`)
 //    sends `where AND cursor.whereFrom` with the load's own `limit`, never `whereCurrent`: core loads
 //    the tie of the cursor value itself. Its `limit` is the rows still needed, plus the pending
 //    optimistic rows (`subscription.ts`, `requestLimitedSnapshot`), so it is not an exact page size,
 //    and its `offset` counts rows that the cursor already skips. A repair after a delete
-//    (`loadOrderedPrefixRepair`) has `refetch: true` and makes a new server subscription; core then
-//    unloads the old one. After each page core loads the tie of the page's end value (`loadBoundary`):
+//    (`loadOrderedPrefixRepair`) has `refetch: true` and no cursor; the chain serves it from its live
+//    windows (a window is a fixed range, so their rows are the rows of now), and core then unloads the
+//    old loads. The adapter never truncates and never calls `invalidateLoadedSubsets`, so core needs no
+//    new rows for a repair. After each page core loads the tie of the page's end value (`loadBoundary`):
 //    `eq(field, value)`, joined to the query's `where` with `and`. A live window whose range holds
 //    that value already holds the tie, so such a load takes a reference on the window and sends no
 //    `sub` (`tieOf`). Core calls `unloadSubset` with the exact options object of the load
@@ -309,14 +314,18 @@ export function translateWhere(where: Expression | undefined, definition: Compil
     return where ? translateNode(where, definition) : null
 }
 
-/** The most rows that one window can ask for: the server's `MAX_LIMIT`. */
+/** The most rows that one window can ask for: the server's `MAX_LIMIT`. A longer load is a chain of windows. */
 const MAX_LIMIT = 1000
 
+/**
+ * The most rows that one ordered load can ask for: the rows that the live subscriptions of one connection hold in total
+ * (the server's `MAX_CONNECTION_ROWS`). A larger load could never be served; it fails before any `sub`, so it takes no
+ * place of the connection's 100 subscriptions.
+ */
+const MAX_LIST_ROWS = 100_000
+
 function unsupportedOrder(what: string): FerrobaseError {
-    return new FerrobaseError(
-        'unsupported_order',
-        `An orderBy cannot use ${what}; Ferrobase orders by fields, text in lexical order, with a limit of at most ${MAX_LIMIT} rows`
-    )
+    return new FerrobaseError('unsupported_order', `An orderBy cannot use ${what}; Ferrobase orders by fields, text in lexical order`)
 }
 
 function describeTerm(expression: Expression): string {
@@ -339,12 +348,12 @@ function translateTerm(clause: IR.OrderByClause): OrderTerm {
 }
 
 /**
- * Translates a TanStack DB load into the query of one server subscription (spec section 6, "The
- * adapter"). The `where`, and with a cursor `where AND cursor.whereFrom`. The order terms, which must
- * be bare fields and not use a `locale` or `custom` text order. The limit: the load's own with a
- * cursor (its `offset` is ignored), `offset + limit` without one, and none without `orderBy`.
- * Throws a FerrobaseError: `unsupported_expression` for a filter, `kind_mismatch` for a comparison of two kinds,
- * `unsupported_order` for an order or a limit above 1000 that the server cannot serve.
+ * Translates a TanStack DB load into the query of its demand (spec section 6, "The adapter"). The `where`, and with a
+ * cursor `where AND cursor.whereFrom`. The order terms, which must be bare fields and not use a `locale` or `custom`
+ * text order. The limit: the load's own with a cursor (its `offset` is ignored), `offset + limit` without one, and none
+ * without `orderBy`. An ordered load with a limit is served from a chain of windows (`chainLoad` in the sync), so its
+ * limit can be above the server's 1000. Throws a FerrobaseError: `unsupported_expression` for a filter,
+ * `kind_mismatch` for a comparison of two kinds, `unsupported_order` for an order that the server cannot serve.
  */
 export function translateLoad(options: LoadSubsetOptions, definition: CompiledCollection): SubscriptionQuery {
     const base = translateWhere(options.where, definition)
@@ -357,9 +366,10 @@ export function translateLoad(options: LoadSubsetOptions, definition: CompiledCo
     if (options.limit === undefined) {
         return { where, orderBy }
     }
+    // Above `MAX_LIMIT` the adapter serves the load from a chain of windows, each of at most `MAX_LIMIT` rows.
     const limit = options.cursor ? options.limit : (options.offset ?? 0) + options.limit
-    if (limit > MAX_LIMIT) {
-        throw unsupportedOrder(`a window of ${limit} rows`)
+    if (limit > MAX_LIST_ROWS) {
+        throw unsupportedOrder(`a list of ${limit} rows (at most ${MAX_LIST_ROWS})`)
     }
     return { where, orderBy, limit }
 }
@@ -476,6 +486,35 @@ function windowRange(term: OrderTerm, end: Scalar): Expr {
     }
     const bound: Expr = term.direction === 'asc' ? { lte: [field, { value: end }] } : { gte: [field, { value: end }] }
     return term.nulls === 'first' ? { or: [isNull, bound] } : bound
+}
+
+/**
+ * The rows after a term's value `end` in the term's order: the start of the next window of a chain. The same rows as
+ * core's cursor (`followsBoundary`, utils/cursor.ts). Null when no row comes after: a null end with nulls last.
+ */
+export function afterEnd(term: OrderTerm, end: Scalar): Expr | null {
+    const field: Expr = { field: term.field }
+    const isNull: Expr = { isNull: field }
+    if (end === null) {
+        return term.nulls === 'first' ? { not: isNull } : null
+    }
+    const bound: Expr = term.direction === 'asc' ? { gt: [field, { value: end }] } : { lt: [field, { value: end }] }
+    return term.nulls === 'last' ? { or: [bound, isNull] } : bound
+}
+
+/**
+ * The value of a translated cursor (`cursor.whereFrom`) on the first term: core makes `gt(f, v)` or `lt(f, v)`, with
+ * `or(…, isNull(f), isUndefined(f))` when nulls are last. Null for any other form: the chain then matches the cursor by
+ * its exact form only.
+ */
+export function cursorValue(from: Expr, term: OrderTerm): { value: Scalar } | null {
+    const node = 'or' in from ? from.or[0] : from
+    const name = term.direction === 'asc' ? 'gt' : 'lt'
+    if (node === undefined || !(name in node)) {
+        return null
+    }
+    const [left, right] = (node as Record<typeof name, [Expr, Expr]>)[name]
+    return 'field' in left && left.field === term.field && 'value' in right ? { value: right.value } : null
 }
 
 /** The parts of a TanStack DB PendingMutation that become a write, and that the queue keeps to show the change again. */
@@ -831,6 +870,33 @@ interface Subset {
     handlers: SubscriptionHandlers
     // After a pass that threw: the subset subscribed again, and its first answer has not come.
     recovering: FerrobaseError | null
+    // The chain whose window this subset is (an ordered load with a limit), else null.
+    chain: Chain | null
+}
+
+/**
+ * Contiguous server windows of one family (the same base `where`, `orderBy` and `expand`), in the order of the first
+ * term. The first window starts at `start` (`expr` null: at the start of the order; else the rows of `expr`, a
+ * cursor, whose value is `value` when known). Each later window starts after the end of the one before
+ * (`afterEnd`), so the windows do not overlap, and their union is the live range from `start` through the end of the
+ * last one. Each window is one server subscription of at most `MAX_LIMIT` rows.
+ */
+interface Chain {
+    family: Family
+    start: { expr: Expr | null; value: { value: Scalar } | null }
+    segments: Subset[]
+}
+
+/** The chains of one family. Their loads run one at a time, in order (`busy`); `waiting` counts those not settled. */
+interface Family {
+    key: string
+    base: Expr | null
+    orderBy: OrderTerm[]
+    first: OrderTerm
+    expand: string[]
+    chains: Chain[]
+    busy: Promise<void>
+    waiting: number
 }
 
 export interface FerrobaseCollectionOptions<C extends CollectionHandle> {
@@ -1185,7 +1251,8 @@ export function adapterConfig<C extends CollectionHandle>(
                 }
 
                 // Each load that holds a subset, by the exact options object that core gives back to `unloadSubset`.
-                const acquisitions = new Map<LoadSubsetOptions, Subset>()
+                // A chain load holds one reference on each window of its rows.
+                const acquisitions = new Map<LoadSubsetOptions, Subset[]>()
                 // Each load that a key set serves.
                 const keyLoads = new Map<LoadSubsetOptions, KeyLoad>()
                 let nextOwner = 1
@@ -1336,8 +1403,22 @@ export function adapterConfig<C extends CollectionHandle>(
                     const covering = tie ? coveringWindow({ ...tie, expand }) : undefined
                     if (covering) {
                         covering.refs += 1
-                        acquisitions.set(loadOptions, covering)
+                        acquisitions.set(loadOptions, [covering])
                         return covering.ready
+                    }
+                    const base = translateWhere(loadOptions.where, definition)
+                    const from = loadOptions.cursor ? translateWhere(loadOptions.cursor.whereFrom, definition) : null
+                    const first = query.orderBy?.[0]
+                    if (query.orderBy && first && query.limit !== undefined) {
+                        return chainLoad(loadOptions, { base, from, orderBy: query.orderBy, first, expand, need: query.limit })
+                    }
+                    if (!query.orderBy && from === null) {
+                        const whole = wholeChain(base, expand)
+                        if (whole) {
+                            for (const segment of whole) segment.refs += 1
+                            acquisitions.set(loadOptions, whole)
+                            return Promise.resolve()
+                        }
                     }
                     const owner = String(nextOwner++)
                     // A refetch asks again: a new server subscription that no other load shares (fact E). The key
@@ -1347,16 +1428,221 @@ export function adapterConfig<C extends CollectionHandle>(
                     const existing = subsets.get(key)
                     if (existing && !existing.failure) {
                         existing.refs += 1
-                        acquisitions.set(loadOptions, existing)
+                        acquisitions.set(loadOptions, [existing])
                         return existing.ready
                     }
-                    // A load with expand: every node's collection must be registered. It fails before any `sub`.
-                    let filer: Filer
+                    let subset: Subset
                     try {
-                        filer = new Filer(expand, { ...definition, address }, schemaOf)
+                        subset = openSubset({ key, owner, query, base, from, expand, chain: null })
                     } catch (error) {
                         return Promise.reject(error)
                     }
+                    acquisitions.set(loadOptions, [subset])
+                    return subset.ready
+                }
+
+                // A live window that the chain of a family holds whole, from the start of the order to an open end, for
+                // an unordered load of the same `where` and expand (core's full-source read): its segments, else null.
+                // Each segment must have its first snapshot, no failure and no recovery, so the chain holds every row.
+                function wholeChain(base: Expr | null, expand: string[]): Subset[] | null {
+                    const where = JSON.stringify(base)
+                    const paths = JSON.stringify(expand)
+                    for (const family of families.values()) {
+                        if (JSON.stringify(family.base) !== where || JSON.stringify(family.expand) !== paths) {
+                            continue
+                        }
+                        for (const chain of family.chains) {
+                            if (chain.start.expr === null && chain.segments.every(healthy) && isOpenTail(chain, family.first)) {
+                                return [...chain.segments]
+                            }
+                        }
+                    }
+                    return null
+                }
+
+                // The families of the ordered loads with a limit, by the JSON of their base `where`, `orderBy` and expand.
+                const families = new Map<string, Family>()
+
+                function healthy(segment: Subset): boolean {
+                    return segment.established && !segment.ended && segment.failure === null && segment.recovering === null
+                }
+
+                // The tail window of the chain has no end, or ends on null with nulls last: it holds every later row.
+                function isOpenTail(chain: Chain, first: OrderTerm): boolean {
+                    const tail = chain.segments.at(-1)
+                    return tail !== undefined && tail.end !== null && (tail.end === 'open' || (tail.end.value === null && first.nulls === 'last'))
+                }
+
+                // The distinct ids that `segments` hold, whose stored row `after` (null: every row) holds.
+                function heldIds(segments: readonly Subset[], after: Expr | null): Set<string> {
+                    const ids = new Set<string>()
+                    for (const segment of segments) {
+                        for (const id of held.heldBy(segment.owner)) {
+                            const row = storedRow(id)
+                            if (row !== undefined && (after === null || holds(after, row as Record<string, Scalar>))) {
+                                ids.add(id)
+                            }
+                        }
+                    }
+                    return ids
+                }
+
+                // The chain of `family` whose range holds the start of a load (its cursor `from`, of value `value`;
+                // null: the start of the order), and the index of its segment that holds it. Only chains whose
+                // segments are all healthy count: a failed or recovering window breaks its chain for new loads.
+                function locate(family: Family, from: Expr | null, value: { value: Scalar } | null): { chain: Chain; index: number } | null {
+                    const first = family.first
+                    for (const chain of family.chains) {
+                        if (chain.segments.length === 0 || !chain.segments.every(healthy)) continue
+                        if (from === null) {
+                            if (chain.start.expr === null) return { chain, index: 0 }
+                            continue
+                        }
+                        // A chain that starts at this cursor: the same form, or the same value (a chain that a split
+                        // made starts with `afterEnd`, which is not the form of core's cursor when nulls are last).
+                        const sameForm = chain.start.expr !== null && JSON.stringify(chain.start.expr) === JSON.stringify(from)
+                        const sameValue = chain.start.value !== null && value !== null && Object.is(chain.start.value.value, value.value)
+                        if (sameForm || sameValue) return { chain, index: 0 }
+                        if (value === null) continue
+                        const point = { [first.field]: value.value }
+                        if (chain.start.expr !== null && !holds(chain.start.expr, point)) continue
+                        // A null end with nulls last has the range of every row, so the open tail matches here too.
+                        const index = chain.segments.findIndex((segment) => segment.end === 'open' || (segment.end !== null && holds(windowRange(first, segment.end.value), point)))
+                        if (index >= 0) return { chain, index }
+                    }
+                    return null
+                }
+
+                /**
+                 * An ordered load with a limit: `need` rows after its start (spec section 6, "The adapter", and lane
+                 * g194). Served from the chain of its family that holds its start, or from a new chain. The load
+                 * resolves only when the chain's windows hold at least `need` rows after the start, or the chain's tail
+                 * has no end: then core reads the rows from the store. Else the chain grows by one window after its tail
+                 * and counts again. So a repair (`refetch`) gets the rows of the live windows, and a new `sub` only for
+                 * rows that they lack. A window is a fixed range (spec section 6, "The window"), so the union of a
+                 * chain's windows is its live range, and the count is right after each applied frame. A count that a
+                 * later frame changes (a delete, a move between two windows) reaches core as a change of a row it
+                 * holds, and core repairs again.
+                 */
+                function chainLoad(loadOptions: LoadSubsetOptions, load: { base: Expr | null; from: Expr | null; orderBy: OrderTerm[]; first: OrderTerm; expand: string[]; need: number }): Promise<void> {
+                    const familyKey = JSON.stringify({ where: load.base, orderBy: load.orderBy, expand: load.expand })
+                    let family = families.get(familyKey)
+                    if (!family) {
+                        family = { key: familyKey, base: load.base, orderBy: load.orderBy, first: load.first, expand: load.expand, chains: [], busy: Promise.resolve(), waiting: 0 }
+                        families.set(familyKey, family)
+                    }
+                    // The references of this load: a later `unloadSubset` gives back each. A new window joins it while the
+                    // load waits, so an unload in the wait ends that window too.
+                    const hold: Subset[] = []
+                    acquisitions.set(loadOptions, hold)
+                    // With no load of the family in flight, the load runs at once (its `sub` goes out in this call, as a
+                    // plain load's does); else it waits for the loads before it.
+                    const current = family
+                    const run = current.waiting === 0 ? serveChain(current, loadOptions, hold, load) : current.busy.then(() => serveChain(current, loadOptions, hold, load))
+                    current.waiting += 1
+                    const done = () => {
+                        current.waiting -= 1
+                    }
+                    current.busy = run.then(done, done)
+                    return run
+                }
+
+                // A load that fails gives back every reference that it took, at once, as a refused plain load ends its
+                // subset: else the windows that it opened before the refusal would hold places of the connection until
+                // core drops the failed demand.
+                async function serveChain(family: Family, loadOptions: LoadSubsetOptions, hold: Subset[], load: { base: Expr | null; from: Expr | null; need: number }): Promise<void> {
+                    try {
+                        await growChain(family, loadOptions, hold, load)
+                    } catch (error) {
+                        if (acquisitions.get(loadOptions) === hold) {
+                            acquisitions.delete(loadOptions)
+                            const taken = [...hold]
+                            filing.whenIdle(() => {
+                                for (const subset of taken) {
+                                    subset.refs -= 1
+                                    if (subset.refs <= 0) {
+                                        end(subset)
+                                    }
+                                }
+                            })
+                        }
+                        throw error
+                    }
+                }
+
+                async function growChain(family: Family, loadOptions: LoadSubsetOptions, hold: Subset[], load: { base: Expr | null; from: Expr | null; need: number }): Promise<void> {
+                    const first = family.first
+                    const value = load.from === null ? null : cursorValue(load.from, first)
+                    const readAhead = loadOptions.cursor !== undefined || loadOptions.refetch === true
+                    const need = Math.max(1, load.need)
+                    const take = (segment: Subset) => {
+                        if (!hold.includes(segment)) {
+                            segment.refs += 1
+                            hold.push(segment)
+                        }
+                    }
+                    for (;;) {
+                        // The demand ended while the load waited: its references are given back.
+                        if (acquisitions.get(loadOptions) !== hold || !running) return
+                        // A new chain joins its family with its first window.
+                        const found = locate(family, load.from, value) ?? { chain: { family, start: { expr: load.from, value }, segments: [] }, index: 0 }
+                        const { chain, index } = found
+                        const segments = chain.segments.slice(index)
+                        // The rows after the start, in every segment: a row that moved before the start can still be held
+                        // by a later segment until its delete comes. An id that two segments hold (a move between them)
+                        // counts once.
+                        const counted = new Set<string>()
+                        let last = -1
+                        for (const [offset, segment] of segments.entries()) {
+                            for (const id of heldIds([segment], load.from)) counted.add(id)
+                            last = offset
+                            if (counted.size >= need) break
+                        }
+                        if (counted.size >= need || isOpenTail(chain, first)) {
+                            for (const segment of segments.slice(0, last + 1)) take(segment)
+                            return
+                        }
+                        // The segments that the load counted stay while it waits for the new window: another query's
+                        // unload cannot split the chain under it.
+                        for (const segment of segments) take(segment)
+                        const tail = chain.segments.at(-1)
+                        // A tail that is not open has an end value (it is healthy, so its first snapshot came).
+                        const start = tail === undefined ? chain.start.expr : tail.end === null || tail.end === 'open' ? null : afterEnd(first, tail.end.value)
+                        if (tail !== undefined && start === null) {
+                            throw new FerrobaseError('internal', 'a window of a chain that is not open has no end value')
+                        }
+                        const chainRows = readAhead ? heldIds(chain.segments, null).size : 0
+                        const limit = Math.min(MAX_LIMIT, Math.max(need - counted.size, chainRows, 1))
+                        const where = start === null ? load.base : load.base === null ? start : { and: [load.base, start] }
+                        const query: SubscriptionQuery = { where, orderBy: family.orderBy, limit }
+                        const owner = String(nextOwner++)
+                        const segment = openSubset({
+                            key: `chain#${owner}`,
+                            owner,
+                            query: family.expand.length > 0 ? { ...query, expand: family.expand } : query,
+                            base: load.base,
+                            from: start,
+                            expand: family.expand,
+                            chain,
+                        })
+                        chain.segments.push(segment)
+                        if (!family.chains.includes(chain)) {
+                            family.chains.push(chain)
+                        }
+                        // The new window's one reference is this load's.
+                        hold.push(segment)
+                        await segment.ready
+                        // The window ended before its first snapshot (the demand ended, or the app closed the
+                        // connection): the load ends with no more rows, as a plain load does.
+                        if (segment.ended) return
+                    }
+                }
+
+                // A new subset for `query`, with its server subscription, in `subsets` under `key`, with one reference.
+                // A load with expand: every node's collection must be registered; it throws before any `sub`.
+                function openSubset(spec: { key: string; owner: string; query: SubscriptionQuery; base: Expr | null; from: Expr | null; expand: string[]; chain: Chain | null }): Subset {
+                    const { key, owner, query, expand } = spec
+                    const filer = new Filer(expand, { ...definition, address }, schemaOf)
                     let resolveReady: (receipt: Promise<void>) => void = () => {}
                     let rejectReady: (error: FerrobaseError) => void = () => {}
                     const ready = new Promise<void>((resolve, reject) => {
@@ -1376,8 +1662,8 @@ export function adapterConfig<C extends CollectionHandle>(
                         key,
                         owner,
                         query,
-                        base: translateWhere(loadOptions.where, definition),
-                        from: loadOptions.cursor ? translateWhere(loadOptions.cursor.whereFrom, definition) : null,
+                        base: spec.base,
+                        from: spec.from,
                         end: null,
                         ended: false,
                         refs: 1,
@@ -1387,9 +1673,9 @@ export function adapterConfig<C extends CollectionHandle>(
                         established: false,
                         failure: null,
                         filer,
+                        chain: spec.chain,
                     }
                     subsets.set(key, subset)
-                    acquisitions.set(loadOptions, subset)
 
                     // The subset as the owner of its passes: a pass that throws again during its recovery ends it.
                     const passOwner = {
@@ -1489,7 +1775,7 @@ export function adapterConfig<C extends CollectionHandle>(
                     }
                     subset.handlers = handlers
                     subset.unsubscribe = connection.subscribe(address, query, handlers)
-                    return ready
+                    return subset
                 }
 
                 // The loop guard: a pass of the subset threw again during its recovery. The subscription ends with
@@ -1514,7 +1800,10 @@ export function adapterConfig<C extends CollectionHandle>(
                             subset.recovering = error
                             wait(subset)
                             subset.unsubscribe()
-                            subset.unsubscribe = connection.subscribe(address, subset.query, subset.handlers)
+                            // A window keeps the end of its first snapshot: its chain and the tie loads that it covers
+                            // count on that range. Its `limit` would give a new end after inserts in its range.
+                            const query = subset.end === null ? subset.query : { ...subset.query, end: subset.end }
+                            subset.unsubscribe = connection.subscribe(address, query, subset.handlers)
                         }
                     },
                     awaitAnswers(wait) {
@@ -1562,6 +1851,7 @@ export function adapterConfig<C extends CollectionHandle>(
                     if (subsets.get(subset.key) === subset) {
                         subsets.delete(subset.key)
                     }
+                    leaveChain(subset)
                     retire(subset)
                     // A demand that ends before its first snapshot: core has stopped this acquisition and
                     // ignores its result, but its promise must settle, or `isLoadingSubset` stays true.
@@ -1597,17 +1887,40 @@ export function adapterConfig<C extends CollectionHandle>(
                         filing.whenIdle(() => load.release())
                         return
                     }
-                    const subset = acquisitions.get(unloadOptions)
-                    if (!subset) {
+                    const taken = acquisitions.get(unloadOptions)
+                    if (!taken) {
                         return
                     }
                     acquisitions.delete(unloadOptions)
                     filing.whenIdle(() => {
-                        subset.refs -= 1
-                        if (subset.refs <= 0) {
-                            end(subset)
+                        for (const subset of taken) {
+                            subset.refs -= 1
+                            if (subset.refs <= 0) {
+                                end(subset)
+                            }
                         }
                     })
+                }
+
+                // A window of a chain ends: the chain loses it. The windows after it become a chain of their own, which
+                // starts where the ended one ended, so each chain stays contiguous. An empty chain leaves its family.
+                function leaveChain(subset: Subset) {
+                    const chain = subset.chain
+                    if (chain === null) return
+                    subset.chain = null
+                    const index = chain.segments.indexOf(subset)
+                    if (index < 0) return
+                    const later = chain.segments.slice(index + 1)
+                    chain.segments = chain.segments.slice(0, index)
+                    const family = chain.family
+                    const next = later[0]
+                    if (next !== undefined && subset.end !== null && subset.end !== 'open' && next.from !== null) {
+                        const rest: Chain = { family, start: { expr: next.from, value: { value: subset.end.value } }, segments: later }
+                        for (const segment of later) segment.chain = rest
+                        family.chains.push(rest)
+                    }
+                    // The family stays (its `busy` orders the loads that wait); `cleanup` clears the families.
+                    family.chains = family.chains.filter((candidate) => candidate.segments.length > 0)
                 }
 
                 markReady()
@@ -1643,6 +1956,7 @@ export function adapterConfig<C extends CollectionHandle>(
                             }
                             subsets.clear()
                             acquisitions.clear()
+                            families.clear()
                             keyLoads.clear()
                             held.clear()
                             written.clear()

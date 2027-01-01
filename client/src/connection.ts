@@ -84,6 +84,12 @@ export interface SubscriptionQuery {
     limit?: number
     expand?: string[]
     search?: SearchSpec
+    /**
+     * The known end of a window (ordered queries): the `sub` then sends it in place of `limit`, so that the window is the
+     * same range as before. The adapter gives it when it subscribes a window again after a recovery: a new end from the
+     * `limit` would not match the range that the adapter holds for the window (its chain, its tie loads).
+     */
+    end?: WindowEnd
 }
 
 /**
@@ -3553,7 +3559,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 collection,
                 query,
                 where: written.where,
-                end: null,
+                end: query.orderBy !== undefined && query.search === undefined ? (query.end ?? null) : null,
                 handlers,
                 wireId: null,
                 established: false,
