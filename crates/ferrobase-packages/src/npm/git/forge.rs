@@ -284,13 +284,19 @@ impl GitRepo {
     /// edge reads it (P4).
     #[must_use]
     pub fn spec_names(spec: &GitSpec, identity: &GitIdentity) -> bool {
+        GitRepo::spec_location(spec)
+            .is_some_and(|(host, repo, path)| identity.host() == host && identity.repo() == repo && identity.path() == path.as_deref())
+    }
+
+    /// The host, repo path and directory of `spec` as an identity holds them, with no settings: two specs of one location
+    /// name one package. `None` for a host that no identity can hold.
+    pub(crate) fn spec_location(spec: &GitSpec) -> Option<(String, String, Option<String>)> {
         let (host, port) = spec_host(spec);
-        let Some(place) = place(&host_key(host, port)) else { return false };
+        let place = place(&host_key(host, port))?;
         let folds = port.is_none() && built_in(&place.host).is_some_and(ForgeKind::folds_case);
         let repo = spec.parts.join("/");
         let repo = if folds { repo.to_ascii_lowercase() } else { repo };
-        let path = spec.committish.path.as_ref().map(SubPath::as_text);
-        identity.host() == place.key() && identity.repo() == repo && identity.path() == path.as_deref()
+        Some((place.key(), repo, spec.committish.path.as_ref().map(SubPath::as_text)))
     }
 
     /// The repo of a lock row, with the settings in force now.
