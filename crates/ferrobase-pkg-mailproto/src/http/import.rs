@@ -8,8 +8,8 @@
 //! with `Retry-After: 1`); the type (else 415 `mail_bad_type`); the query (400 `mail_bad_folder`, `mail_bad_flag`,
 //! `mail_bad_time` or `mail_bad_query`); the read of the mailbox as the caller (404, the same as no mailbox); the caller
 //! is a writer of the mailbox (403 `forbidden`). Only then does it read the body, at most `maxMessageBytes` (413
-//! `mail_too_large`) and at a mean rate of at least [`IMPORT_MIN_RATE`] after [`IMPORT_BODY_GRACE`] (408
-//! `mail_body_slow`), and call [`import_message`].
+//! `mail_too_large`) and at a rate of at least [`IMPORT_MIN_RATE`] after [`IMPORT_BODY_GRACE`], as a mean and in the
+//! last window of that length (408 `mail_body_slow`), and call [`import_message`].
 //!
 //! [`import_message`] uses the parse and store path of a delivery: `put_message` (our own `Authentication-Results`
 //! headers go first) and one `store_copy` with a strict quota. It runs no filter, writes no trace block, no after-commit
@@ -337,12 +337,61 @@ fn allowed(read: u64) -> Duration {
     IMPORT_BODY_GRACE.saturating_add(Duration::from_millis(read.saturating_mul(1000) / IMPORT_MIN_RATE))
 }
 
-/// The body of an import: at most `limit` bytes, at a mean rate of at least [`IMPORT_MIN_RATE`] after the grace
-/// ([`allowed`], on the clock of Tokio). A `Content-Length` above the limit is refused before any byte is read; else
-/// the read stops at the first chunk past the limit.
+/// The steps of a window of [`BodyRate`]: the marks of a window that are at most 1/32 of it apart are one mark, as in
+/// the window of a JS route.
+const RATE_STEPS: u32 = 32;
+
+/// The lowest rate of the body of an import in a window that slides, as the body of a JS route (`routes.streamGraceMs`
+/// and `routes.streamMinBytesPerSecond`): the window has the length of [`IMPORT_BODY_GRACE`], and after the grace the
+/// bytes of the last window must be at least [`IMPORT_MIN_RATE`] for each second of it. The mean rate of [`allowed`]
+/// alone lets a body that sends most of its bytes fast and then stalls keep its place for many minutes; with the window
+/// it ends at most one window and one step after its last bytes.
+///
+/// A byte counts at the end of its step (1/32 of the window), so a body that is not cut has its marks in one window and
+/// one step: at most 32 + 2 marks.
+struct BodyRate {
+    /// (the time since the start at which the bytes count, the bytes read by then), the oldest first. The oldest mark
+    /// is the last one whose bytes the window still needs.
+    marks: std::collections::VecDeque<(Duration, u64)>,
+}
+
+impl BodyRate {
+    /// The bytes that a window must hold.
+    const NEED: u64 = IMPORT_MIN_RATE * IMPORT_BODY_GRACE.as_secs();
+
+    fn new() -> BodyRate {
+        BodyRate { marks: std::collections::VecDeque::from([(Duration::ZERO, 0)]) }
+    }
+
+    /// The body has `read` bytes `at` the time since its start.
+    fn arrived(&mut self, at: Duration, read: u64) {
+        let step = IMPORT_BODY_GRACE / RATE_STEPS;
+        let steps = u32::try_from(at.as_nanos() / step.as_nanos()).unwrap_or(u32::MAX).saturating_add(1);
+        let at = step.saturating_mul(steps);
+        match self.marks.back_mut() {
+            Some(last) if last.0 == at => last.1 = read,
+            _ => self.marks.push_back((at, read)),
+        }
+        // After a mark whose bytes and the need are not more than `read`, the window has its need: it no longer counts.
+        while self.marks.len() > 1 && self.marks.front().is_some_and(|&(_, bytes)| bytes.saturating_add(Self::NEED) <= read) {
+            self.marks.pop_front();
+        }
+    }
+
+    /// The time since the start at which the body of `read` bytes is too slow if no more bytes come: the end of the
+    /// window of the oldest mark that it still needs, not before the grace, and not after the mean rate of [`allowed`].
+    fn end(&self, read: u64) -> Duration {
+        let oldest = self.marks.front().map_or(Duration::ZERO, |&(at, _)| at);
+        IMPORT_BODY_GRACE.max(oldest.saturating_add(IMPORT_BODY_GRACE)).min(allowed(read))
+    }
+}
+
+/// The body of an import: at most `limit` bytes, at a rate of at least [`IMPORT_MIN_RATE`] after the grace, both as a
+/// mean ([`allowed`]) and in the last window ([`BodyRate`]), on the clock of Tokio. A `Content-Length` above the limit
+/// is refused before any byte is read; else the read stops at the first chunk past the limit.
 ///
 /// # Errors
-/// 413 `mail_too_large`; 408 `mail_body_slow` when the next bytes do not come in the time of [`allowed`]; 400
+/// 413 `mail_too_large`; 408 `mail_body_slow` when the next bytes do not come in the time of [`BodyRate::end`]; 400
 /// `mail_body_cut` when the body ends with an error (the client went). The place of the import goes with the refusal.
 async fn body_of(headers: &HeaderMap, mut body: Body, limit: u64) -> Result<Bytes, Refused> {
     let declared = headers.get(header::CONTENT_LENGTH).and_then(|value| value.to_str().ok()).and_then(|text| text.parse::<u64>().ok());
@@ -350,12 +399,13 @@ async fn body_of(headers: &HeaderMap, mut body: Body, limit: u64) -> Result<Byte
         return Err(refusal_of(ImportRefusal::TooLarge));
     }
     let started = tokio::time::Instant::now();
+    let mut rate = BodyRate::new();
     let mut raw = BytesMut::new();
     loop {
         let read = u64::try_from(raw.len()).unwrap_or(u64::MAX);
         let next = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx));
         // `timeout` takes a wait that is too large for an `Instant` as no bound, with no overflow.
-        let Ok(frame) = tokio::time::timeout(allowed(read).saturating_sub(started.elapsed()), next).await else {
+        let Ok(frame) = tokio::time::timeout(rate.end(read).saturating_sub(started.elapsed()), next).await else {
             return Err(refusal(StatusCode::REQUEST_TIMEOUT, "mail_body_slow"));
         };
         let data = match frame {
@@ -367,9 +417,11 @@ async fn body_of(headers: &HeaderMap, mut body: Body, limit: u64) -> Result<Byte
                 Err(_) => continue,
             },
         };
-        if read.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX)) > limit {
+        let now_read = read.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+        if now_read > limit {
             return Err(refusal_of(ImportRefusal::TooLarge));
         }
+        rate.arrived(started.elapsed(), now_read);
         raw.extend_from_slice(&data);
     }
 }
@@ -443,6 +495,43 @@ mod tests {
         assert_eq!(allowed(IMPORT_MIN_RATE), IMPORT_BODY_GRACE + Duration::from_secs(1));
         assert_eq!(allowed(26_214_400), IMPORT_BODY_GRACE + Duration::from_millis(1_600_000));
         assert!(allowed(u64::MAX) > IMPORT_BODY_GRACE, "no overflow");
+    }
+
+    /// The window: with no byte the grace; a body at the least rate keeps going; bytes that came fast count for one
+    /// window (and their step) only; the mean rate still bounds a body that is slow from the start.
+    #[test]
+    fn the_window_of_the_body_rate() {
+        let step = IMPORT_BODY_GRACE / RATE_STEPS;
+        let mut rate = BodyRate::new();
+        assert_eq!(rate.end(0), IMPORT_BODY_GRACE);
+
+        // 20 MiB at once: the end is one window after the step of those bytes, not the 21 minutes of the mean rate
+        rate.arrived(Duration::from_millis(1), 20 << 20);
+        assert_eq!(rate.end(20 << 20), step + IMPORT_BODY_GRACE);
+
+        // the least rate for each step after it: each end is after the time of the next step
+        let mut rate = BodyRate::new();
+        let per_step = u64::try_from(u128::from(IMPORT_MIN_RATE) * step.as_nanos() / 1_000_000_000).expect("a small count") + 1;
+        let mut read = 0;
+        for n in 1..=200_u32 {
+            read += per_step;
+            let at = step * n - Duration::from_millis(1);
+            rate.arrived(at, read);
+            assert!(rate.end(read) > at + step, "step {n}: {:?}", rate.end(read));
+            assert!(rate.marks.len() <= RATE_STEPS as usize + 2, "step {n}: {} marks", rate.marks.len());
+        }
+
+        // a trickle from the start ends at the grace
+        let mut rate = BodyRate::new();
+        rate.arrived(Duration::from_secs(1), 1);
+        assert_eq!(rate.end(1), IMPORT_BODY_GRACE);
+
+        // the need of one window at 20 s counts at the end of its step (the 22nd): one window after it, before the 60 s
+        // of the mean rate
+        let mut rate = BodyRate::new();
+        rate.arrived(Duration::from_secs(20), BodyRate::NEED);
+        assert_eq!(allowed(BodyRate::NEED), Duration::from_secs(60));
+        assert_eq!(rate.end(BodyRate::NEED), step * 22 + IMPORT_BODY_GRACE);
     }
 
     /// The defaults of an empty query, and `sent` as a folder.

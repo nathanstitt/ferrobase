@@ -769,6 +769,51 @@ async fn a_stalled_body_frees_its_place() {
     fx.imported(&fx.bob_box, "", &raw_of(1)).await;
 }
 
+/// A body that sends its first frame at once, then no frame and does not end: a client that sends fast, then stalls.
+struct FastThenStalled(Option<Bytes>);
+
+impl http_body::Body for FastThenStalled {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        match self.0.take() {
+            Some(data) => Poll::Ready(Some(Ok(http_body::Frame::data(data)))),
+            None => Poll::Pending,
+        }
+    }
+}
+
+/// A body that sends 20 MiB at once and then stalls: its mean rate alone would keep its place for about 21 minutes. The
+/// bytes of the last window (the grace, as a JS route) must be at least `IMPORT_MIN_RATE` for each second of it, so it
+/// gets 408 `mail_body_slow` within one window and one step of the last bytes. The clock of Tokio is paused.
+#[tokio::test]
+async fn a_fast_body_that_stalls_ends_within_one_window() {
+    let fx = fixture().await;
+    let first = Bytes::from(vec![b'a'; 20 * 1024 * 1024]);
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/mailproto/mailboxes/{}/import", fx.bob_box))
+        .header(header::CONTENT_TYPE, "message/rfc822")
+        .header(header::AUTHORIZATION, &fx.bob_bearer)
+        .body(Body::new(FastThenStalled(Some(first))))
+        .expect("a request");
+
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let answer = tokio::time::timeout(HANG_GUARD, fx.router.clone().oneshot(request)).await;
+    let waited = started.elapsed();
+    tokio::time::resume();
+    let answer = answer.ok().map(|answer| answer.expect("an answer"));
+    assert_eq!(answer.as_ref().map(Response::status), Some(StatusCode::REQUEST_TIMEOUT), "the route ends the stalled body");
+    let (_, body) = answer_of(answer.expect("an answer")).await;
+    assert_eq!(code_of(&body), "mail_body_slow", "{body}");
+    assert!(waited >= IMPORT_BODY_GRACE, "the grace was given: {waited:?}");
+    // The time of the test also has the checks before the body (the paused clock moves on while they wait).
+    assert!(waited < IMPORT_BODY_GRACE * 2, "about one window after the last bytes, not the minutes of the mean rate: {waited:?}");
+    assert!(fx.messages_of(&fx.bob_box).is_empty(), "no row");
+}
+
 /// The peer API checks the writer itself (ruling 14): cat, a reader of the shared mailbox, gets `NotWriter` and no row.
 /// The twin: bob imports the same bytes.
 #[tokio::test]
