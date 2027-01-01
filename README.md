@@ -6158,7 +6158,7 @@ A call takes one of the 8 places of a call for requests in flight (fetches, mail
 |---|---|
 | `invalid_request` | An option that the function does not have; a model that is not JSON (a getter, a function, a cycle, a value that is not finite), or that is nested deeper than 512 levels |
 | `unsupported_format` | omnidoc does not know the format or does not convert the pair |
-| `server_busy` | No worker was free within `convert.waitMs` |
+| `server_busy` | No worker was free within `convert.waitMs`, or at least 1 s before the wall limit of the call |
 | `convert_failed` | Each other failure: a damaged file, a limit of the worker (memory, CPU time, wall time), a size limit of omnidoc (such as the cell budget), an input or an output over 256 MiB, a model over 8 MiB in server code |
 | `limit_exceeded` | More than 8 requests in flight in the call |
 | `unavailable_here` | Not allowed in this place, or the server has no convert service |
@@ -6169,7 +6169,7 @@ The message of each failure is fixed: no text of the worker reaches the caller, 
 
 | Limit | Value | When it is passed |
 |---|---|---|
-| Workers at one time | `convert.workers` (2) | The call waits for a place for `convert.waitMs` (30 s), then `server_busy` |
+| Workers at one time | `convert.workers` (2) | The call waits for a place for `convert.waitMs` (10 s), then `server_busy`. The wait stops 1 s before the wall limit of the call (`--call-wall-limit-ms`), so the call gets `server_busy` and can catch it. When less than 1 s is left, the call tries one time and does not wait |
 | Background workers at one time | `convert.backgroundWorkers` (1; 1 to 64), apart from `convert.workers`. One org runs one background call at a time | The call does not wait: `server_busy` at once. The caller tries again later |
 | Memory of a worker | `convert.memoryMb` (1,024 MiB of address space, `RLIMIT_AS`) | An allocation fails, the worker ends, `convert_failed`. Linux only |
 | CPU time of a worker | `convert.cpuMs` (60 s), rounded up to whole seconds (`RLIMIT_CPU`) | The kernel ends the worker, `convert_failed` |
@@ -7803,7 +7803,7 @@ A long read can keep the WAL file growing. The flag `--wal-ceiling-mb` (256 by d
 | Payload of a push | 4 096 bytes for the APNs body and for the FCM message, each | `invalid_request` |
 | Pushes of server code and of Rust packages | `push.sendsPerMinute` (600 by default) in a window of one minute | `rate_limited`, and nothing is sent |
 | Capture file of push | 10 MiB for `captured-push.jsonl`; one old file `captured-push.jsonl.1` | The file moves to `.1`; the older `.1` is lost |
-| Convert workers at one time | `convert.workers` (2, `--convert-workers`; 1 to 64); a wait of `convert.waitMs` (30 000, `--convert-wait-ms`; 0 to 600 000) | `server_busy` (see "Convert") |
+| Convert workers at one time | `convert.workers` (2, `--convert-workers`; 1 to 64); a wait of `convert.waitMs` (10 000, `--convert-wait-ms`; 0 to 600 000) | `server_busy` (see "Convert") |
 | Background convert workers at one time | `convert.backgroundWorkers` (1, `--convert-background-workers`; 1 to 64); no wait; one call of an org at a time | `server_busy` at once (see "Convert") |
 | Memory of a convert worker | `convert.memoryMb` (1 024, `--convert-memory-mb`; 64 to 65 536), Linux only | `convert_failed` |
 | CPU time of a convert worker | `convert.cpuMs` (60 000, `--convert-cpu-ms`; 1 000 to 3 600 000), in whole seconds | `convert_failed` |
@@ -8118,7 +8118,7 @@ The memory check counts limits, not use. These sizes are call memory, and each r
 
 ### The convert service of the shard
 
-A shard has one convert service for all its orgs (see "Convert"). The keys `convert.*` set it, with `--set` on the command line of the shard, for example `--set convert.workers=4`. Thus `convert.workers` is the most conversions that run at one time in the shard, for all orgs together. A conversion of an org that gets no place within `convert.waitMs` fails with `server_busy`. Only the shard command gives these keys. A key `convert.*` in the `set` of an open, or its env name (for example `FERROBASE_CONVERT_WORKERS`) in the env file of the supervisor, refuses the open with `shard_level_key`. A conversion of an org counts in the conversions, mails and fetches of its call, as in `serve`, and its log lines go to the org. A standalone `serve` has its own convert service, from its own settings.
+A shard has one convert service for all its orgs (see "Convert"). The keys `convert.*` set it, with `--set` on the command line of the shard, for example `--set convert.workers=4`. Thus `convert.workers` is the most conversions that run at one time in the shard, for all orgs together. A conversion of an org that gets no place within `convert.waitMs` fails with `server_busy`. The call limits are settings of the org, so the wait of a conversion of server code also stops 1 s before the wall limit of its call, with `server_busy`. Only the shard command gives these keys. A key `convert.*` in the `set` of an open, or its env name (for example `FERROBASE_CONVERT_WORKERS`) in the env file of the supervisor, refuses the open with `shard_level_key`. A conversion of an org counts in the conversions, mails and fetches of its call, as in `serve`, and its log lines go to the org. A standalone `serve` has its own convert service, from its own settings.
 
 ### Logs of each org
 

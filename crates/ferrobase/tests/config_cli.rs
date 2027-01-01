@@ -168,7 +168,7 @@ fn the_convert_keys_have_their_defaults() {
     let stdout = String::from_utf8(show(&data, &[]).stdout).unwrap();
     for line in [
         "convert.workers = 2  # the default",
-        "convert.waitMs = 30000  # the default",
+        "convert.waitMs = 10000  # the default",
         "convert.memoryMb = 1024  # the default",
         "convert.cpuMs = 60000  # the default",
         "convert.timeoutMs = 120000  # the default",

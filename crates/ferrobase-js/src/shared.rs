@@ -2071,7 +2071,10 @@ impl Place {
         // no other attempt, call or `after()` run sees it.
         let proof = Arc::new(crate::package_sessions::ProofSlot::default());
         let cancels = crate::user_reads::ReadCancels::default();
-        let context = self.side_context(services, call, &call_package, (&proof, cancels.clone()));
+        // The wall end of this attempt for the side requests (ruling 27 of lane mail-gaps): `start_by` until the rearm
+        // below sets the end that runs from the start.
+        let call_end = crate::side::CallEnd::new(shared.timer.clone(), start_by);
+        let context = self.side_context(services, call, &call_package, (&proof, cancels.clone()), call_end.clone());
         // The reads as a user of this call (`ctx.db.read`, ruling 3 of plan user-sql-read), beside its writer scope. Their
         // drop at the end of the attempt ends each read: it rolls back and gives its reader back to the pool.
         let mut reads = crate::user_reads::UserReads::new(cancels);
@@ -2151,6 +2154,7 @@ impl Place {
                     if let Some(run_limit) = run_limit {
                         deadline = end_after(shared.timer.now(), run_limit);
                         limit.rearm(deadline);
+                        call_end.set(deadline);
                     }
                     self.started();
                     if let Some(route) = &call.route {
@@ -2359,6 +2363,7 @@ impl Place {
         call: &TopCall,
         package: &PackageName,
         (proof, reads): (&Arc<crate::package_sessions::ProofSlot>, crate::user_reads::ReadCancels),
+        call_end: crate::side::CallEnd,
     ) -> SideContext {
         let seed = match &call.target {
             TopTarget::Seed { package, run } => {
@@ -2381,6 +2386,7 @@ impl Place {
             mail: services.mail,
             push: services.push,
             convert: services.convert,
+            call_end,
             streams: StreamTable::default(),
             egress: self.shared.egress.clone(),
             head: crate::route_call::HeadSlot::default(),

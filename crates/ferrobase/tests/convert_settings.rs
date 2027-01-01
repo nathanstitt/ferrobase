@@ -34,7 +34,7 @@ fn the_app_object_owns_one_convert() {
         let server = common::start_app_with(app.path(), data.path(), &["--convert-workers", "3"]);
         let shown = convert_of(&server);
         let expected = json!({
-            "workers": 3, "waitMs": 30_000, "memoryMb": 1024, "cpuMs": 60_000, "timeoutMs": 120_000, "requireLandlock": true,
+            "workers": 3, "waitMs": 10_000, "memoryMb": 1024, "cpuMs": 60_000, "timeoutMs": 120_000, "requireLandlock": true,
             "backgroundWorkers": 1,
         });
         assert_eq!(shown, expected, "{shown}");

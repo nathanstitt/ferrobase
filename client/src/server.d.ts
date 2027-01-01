@@ -1709,7 +1709,8 @@ declare module 'ferrobase:server' {
      * function does not have, and a model that is not JSON (a getter, a function, a cycle, a value that is not finite) or
      * that is nested deeper than 512 levels, are `invalid_request`. More than 8 calls in flight in one call (conversions,
      * fetches and mails together) is `limit_exceeded`. A format or a pair of formats that the converter does not support
-     * is `unsupported_format`; no free worker within `convert.waitMs` is `server_busy`; each other failure (a damaged
+     * is `unsupported_format`; no free worker within `convert.waitMs` (10 s by default), or by 1 s before the wall limit
+     * of the call, is `server_busy`, which the call can catch; each other failure (a damaged
      * file, a limit, an input over 256 MiB) is `convert_failed`.
      *
      * The limits for server code: the input, the source and the output file are each at most 256 MiB; a larger output

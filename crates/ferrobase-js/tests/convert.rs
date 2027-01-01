@@ -43,7 +43,8 @@ type Answer = Result<ConvertReply, (&'static str, String)>;
 
 /// A convert service that keeps each call and answers from a queue of results, else with a fixed reply of the kind.
 struct RecordingConvert {
-    calls: Mutex<Vec<ConvertCall>>,
+    /// Each call, with the wait for a place that it got.
+    calls: Mutex<Vec<(ConvertCall, Duration)>>,
     answers: Mutex<VecDeque<Answer>>,
     /// The number of calls that reached the service: a test waits on this count (an event, not a time).
     arrivals: watch::Sender<usize>,
@@ -71,10 +72,10 @@ fn reply_of(call: &ConvertCall) -> ConvertReply {
 }
 
 impl AppConvert for RecordingConvert {
-    fn convert(&self, call: ConvertCall) -> ConvertFuture {
+    fn convert(&self, call: ConvertCall, wait: Duration) -> ConvertFuture {
         let queued = self.answers.lock().unwrap_or_else(PoisonError::into_inner).pop_front();
         let answer = queued.unwrap_or_else(|| Ok(reply_of(&call)));
-        self.calls.lock().unwrap_or_else(PoisonError::into_inner).push(call);
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner).push((call, wait));
         self.arrivals.send_modify(|count| *count += 1);
         let mut gate = self.gate.subscribe();
         Box::pin(async move {
@@ -103,7 +104,12 @@ impl RecordingConvert {
     }
 
     fn recorded(&self) -> Vec<ConvertCall> {
-        self.calls.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|(call, _)| call.clone()).collect()
+    }
+
+    /// The wait for a place of each call, in the order of the calls.
+    fn waits(&self) -> Vec<Duration> {
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|(_, wait)| *wait).collect()
     }
 
     fn queue(&self, answer: Answer) {
@@ -130,13 +136,22 @@ fn settings() -> PoolSettings {
 }
 
 fn start_pool(code: &str, timer: &Arc<TestTimer>) -> Result<Arc<Pool>, PoolError> {
-    Pool::start_with_timer(bundle(&format!("{PRELUDE}{code}")), Arc::new(schema()), settings(), timer.clone())
+    start_pool_with(code, timer, settings())
+}
+
+fn start_pool_with(code: &str, timer: &Arc<TestTimer>, settings: PoolSettings) -> Result<Arc<Pool>, PoolError> {
+    Pool::start_with_timer(bundle(&format!("{PRELUDE}{code}")), Arc::new(schema()), settings, timer.clone())
 }
 
 /// A server of `code` over a database; with `attach`, the pool has the recording convert service.
 fn server_with(code: &str, attach: bool) -> Server {
+    server_of(code, attach, settings())
+}
+
+/// [`server_with`] with the pool settings `settings`.
+fn server_of(code: &str, attach: bool, settings: PoolSettings) -> Server {
     let timer = TestTimer::held();
-    let pool = match start_pool(code, &timer) {
+    let pool = match start_pool_with(code, &timer, settings) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
@@ -688,4 +703,31 @@ async fn a_store_that_the_files_service_refuses_is_refused() {
     let busy = server(code);
     attach_files(&busy, 1024, 0);
     assert_eq!(busy.json("j", payload).await, json!("FerrobaseError:limit_exceeded"));
+}
+
+/// A job and a route that each convert one text.
+const ONE_TEXT: &str = r"
+const one = async () => (await convert.text(new Uint8Array([1]), { format: 'html' })).text
+jobs.define('j', one)
+routes.get('/one', async () => Response.json(await one()), { public: true })
+";
+
+/// G222 (ruling 27 of lane mail-gaps): a conversion waits for a place at most the rest of its call less
+/// `CONVERT_BUSY_MARGIN`. The timer is held, so the rest is the whole wall limit of the call: of the job (after the rearm
+/// at its start) and of the route. A rest at the margin gives no wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conversion_waits_at_most_the_rest_of_the_call() {
+    let job = server_of(ONE_TEXT, true, PoolSettings { call_wall_limit: Some(Duration::from_secs(20)), ..settings() });
+    assert_eq!(job.json("j", "{}").await, json!("Hello"));
+    assert_eq!(job.convert.waits(), vec![Duration::from_secs(19)], "a job: 20 s less the margin");
+
+    // The twin of a route: `route_json` gives the route a wall limit of 30 s.
+    let route = server(ONE_TEXT);
+    assert_eq!(route.route_json("/one").await, json!("Hello"));
+    assert_eq!(route.convert.waits(), vec![Duration::from_secs(29)], "a route: 30 s less the margin");
+
+    // The twin at the margin: no time is left to wait.
+    let at_margin = server_of(ONE_TEXT, true, PoolSettings { call_wall_limit: Some(Duration::from_millis(1000)), ..settings() });
+    assert_eq!(at_margin.json("j", "{}").await, json!("Hello"));
+    assert_eq!(at_margin.convert.waits(), vec![Duration::ZERO], "a rest at the margin waits zero");
 }

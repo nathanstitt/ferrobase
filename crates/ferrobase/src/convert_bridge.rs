@@ -4,6 +4,7 @@
 //! A failure reaches server code as its code and a fixed message: `unsupported_format` always has
 //! `ferrobase_convert::service::UNSUPPORTED_MESSAGE`, and the text of a worker goes only to the log of the service.
 use std::sync::Arc;
+use std::time::Duration;
 
 use ferrobase_convert::frame::MAX_INPUT_BYTES;
 use ferrobase_convert::request::{Degradation, ModelFormat};
@@ -21,9 +22,9 @@ const _: () = assert!(ferrobase_js::convert::MAX_JS_MODEL_BYTES <= MAX_INPUT_BYT
 pub struct AppConvertService(pub Arc<Convert>);
 
 impl AppConvert for AppConvertService {
-    fn convert(&self, call: ConvertCall) -> ConvertFuture {
+    fn convert(&self, call: ConvertCall, wait: Duration) -> ConvertFuture {
         let convert = Arc::clone(&self.0);
-        Box::pin(async move { run(&convert, call).await.map_err(|error| refusal(&error)) })
+        Box::pin(async move { run(&convert, call, wait).await.map_err(|error| refusal(&error)) })
     }
 }
 
@@ -40,24 +41,25 @@ fn warnings(degradations: Vec<Degradation>) -> Vec<(String, String)> {
     degradations.into_iter().map(|degradation| (degradation.target, degradation.message)).collect()
 }
 
-async fn run(convert: &Convert, call: ConvertCall) -> Result<ConvertReply, ConvertError> {
+/// One conversion of server code, whose wait for a place is at most `wait` (and at most `convert.waitMs`).
+async fn run(convert: &Convert, call: ConvertCall, wait: Duration) -> Result<ConvertReply, ConvertError> {
     match call {
         ConvertCall::File { from, to, bytes, store: _ } => {
-            let converted = convert.file(bytes, &from, &to).await?;
+            let converted = convert.file_within(bytes, &from, &to, wait).await?;
             Ok(ConvertReply { bytes: Some(converted.bytes), warnings: warnings(converted.warnings), ..ConvertReply::default() })
         }
         ConvertCall::Read { format, bytes } => {
             // The model stays the checked text of the worker: server code gets it with no tree in this process.
-            let mut read = convert.read(bytes, model_format(&format)?).await?;
+            let mut read = convert.read_within(bytes, model_format(&format)?, wait).await?;
             let warnings = warnings(std::mem::take(&mut read.warnings));
             Ok(ConvertReply { model: Some(read.into_text()), warnings, ..ConvertReply::default() })
         }
         ConvertCall::Write { format, model, source } => {
-            let written = convert.write_text(model, model_format(&format)?, source).await?;
+            let written = convert.write_text_within(model, model_format(&format)?, source, wait).await?;
             Ok(ConvertReply { bytes: Some(written.bytes), warnings: warnings(written.warnings), ..ConvertReply::default() })
         }
         ConvertCall::Text { format, bytes } => {
-            let text = convert.text(bytes, &format).await?;
+            let text = convert.text_within(bytes, &format, wait).await?;
             Ok(ConvertReply { text: Some(text.text), warnings: warnings(text.warnings), ..ConvertReply::default() })
         }
     }
@@ -85,6 +87,16 @@ mod tests {
         assert!(matches!(model_format("pdf"), Err(ConvertError::UnsupportedFormat)));
         assert_eq!(model_format("docx").ok(), Some(ModelFormat::Docx));
         assert_eq!(model_format("xlsx").ok(), Some(ModelFormat::Xlsx));
+    }
+
+    // G222 (ruling 28 of lane mail-gaps): with no flag, a conversion of server code that waits the whole of
+    // `convert.waitMs` still answers `server_busy` at least the margin before the wall limit of its call.
+    #[test]
+    fn the_default_wait_ends_before_the_default_call_wall() {
+        let wait = ferrobase_convert::service::ConvertSettings::default().wait;
+        let call_wall = crate::server_code_settings::ServerCodeSettings::default().call_wall_limit;
+        let latest = wait + ferrobase_js::convert::CONVERT_BUSY_MARGIN;
+        assert!(latest < call_wall, "the default wait {wait:?} and the margin end at {latest:?}, not before the call wall {call_wall:?}");
     }
 
     /// `levels` nested arrays around one number.
