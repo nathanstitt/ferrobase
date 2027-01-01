@@ -158,7 +158,7 @@ fn task_failed(what: &'static str, id: &str) -> Refused {
 
 /// The folder of an empty request: `trash` or `junk`; `None` for each other body.
 fn empty_folder(body: &[u8]) -> Option<SpecialFolder> {
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let value: serde_json::Value = ferrobase_json::from_slice(body).ok()?;
     match SpecialFolder::parse(value.get("folder")?.as_str()?)? {
         folder @ (SpecialFolder::Trash | SpecialFolder::Junk) => Some(folder),
         _ => None,
