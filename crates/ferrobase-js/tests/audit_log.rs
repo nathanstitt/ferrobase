@@ -206,6 +206,8 @@ impl Server {
         let answer = self
             .runtime
             .block_on(async move { tokio::time::timeout(HANG_GUARD, pool.route(request, limits())).await.expect("the route answers") });
+        // The answer comes at the head, before the call frees its place: the next call waits no time for one.
+        support::wait_for_free_places(&self.pool);
         let RouteResponse::Head { status, body, .. } = answer else { panic!("an error answer for {path}") };
         let RouteResponseBody::Bytes(bytes) = body else { panic!("a body in memory for {path}") };
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));

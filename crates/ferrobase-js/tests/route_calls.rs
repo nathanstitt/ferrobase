@@ -1645,6 +1645,8 @@ fn big_settings() -> PoolSettings {
 /// The body of a 200 answer to `GET path`.
 fn body_of(server: &Server, path: &str) -> Vec<u8> {
     let (status, _, bytes) = head(server, server.route("GET", path, Some(alice())));
+    // The answer comes at the head, before the call frees its place: the next call waits no time for one.
+    support::wait_for_free_places(&server.pool);
     assert_eq!(status, 200, "{path}");
     bytes
 }

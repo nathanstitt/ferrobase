@@ -836,6 +836,24 @@ pub fn wait_for(pool: &Arc<Pool>, done: impl Fn(&PoolCounts) -> bool + Send + 's
     }
 }
 
+/// Blocks until no call of `pool` holds a place of a shared thread. A route call answers at the head of its `Response`,
+/// before its call ends and frees its place (`Pool::route`), and an rpc call answers before its place is free too. A
+/// helper that calls with `wait: Duration::ZERO` waits for this after each answer: else the next call can find no free
+/// place and get `server_busy`.
+#[track_caller]
+pub fn wait_for_free_places(pool: &Arc<Pool>) {
+    wait_for(pool, |counts| counts.shared_calls == 0);
+}
+
+/// [`wait_for_free_places`] for an async helper: the wait blocks a thread of the blocking pool, not a worker of the
+/// runtime of the test.
+pub async fn free_places(pool: &Arc<Pool>) {
+    let pool = pool.clone();
+    if let Err(error) = ferrobase_log::spawn_blocking(move || wait_for_free_places(&pool)).await {
+        std::panic::resume_unwind(error.into_panic());
+    }
+}
+
 /// Blocks until the thread of the write slot `slot` of `pool` started `count` reloads of its runtime; a wait past
 /// `WAIT_GUARD` fails the test.
 #[track_caller]
