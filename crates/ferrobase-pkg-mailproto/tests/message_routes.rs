@@ -356,6 +356,41 @@ async fn a_reader_and_a_stranger_delete_nothing() {
     assert!(fx.message(&message).is_none());
 }
 
+/// Three callers with an `owner` row of the shared mailbox still write nothing through either route: an API token with
+/// the scope `read` only (403 `insufficient_scope`), a guest (a guest reads no mailbox: the same 404 as for no row) and
+/// a user disabled after the sign-in (401). Each row stays. The twin: bob empties the trash.
+#[tokio::test]
+async fn a_read_only_token_a_guest_and_a_disabled_user_delete_nothing() {
+    let fx = fixture().await;
+    let message = fx.store(&fx.shared_box, SpecialFolder::Trash, 1).await;
+    let before = fx.counters(&fx.shared_box);
+    let (token_user, token) = fx.h.token_user("member", &["read"]).await;
+    let (guest, guest_bearer) = fx.h.signed_user("guest").await;
+    let (gone, gone_bearer) = fx.h.signed_user("member").await;
+    for (id, user) in [("sh-token", &token_user), ("sh-guest", &guest), ("sh-gone", &gone)] {
+        let member = row(&[("id", text(&test_id(id))), ("mailbox", text(&fx.shared_box)), ("user", text(user)), ("role", text("owner"))]);
+        fx.h.system().insert(MEMBERS, member).expect("the owner row");
+    }
+    fx.h.disable_user(&gone).await;
+
+    let refusals = [
+        ("read-only token", &token, StatusCode::FORBIDDEN, "insufficient_scope"),
+        ("guest", &guest_bearer, StatusCode::NOT_FOUND, "not_found"),
+        ("disabled user", &gone_bearer, StatusCode::UNAUTHORIZED, "session_ended"),
+    ];
+    for (name, bearer, status, code) in refusals {
+        let (got, body) = fx.delete(&message, Some(bearer)).await;
+        assert_eq!((got, code_of(&body)), (status, code), "the delete of the {name}: {body}");
+        let (got, body) = fx.empty(&fx.shared_box, bearer, json!({"folder": "trash"})).await;
+        assert_eq!((got, code_of(&body)), (status, code), "the empty of the {name}: {body}");
+    }
+    assert!(fx.message(&message).is_some() && fx.state_of(&message).is_some(), "each row stays");
+    assert_eq!(fx.counters(&fx.shared_box), before);
+
+    let (status, body) = fx.empty(&fx.shared_box, &fx.bob_bearer, json!({"folder": "trash"})).await;
+    assert_eq!((status, &body["deleted"]), (StatusCode::OK, &json!(1)), "{body}");
+}
+
 /// A caller of an impersonation session on bob gets 403 `mail_impersonation_refused` from both routes, and no row
 /// changes (ruling 13). The twin: bob's own session deletes.
 #[tokio::test]
@@ -460,6 +495,7 @@ async fn a_client_cannot_delete_a_state_row() {
     assert_eq!(ready["t"], "ready", "{ready}");
     let answer = client.write("w1", json!([{"op": "delete", "collection": STATES, "id": state}])).await;
     assert_ne!(answer["ok"], true, "a client sync delete is refused: {answer}");
+    assert_eq!(answer["error"]["code"], "rule_denied", "the refusal of the delete rule: {answer}");
     assert!(fx.state_of(&message).is_some(), "the row stays");
 
     fx.h.system().update(STATES, &state, row(&[("deleted", Value::Bool(false))]), None).expect("the flag off");

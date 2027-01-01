@@ -13,15 +13,15 @@ use std::collections::BTreeSet;
 use bytes::Bytes;
 use ferrobase_data::{Expr, Row, Scalar, Value, test_id};
 use ferrobase_pkg_mailproto::folders::ensure_special;
-use ferrobase_pkg_mailproto::reconcile::{ReconcileReason, reconcile};
-use ferrobase_pkg_mailproto::{MailInstance, MailSettings};
 use ferrobase_pkg_mailproto::ids::ClockIds;
 use ferrobase_pkg_mailproto::model::{Direction, SpecialFolder, Verdict};
+use ferrobase_pkg_mailproto::reconcile::{ReconcileReason, reconcile};
 use ferrobase_pkg_mailproto::store::blob::{RawSource, put_raw};
 use ferrobase_pkg_mailproto::store::deliver::{CopyMeta, CopyTarget, QuotaMode, StateTarget, Store, delete_message, store_copy};
 use ferrobase_pkg_mailproto::store::parse::{ParseLimits, parse_message};
 use ferrobase_pkg_mailproto::store::states::set_keywords;
 use ferrobase_pkg_mailproto::test_support::MailHarness;
+use ferrobase_pkg_mailproto::{MailInstance, MailSettings};
 use ferrobase_sync::test_support::{Client, Held};
 use serde_json::json;
 

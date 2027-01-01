@@ -137,7 +137,7 @@ pub fn user_mailboxes(data: &PackageData, user: &str) -> Result<Vec<(String, Mem
 }
 
 /// The role of `user` in `mailbox`: the highest of its direct rows and of its groups' rows; `None` for no row.
-pub(crate) fn role_in(data: &PackageData, user: &str, mailbox: &str) -> Result<Option<MemberRole>, DataError> {
+fn role_in(data: &PackageData, user: &str, mailbox: &str) -> Result<Option<MemberRole>, DataError> {
     Ok(user_mailboxes(data, user)?.into_iter().find(|(held, _)| held == mailbox).map(|(_, role)| role))
 }
 

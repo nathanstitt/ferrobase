@@ -141,8 +141,15 @@ async fn delete_answer(inst: &Arc<MailInstance>, headers: &HeaderMap, id: &str) 
     match deleted {
         Ok(Ok(())) => Ok((StatusCode::OK, Json(json!({ "deleted": true, "freedBytes": size }))).into_response()),
         Ok(Err(stop)) => Err(stop_answer(stop, id)),
-        Err(_) => Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "server_busy")),
+        Err(_) => Err(task_failed("the delete step of a message delete did not end", id)),
     }
+}
+
+/// The answer when a blocking step did not end (a panic, or a stop of the runtime): a log line, then 503
+/// `server_busy`, as the import route does.
+fn task_failed(what: &'static str, id: &str) -> Refused {
+    tracing::warn!(event = "mail_message_delete_failed", code = "mail_task_failed", id = id, "{what}");
+    refuse(StatusCode::SERVICE_UNAVAILABLE, "server_busy")
 }
 
 /// The folder of an empty request: `trash` or `junk`; `None` for each other body.
@@ -175,8 +182,9 @@ async fn empty_answer(inst: &Arc<MailInstance>, headers: &HeaderMap, id: &str, b
     let caller = write_caller(inst, headers).await?;
     let Some(folder) = empty_folder(body) else { return Err(refuse(StatusCode::BAD_REQUEST, "mail_bad_folder")) };
     read_mailbox(inst, &caller, id).await?;
-    // Derived writes after the writer check: the caller read the mailbox by its rule above, and the closure checks that
-    // the caller is a writer of it before each delete. The reads of the folder and the states and the deletes need full
+    // Derived writes after the writer check: the caller read the mailbox by its rule above, and the closure checks once
+    // per page that the caller is a writer of it. A role that goes during a page stops the next page, not the rest of
+    // this one (at most `EMPTY_PAGE` deletes). The reads of the folder and the states and the deletes need full
     // authority for the same reason as the delete route; `delete_message` records the caller as the actor.
     let system = system(inst)?;
     let (user, mailbox) = (caller.user().id.as_str().to_string(), id.to_string());
@@ -186,7 +194,7 @@ async fn empty_answer(inst: &Arc<MailInstance>, headers: &HeaderMap, id: &str, b
             Ok((StatusCode::OK, Json(json!({ "deleted": page.deleted, "freedBytes": page.freed, "more": page.more }))).into_response())
         }
         Ok(Err(stop)) => Err(stop_answer(stop, id)),
-        Err(_) => Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "server_busy")),
+        Err(_) => Err(task_failed("the delete step of an empty did not end", id)),
     }
 }
 
@@ -202,7 +210,11 @@ pub(crate) async fn read_mailbox(inst: &MailInstance, caller: &BearerCaller, id:
     match ferrobase_spawn::spawn_blocking(move || data.get(MAILBOXES, &mailbox)).await {
         Ok(Ok(Some(_))) => Ok(()),
         Ok(Ok(None) | Err(DataError::NotFound | DataError::Validation { .. })) => Err(not_found()),
-        Ok(Err(DataError::Busy)) | Err(_) => Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "server_busy")),
+        Ok(Err(DataError::Busy)) => Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "server_busy")),
+        Err(_) => {
+            tracing::warn!(event = "mail_mailbox_read_failed", code = "mail_task_failed", id = id, "the mailbox read did not end");
+            Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "server_busy"))
+        }
         Ok(Err(fault)) => {
             tracing::warn!(event = "mail_mailbox_read_failed", code = fault.code(), id = id, "the mailbox row could not be read");
             Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, "mail_read_failed"))

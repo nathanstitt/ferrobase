@@ -644,6 +644,28 @@ impl MailHarness {
         (user.id, format!("Bearer {}", signed.access_token))
     }
 
+    /// A user with `role` and a password, and an API token of it with `scopes`: its id and the value of an
+    /// `Authorization` header with the token.
+    ///
+    /// # Panics
+    /// When the write, the sign-in or the token fails: this is a test helper.
+    pub async fn token_user(&self, role: &str, scopes: &[&str]) -> (String, String) {
+        let new = NewTestUser { role: role.into(), password: Some(SIGN_IN_PASSWORD.into()), ..NewTestUser::default() };
+        let user = self.auth.make_user_with(new).await;
+        let token = self.auth.api_token(&user, scopes).await;
+        self.roles.lock().unwrap_or_else(PoisonError::into_inner).insert(user.id.clone(), role.into());
+        (user.id, format!("Bearer {token}"))
+    }
+
+    /// Disables the user `id` through the auth crate, as the CLI of the operator does: the sessions of the user end.
+    ///
+    /// # Panics
+    /// When the disable fails: this is a test helper.
+    pub async fn disable_user(&self, id: &str) {
+        let actor = ferrobase_auth::Actor::Cli { uid: ferrobase_auth::control::own_uid() };
+        self.auth.patch_user(&actor, id, &serde_json::json!({"disabled": true})).await.expect("the disable");
+    }
+
     /// The value of an `Authorization` header of an impersonation session (spec 21) on the user `target` by a new
     /// superuser: a route sees a caller with a mark.
     ///
